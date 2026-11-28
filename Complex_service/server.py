@@ -39,10 +39,9 @@ HTTP_TIMEOUT = httpx.Timeout(float(os.getenv("BRAIN_SERVICE_TIMEOUT", "900")), c
 
 # PHP-монолит: используется для дочерних моделей, у которых нет активного URL
 # в brain_service, либо если модель явно указана в CHILD_MODEL_BACKENDS как "monolith".
-# ВАЖНО: по задаче #172 монолит вызывается НЕ по HTTP, а через штатный shell-wrapper:
-#   bash /brain/Brain-Server/centos/php.sh 'neuronet_cache.php?neuronet_id=...&signal_id=...'
-# В Python мы НЕ используем shell=True и передаём весь query-string одним argv-аргументом,
-# поэтому амперсанды не нужно экранировать вручную — они не попадают в shell-парсер.
+# Canonical B1 executes PHP through the existing neuronet_cache.php endpoint.
+# Authentication is sent in the POST body, never in access-log query strings.
+# The local shell adapter remains available for explicit local diagnostics only.
 MONOLITH_PHP_SH = os.getenv("MONOLITH_PHP_SH", "/brain/Brain-Server/centos/php.sh")
 MONOLITH_CACHE_SCRIPT = os.getenv("MONOLITH_CACHE_SCRIPT", "neuronet_cache.php")
 MONOLITH_SECRET = os.getenv("MONOLITH_SECRET", "3m19m1")
@@ -141,7 +140,7 @@ def _as_float(value) -> float:
 async def _resolve_rate_id(pair: int, day: int, date: str) -> int:
     """Преобразует date из /values в id из brain_rates_* для PHP-монолита."""
     table = _rates_table(pair, day)
-    async with engine_brain.connect() as conn:
+    async with engine_super.connect() as conn:
         row = (await conn.execute(
             text(f"SELECT id FROM `{table}` WHERE `date` = :date LIMIT 1"),
             {"date": date},
@@ -187,7 +186,7 @@ async def _fetch_weights_from_monolith(model_id: int, pair: int, day: int) -> li
     table_signal = f"brain_signal{int(model_id)}"
     weights: list[str] = []
 
-    async with engine_brain.connect() as conn:
+    async with engine_super.connect() as conn:
         signal_rows = (await conn.execute(
             text(
                 f"SELECT id, only_neurons, layer "
@@ -402,7 +401,17 @@ async def _fetch_one_monolith_values(
         "rate_id": int(rate_id),
         "secret": MONOLITH_SECRET,
     }
-    response = await _run_monolith_cache_php(query_params, model_id)
+    # Best Signals IDs and their input IDs belong to canonical B1. Local
+    # signal tables on compute nodes are independent and cannot resolve them.
+    host = engine_super.url.host
+    if not host:
+        raise RuntimeError("Canonical B1 host is not configured")
+    base = os.getenv("MONOLITH_CANONICAL_URL", f"http://{host}").rstrip("/")
+    response_http = await client.post(
+        f"{base}/{MONOLITH_CACHE_SCRIPT}", data=query_params, timeout=HTTP_TIMEOUT,
+    )
+    response_http.raise_for_status()
+    response = response_http.json()
     values = _extract_result_dict(response, model_id)
 
     # signal_id добавлен в ключ специально: у PHP-монолита input_id часто
@@ -472,7 +481,7 @@ async def lifespan(app: FastAPI):
     app.state.http_client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
 
     # 1. URL-ы дочерних Python-сервисов из brain_service.
-    # Если активного URL нет, считаем модель PHP-монолитом и дёргаем neuronet_cache.php через php.sh.
+    # PHP children use canonical B1 through the existing neuronet_cache.php endpoint.
     async with engine_super.connect() as conn:
         placeholders = ", ".join(f":id{i}" for i in range(len(CHILD_MODEL_IDS)))
         params = {f"id{i}": mid for i, mid in enumerate(CHILD_MODEL_IDS)}
@@ -494,7 +503,7 @@ async def lifespan(app: FastAPI):
             child_url = url
         elif override == "monolith" or not url:
             backend = "monolith"
-            child_url = f"shell:{MONOLITH_PHP_SH} {MONOLITH_CACHE_SCRIPT}"
+            child_url = f"canonical-php:{MONOLITH_CACHE_SCRIPT}"
         else:
             backend = "microservice"
             child_url = url
@@ -505,7 +514,7 @@ async def lifespan(app: FastAPI):
 
     # 2. Колонки параметров сигналов (для /params — если таблица есть)
     app.state.cols = {}
-    async with engine_brain.connect() as conn:
+    async with engine_super.connect() as conn:
         for mid in CHILD_MODEL_IDS:
             try:
                 result = await conn.execute(text(f"DESCRIBE `brain_signal{mid}`"))
@@ -670,7 +679,8 @@ async def get_values(
             pair         = pair,
             day          = day,
             date         = date,
-            extra_params = param_dict,
+            extra_params = {**param_dict, "__canonical_php_cache_v1": True}
+                if "monolith" in app.state.child_backends.values() else param_dict,
             compute_fn   = lambda: _compute_composite(
                 app.state.http_client, pair, day, date, param_dict, app.state
             ),
@@ -718,7 +728,7 @@ async def get_params(
 
     params_a, params_b = [], []
 
-    async with engine_brain.connect() as conn:
+    async with engine_super.connect() as conn:
         for sid in sorted_a:
             if len(params_a) >= max_per_model:
                 break
