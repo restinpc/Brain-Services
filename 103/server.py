@@ -33,7 +33,6 @@ SERVICE_ID = 103
 PORT = 8966
 # ═══════════════════════════════════════════════════════════════════════════
 
-BEST_URL = os.getenv("BEST_URL")
 NODE_NAME    = f"brain-complex-{'-'.join(map(str, CHILD_MODEL_IDS))}-microservice"
 HTTP_TIMEOUT = httpx.Timeout(float(os.getenv("BRAIN_SERVICE_TIMEOUT", "900")), connect=5.0)
 
@@ -59,7 +58,6 @@ PAIR_POSTFIX = {
 }
 
 engine_vlad, engine_brain, engine_super = build_engines()
-BEST_URL = BEST_URL or os.getenv("MONOLITH_CANONICAL_URL", f"http://{engine_super.url.host}").rstrip("/") + "/best.php"
 
 log(f"MODE={MODE}", NODE_NAME, force=True)
 log(f"engines built via build_engines()", NODE_NAME)
@@ -698,99 +696,22 @@ async def get_params(
     day:  int = Query(1),
     tier: int = Query(..., ge=0, le=1),
 ):
-    """
-    Автогенерация комбинаций параметров для обучения. Поддерживает ровно
-    2 дочерние модели (декартово произведение type/var A × B). Для N>2
-    детей используйте ручной complex_json в brain_models.
-    """
-    if len(CHILD_MODEL_IDS) != 2:
-        return err_response("/params auto-generation supports exactly 2 child models")
-    model_a_id, model_b_id = CHILD_MODEL_IDS
-    max_per_model = 4 if tier == 0 else 3
-
-    client = app.state.http_client
-    try:
-        best_a, best_b = await asyncio.gather(
-            client.get(f"{BEST_URL}?neuronet_id={model_a_id}&pair={pair}&day={day}", timeout=HTTP_TIMEOUT),
-            client.get(f"{BEST_URL}?neuronet_id={model_b_id}&pair={pair}&day={day}", timeout=HTTP_TIMEOUT),
-        )
-        best_a = best_a.json()
-        best_b = best_b.json()
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"best.php error: {e}")
-
-    sorted_a = sorted(best_a, key=best_a.get, reverse=True)
-    sorted_b = sorted(best_b, key=best_b.get, reverse=True)
-
-    TABLE_A = f"brain_signal{model_a_id}"
-    TABLE_B = f"brain_signal{model_b_id}"
-    cols_a  = app.state.cols.get(model_a_id, [])
-    cols_b  = app.state.cols.get(model_b_id, [])
-
-    params_a, params_b = [], []
-
+    """Return the exact Best Signals configuration used by native model Init."""
     async with engine_super.connect() as conn:
-        for sid in sorted_a:
-            if len(params_a) >= max_per_model:
-                break
-            sid_int = int(sid)
-            select_cols = cols_a if cols_a else ["id"]
-            cols_str = ", ".join(select_cols)
-            res = await conn.execute(
-                text(f"SELECT {cols_str} FROM `{TABLE_A}` "
-                     f"WHERE id = :sid AND tier = :tier AND is_day = :day"),
-                {"sid": sid_int, "tier": tier, "day": day},
-            )
-            row = res.fetchone()
-            if row:
-                param_obj = {
-                    col: ([row[i]] if col == "param" and row[i] is not None else row[i])
-                    for i, col in enumerate(select_cols)
-                    if col != "id"
-                }
-                param_obj["signal_id"] = sid_int
-                params_a.append(param_obj)
-
-        for sid in sorted_b:
-            if len(params_b) >= max_per_model:
-                break
-            sid_int = int(sid)
-            select_cols = cols_b if cols_b else ["id"]
-            cols_str = ", ".join(select_cols)
-            res = await conn.execute(
-                text(f"SELECT {cols_str} FROM `{TABLE_B}` "
-                     f"WHERE id = :sid AND tier = :tier AND is_day = :day"),
-                {"sid": sid_int, "tier": tier, "day": day},
-            )
-            row = res.fetchone()
-            if row:
-                param_obj = {
-                    col: ([row[i]] if col == "param" and row[i] is not None else row[i])
-                    for i, col in enumerate(select_cols)
-                    if col != "id"
-                }
-                param_obj["signal_id"] = sid_int
-                params_b.append(param_obj)
-
-    combs = []
-    if tier == 0:
-        for pa in params_a:
-            for pb in params_b:
-                combs.append({
-                    str(model_a_id): {**pa, "k": 0.5},
-                    str(model_b_id): {**pb, "k": 0.5},
-                })
-    else:
-        for pa in params_a:
-            for pb in params_b:
-                for ki in range(1, 10):
-                    k = round(ki / 10, 1)
-                    combs.append({
-                        str(model_a_id): {**pa, "k": k},
-                        str(model_b_id): {**pb, "k": round(1 - k, 1)},
-                    })
-
-    return combs[:150]
+        row = (await conn.execute(
+            text("SELECT complex_json FROM brain_models WHERE id = :sid"),
+            {"sid": SERVICE_ID},
+        )).fetchone()
+    if not row or not row[0]:
+        raise HTTPException(status_code=503, detail="Canonical complex configuration is unavailable")
+    try:
+        config = json.loads(row[0])
+        combinations = config.get(str(pair), {}).get("day" if day else "hour", {}).get(str(tier), [])
+        if not isinstance(combinations, list):
+            raise ValueError("Expected a list of combinations")
+        return combinations
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise HTTPException(status_code=503, detail="Invalid canonical complex configuration") from exc
 
 
 @app.post("/patch")
