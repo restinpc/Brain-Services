@@ -1,5 +1,6 @@
 import sys
 import os
+import signal
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared"))
 
 import uvicorn
@@ -34,7 +35,7 @@ PORT = 8966
 
 BEST_URL     = "https://server.brain-project.online/best.php"
 NODE_NAME    = f"brain-complex-{'-'.join(map(str, CHILD_MODEL_IDS))}-microservice"
-HTTP_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+HTTP_TIMEOUT = httpx.Timeout(float(os.getenv("BRAIN_SERVICE_TIMEOUT", "900")), connect=5.0)
 
 # PHP-монолит: используется для дочерних моделей, у которых нет активного URL
 # в brain_service, либо если модель явно указана в CHILD_MODEL_BACKENDS как "monolith".
@@ -45,7 +46,7 @@ HTTP_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 MONOLITH_PHP_SH = os.getenv("MONOLITH_PHP_SH", "/brain/Brain-Server/centos/php.sh")
 MONOLITH_CACHE_SCRIPT = os.getenv("MONOLITH_CACHE_SCRIPT", "neuronet_cache.php")
 MONOLITH_SECRET = os.getenv("MONOLITH_SECRET", "3m19m1")
-MONOLITH_TIMEOUT_SECONDS = float(os.getenv("MONOLITH_TIMEOUT_SECONDS", "30"))
+MONOLITH_TIMEOUT_SECONDS = float(os.getenv("MONOLITH_TIMEOUT_SECONDS", os.getenv("BRAIN_SERVICE_TIMEOUT", "900")))
 
 # Необязательный ручной override. Обычно можно оставить пустым:
 #   {2: "monolith", 44: "microservice"}
@@ -298,6 +299,7 @@ async def _run_monolith_cache_php(query_params: dict, model_id: int) -> dict:
     и превращаются в отсутствие результата комплексной модели.
     """
     request_arg = _build_monolith_cache_request(query_params)
+    safe_request = _build_monolith_cache_request({**query_params, "secret": "<redacted>"})
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -306,12 +308,13 @@ async def _run_monolith_cache_php(query_params: dict, model_id: int) -> dict:
             request_arg,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(f"php.sh not found: {MONOLITH_PHP_SH}") from exc
     except Exception as exc:
         raise RuntimeError(
-            f"Cannot start monolith PHP command: bash {MONOLITH_PHP_SH} {request_arg!r}: {exc}"
+            f"Cannot start monolith PHP command: bash {MONOLITH_PHP_SH} {safe_request!r}: {exc}"
         ) from exc
 
     try:
@@ -319,37 +322,49 @@ async def _run_monolith_cache_php(query_params: dict, model_id: int) -> dict:
             proc.communicate(),
             timeout=MONOLITH_TIMEOUT_SECONDS,
         )
-    except asyncio.TimeoutError as exc:
-        proc.kill()
-        await proc.wait()
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        # This process group was created exclusively for this one PHP call.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await proc.communicate()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise TimeoutError(
-            f"Monolith PHP timeout after {MONOLITH_TIMEOUT_SECONDS}s: {request_arg}"
+            f"Monolith PHP timeout after {MONOLITH_TIMEOUT_SECONDS}s: {safe_request}"
         ) from exc
 
     stdout = stdout_b.decode("utf-8", errors="replace").strip()
     stderr = stderr_b.decode("utf-8", errors="replace").strip()
 
+    secret = str(query_params.get("secret") or "")
+    safe_stdout = stdout.replace(secret, "<redacted>") if secret else stdout
+    safe_stderr = stderr.replace(secret, "<redacted>") if secret else stderr
+
     if proc.returncode != 0:
         raise RuntimeError(
             "Monolith PHP failed "
-            f"rc={proc.returncode}, request={request_arg!r}, "
-            f"stderr={stderr[:1000]!r}, stdout={stdout[:1000]!r}"
+            f"rc={proc.returncode}, request={safe_request!r}, "
+            f"stderr={safe_stderr[:1000]!r}, stdout={safe_stdout[:1000]!r}"
         )
 
-    # php.sh/engine иногда может напечатать служебные строки до JSON.
-    # Берём JSON-объект с первого символа `{`, иначе показываем короткий вывод.
-    json_text = stdout
-    start = json_text.find("{")
-    if start > 0:
-        json_text = json_text[start:]
-
-    try:
-        return json.loads(json_text)
-    except Exception as exc:
-        raise ValueError(
-            f"Model {model_id}: monolith PHP returned non-JSON output. "
-            f"request={request_arg!r}, stdout={stdout[:1500]!r}, stderr={stderr[:1000]!r}"
-        ) from exc
+    # The CLI wrapper emits debug records, including JSON-shaped diagnostics.
+    # Accept the final complete endpoint envelope, never the first opening brace.
+    for candidate in [stdout, *reversed(stdout.splitlines())]:
+        try:
+            response = json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(response, dict) and response.get("status") in ("ok", "error"):
+            return response
+    secret = str(query_params.get("secret") or "")
+    safe_stdout = stdout.replace(secret, "<redacted>") if secret else stdout
+    safe_stderr = stderr.replace(secret, "<redacted>") if secret else stderr
+    raise ValueError(
+        f"Model {model_id}: monolith PHP returned no JSON endpoint envelope. "
+        f"request={safe_request!r}, stdout={safe_stdout[:1500]!r}, stderr={safe_stderr[:1000]!r}"
+    )
 
 
 async def _fetch_one_monolith_values(
