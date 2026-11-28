@@ -33,7 +33,7 @@ SERVICE_ID = 101
 PORT = 8964
 # ═══════════════════════════════════════════════════════════════════════════
 
-BEST_URL     = "https://server.brain-project.online/best.php"
+BEST_URL = os.getenv("BEST_URL")
 NODE_NAME    = f"brain-complex-{'-'.join(map(str, CHILD_MODEL_IDS))}-microservice"
 HTTP_TIMEOUT = httpx.Timeout(float(os.getenv("BRAIN_SERVICE_TIMEOUT", "900")), connect=5.0)
 
@@ -59,6 +59,7 @@ PAIR_POSTFIX = {
 }
 
 engine_vlad, engine_brain, engine_super = build_engines()
+BEST_URL = BEST_URL or os.getenv("MONOLITH_CANONICAL_URL", f"http://{engine_super.url.host}").rstrip("/") + "/best.php"
 
 log(f"MODE={MODE}", NODE_NAME, force=True)
 log(f"engines built via build_engines()", NODE_NAME)
