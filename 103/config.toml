@@ -1,0 +1,4 @@
+[service]
+id = 103
+port = 8966
+name = "brain-complex-47-80-microservice"
