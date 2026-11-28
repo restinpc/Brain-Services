@@ -41,7 +41,8 @@ async def enrich_dataset(engine_vlad, engine_brain) -> dict:
             })
         prev = v
 
-    async with engine_vlad.begin() as conn:
+    # CREATE TABLE has an implicit MySQL commit; keep DDL outside publication.
+    async with engine_vlad.connect() as conn:
         await conn.execute(text(f"""
             CREATE TABLE IF NOT EXISTS `{enriched_table}` (
                 `id`         BIGINT      NOT NULL AUTO_INCREMENT,
@@ -54,7 +55,11 @@ async def enrich_dataset(engine_vlad, engine_brain) -> dict:
                 INDEX `idx_event_type` (`event_type`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         """))
-        await conn.execute(text(f"TRUNCATE TABLE `{enriched_table}`"))
+        await conn.commit()
+
+    # DELETE and all batches share one transaction so readers see a full generation.
+    async with engine_vlad.begin() as conn:
+        await conn.execute(text(f"DELETE FROM `{enriched_table}`"))
         for i in range(0, len(rows), 500):
             await conn.execute(text(f"""
                 INSERT INTO `{enriched_table}`
