@@ -503,7 +503,7 @@ async def lifespan(app: FastAPI):
     log(f"Cols: {app.state.cols}", NODE_NAME)
 
     # 3. Флаги static — одним запросом
-    async with engine_brain.connect() as conn:
+    async with engine_super.connect() as conn:
         placeholders = ", ".join(f":id{i}" for i in range(len(CHILD_MODEL_IDS)))
         params = {f"id{i}": mid for i, mid in enumerate(CHILD_MODEL_IDS)}
         res   = await conn.execute(text(
