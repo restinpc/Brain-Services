@@ -154,12 +154,18 @@ class GDELTCollector:
         return cursor.fetchone() is not None
 
     def _is_backup_running(self, cursor):
-        """Проверяет флаг штатного backup.
+        """Проверяет реальную DDL-защиту и совместимый флаг backup.
 
         Во время mysqldump нельзя делать DDL по таблице: ALTER/DROP/OPTIMIZE/ADD INDEX.
         Иначе mysqldump может упасть с Error 1412: Table definition has changed.
         Если brain_config недоступен, не блокируем обычную работу парсера.
         """
+        try:
+            cursor.execute("SELECT 1 FROM performance_schema.metadata_locks WHERE OBJECT_TYPE='BACKUP LOCK' AND LOCK_TYPE='SHARED' AND LOCK_STATUS='GRANTED' LIMIT 1")
+            if cursor.fetchone() is not None:
+                return True
+        except mysql.connector.Error as e:
+            print(f"  Backup-lock metadata unavailable: {e}")
         try:
             cursor.execute(
                 """
@@ -215,29 +221,30 @@ class GDELTCollector:
         conn, c = self.get_db_connection()
         changed = False
         try:
-            if self._is_backup_running(c):
-                print("  backup=1: пропускаю CREATE/ALTER/OPTIMIZE для GDELT-таблицы, чтобы не ломать mysqldump")
+            if self._is_backup_running(c) and self._table_exists(c):
+                print("  Backup DDL fence: CREATE/ALTER/OPTIMIZE deferred; existing GDELT data remains usable")
                 return
 
-            c.execute(f"""
-                CREATE TABLE IF NOT EXISTS {_safe_identifier(self.table_name)} (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    event_hash CHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-                    name VARCHAR(128),
-                    category VARCHAR(16),
-                    latitude DECIMAL(10,6),
-                    longitude DECIMAL(10,6),
-                    country VARCHAR(64),
-                    source_url VARCHAR(512),
-                    tone FLOAT,
-                    snapshot_hour DATETIME NOT NULL,
-                    snapshot_at DATETIME NOT NULL,
-                    loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE KEY uq_hash_hour (event_hash, snapshot_hour),
-                    INDEX idx_snapshot (snapshot_at)
-                ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
-                COMMENT='GDELT geo-located events compact storage';
-            """)
+            if not self._table_exists(c):
+                c.execute(f"""
+                    CREATE TABLE IF NOT EXISTS {_safe_identifier(self.table_name)} (
+                        id INT AUTO_INCREMENT PRIMARY KEY,
+                        event_hash CHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                        name VARCHAR(128),
+                        category VARCHAR(16),
+                        latitude DECIMAL(10,6),
+                        longitude DECIMAL(10,6),
+                        country VARCHAR(64),
+                        source_url VARCHAR(512),
+                        tone FLOAT,
+                        snapshot_hour DATETIME NOT NULL,
+                        snapshot_at DATETIME NOT NULL,
+                        loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE KEY uq_hash_hour (event_hash, snapshot_hour),
+                        INDEX idx_snapshot (snapshot_at)
+                    ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+                    COMMENT='GDELT geo-located events compact storage';
+                """)
             conn.commit()
 
             if AUTO_MIGRATE:

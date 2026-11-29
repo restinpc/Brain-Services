@@ -238,36 +238,38 @@ class MilitaryFlightsCollector:
     def ensure_table(self):
         conn = self.get_db_connection()
         c = conn.cursor()
-        c.execute(f"""
-            CREATE TABLE IF NOT EXISTS `{self.table_name}` (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                icao_hex VARCHAR(10) COMMENT 'ICAO 24-bit hex',
-                callsign VARCHAR(20),
-                country VARCHAR(100) COMMENT 'Страна регистрации',
-                aircraft_type VARCHAR(100) COMMENT 'Тип ВС',
-                mission_type VARCHAR(50) COMMENT 'tanker/awacs/fighter/isr/transport/heli/unknown',
-                latitude DECIMAL(10,6),
-                longitude DECIMAL(10,6),
-                altitude_ft INT,
-                speed_kts INT,
-                heading DECIMAL(6,2),
-                on_ground TINYINT(1) DEFAULT 0,
-                squawk VARCHAR(10),
-                theater VARCHAR(50) COMMENT 'Ближайший theater (если определён)',
-                confidence VARCHAR(20) COMMENT 'Уверенность классификации',
-                raw_json TEXT,
-                snapshot_hour DATETIME NOT NULL COMMENT 'Для дедупликации',
-                snapshot_at DATETIME NOT NULL,
-                loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE KEY uq_hex_hour (icao_hex, snapshot_hour),
-                INDEX idx_callsign (callsign),
-                INDEX idx_mission (mission_type),
-                INDEX idx_country (country),
-                INDEX idx_theater (theater),
-                INDEX idx_snapshot (snapshot_at)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            COMMENT='ADS-B: military flights with classification';
-        """)
+        c.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE=\'BASE TABLE\' LIMIT 1", (self.table_name,))
+        if c.fetchone() is None:
+            c.execute(f"""
+                CREATE TABLE IF NOT EXISTS `{self.table_name}` (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    icao_hex VARCHAR(10) COMMENT 'ICAO 24-bit hex',
+                    callsign VARCHAR(20),
+                    country VARCHAR(100) COMMENT 'Страна регистрации',
+                    aircraft_type VARCHAR(100) COMMENT 'Тип ВС',
+                    mission_type VARCHAR(50) COMMENT 'tanker/awacs/fighter/isr/transport/heli/unknown',
+                    latitude DECIMAL(10,6),
+                    longitude DECIMAL(10,6),
+                    altitude_ft INT,
+                    speed_kts INT,
+                    heading DECIMAL(6,2),
+                    on_ground TINYINT(1) DEFAULT 0,
+                    squawk VARCHAR(10),
+                    theater VARCHAR(50) COMMENT 'Ближайший theater (если определён)',
+                    confidence VARCHAR(20) COMMENT 'Уверенность классификации',
+                    raw_json TEXT,
+                    snapshot_hour DATETIME NOT NULL COMMENT 'Для дедупликации',
+                    snapshot_at DATETIME NOT NULL,
+                    loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uq_hex_hour (icao_hex, snapshot_hour),
+                    INDEX idx_callsign (callsign),
+                    INDEX idx_mission (mission_type),
+                    INDEX idx_country (country),
+                    INDEX idx_theater (theater),
+                    INDEX idx_snapshot (snapshot_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                COMMENT='ADS-B: military flights with classification';
+            """)
         conn.commit()
         c.close()
         conn.close()

@@ -108,7 +108,9 @@ def ensure_table(conn, table: str):
           COMMENT='Binance orderbook stream for {table.split("vlad_binance_")[1].split("_orderbook")[0].upper() if "vlad_binance_" in table else table}'
     """
     cur = conn.cursor()
-    cur.execute(sql)
+    cur.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE=\'BASE TABLE\' LIMIT 1", (table,))
+    if cur.fetchone() is None:
+        cur.execute(sql)
     conn.commit()
     cur.close()
     log(f'Table `{table}` ready.')

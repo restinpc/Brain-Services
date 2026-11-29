@@ -301,34 +301,36 @@ def preserve(source_id: str, body: bytes) -> tuple[str, str]:
 
 def ensure_schema(db) -> None:
     cur = db.cursor()
-    cur.execute(f"""CREATE TABLE IF NOT EXISTS `{TABLE}` (
-      `source_id` varchar(40) NOT NULL,
-      `record_key` varchar(220) NOT NULL,
-      `record_kind` varchar(24) NOT NULL,
-      `title` varchar(500) DEFAULT NULL,
-      `event_type` varchar(96) DEFAULT NULL,
-      `region` varchar(48) DEFAULT NULL,
-      `observation_period_start` date DEFAULT NULL,
-      `vintage_month` date DEFAULT NULL,
-      `numeric_value` decimal(20,8) DEFAULT NULL,
-      `unit` varchar(48) DEFAULT NULL,
-      `source_published_at_utc` datetime DEFAULT NULL,
-      `first_received_at_utc` datetime NOT NULL,
-      `last_seen_at_utc` datetime NOT NULL,
-      `reference_timezone` varchar(48) DEFAULT NULL,
-      `release_clock_evidence` varchar(32) NOT NULL,
-      `asof_class` varchar(40) NOT NULL,
-      `canonical_url` varchar(1024) NOT NULL,
-      `content_type` varchar(160) DEFAULT NULL,
-      `http_status` smallint unsigned NOT NULL,
-      `content_sha256` char(64) NOT NULL,
-      `raw_blob_path` varchar(512) NOT NULL,
-      `parser_version` varchar(48) NOT NULL,
-      `extra_json` json DEFAULT NULL,
-      PRIMARY KEY (`source_id`,`record_key`,`content_sha256`),
-      KEY `ix_model100_asof` (`asof_class`,`source_published_at_utc`,`first_received_at_utc`),
-      KEY `ix_model100_vintage` (`source_id`,`vintage_month`,`observation_period_start`)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci""")
+    cur.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE=\'BASE TABLE\' LIMIT 1", (TABLE,))
+    if cur.fetchone() is None:
+        cur.execute(f"""CREATE TABLE IF NOT EXISTS `{TABLE}` (
+          `source_id` varchar(40) NOT NULL,
+          `record_key` varchar(220) NOT NULL,
+          `record_kind` varchar(24) NOT NULL,
+          `title` varchar(500) DEFAULT NULL,
+          `event_type` varchar(96) DEFAULT NULL,
+          `region` varchar(48) DEFAULT NULL,
+          `observation_period_start` date DEFAULT NULL,
+          `vintage_month` date DEFAULT NULL,
+          `numeric_value` decimal(20,8) DEFAULT NULL,
+          `unit` varchar(48) DEFAULT NULL,
+          `source_published_at_utc` datetime DEFAULT NULL,
+          `first_received_at_utc` datetime NOT NULL,
+          `last_seen_at_utc` datetime NOT NULL,
+          `reference_timezone` varchar(48) DEFAULT NULL,
+          `release_clock_evidence` varchar(32) NOT NULL,
+          `asof_class` varchar(40) NOT NULL,
+          `canonical_url` varchar(1024) NOT NULL,
+          `content_type` varchar(160) DEFAULT NULL,
+          `http_status` smallint unsigned NOT NULL,
+          `content_sha256` char(64) NOT NULL,
+          `raw_blob_path` varchar(512) NOT NULL,
+          `parser_version` varchar(48) NOT NULL,
+          `extra_json` json DEFAULT NULL,
+          PRIMARY KEY (`source_id`,`record_key`,`content_sha256`),
+          KEY `ix_model100_asof` (`asof_class`,`source_published_at_utc`,`first_received_at_utc`),
+          KEY `ix_model100_vintage` (`source_id`,`vintage_month`,`observation_period_start`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci""")
     db.commit()
     cur.close()
 

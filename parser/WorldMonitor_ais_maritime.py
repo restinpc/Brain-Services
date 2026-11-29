@@ -608,28 +608,30 @@ class AISCollector:
     def ensure_table(self):
         conn = self.get_db_connection()
         c = conn.cursor()
-        c.execute(f"""
-            CREATE TABLE IF NOT EXISTS `{self.table_name}` (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                sequence_id BIGINT COMMENT 'AIS sequence number',
-                api_timestamp VARCHAR(50) COMMENT 'Timestamp из API',
-                ais_status VARCHAR(50) COMMENT 'connected/degraded/offline/empty',
-                disruption_count INT COMMENT 'Кол-во chokepoint records',
-                disruptions_json LONGTEXT COMMENT 'Полный JSON disruptions/chokepoints',
-                density_json LONGTEXT COMMENT 'Vessel density grid',
-                candidate_count INT COMMENT 'Кол-во naval candidates',
-                candidates_json LONGTEXT COMMENT 'Полный JSON candidateReports',
-                total_vessels INT COMMENT 'Общее кол-во судов',
-                snapshot_hour DATETIME NOT NULL COMMENT 'Для дедупликации',
-                snapshot_at DATETIME NOT NULL,
-                loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE KEY uq_snapshot_hour (snapshot_hour),
-                INDEX idx_sequence (sequence_id),
-                INDEX idx_snapshot (snapshot_at),
-                INDEX idx_disruptions (disruption_count DESC)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            COMMENT='AIS maritime snapshot (chokepoints + naval candidates)';
-        """)
+        c.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE=\'BASE TABLE\' LIMIT 1", (self.table_name,))
+        if c.fetchone() is None:
+            c.execute(f"""
+                CREATE TABLE IF NOT EXISTS `{self.table_name}` (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    sequence_id BIGINT COMMENT 'AIS sequence number',
+                    api_timestamp VARCHAR(50) COMMENT 'Timestamp из API',
+                    ais_status VARCHAR(50) COMMENT 'connected/degraded/offline/empty',
+                    disruption_count INT COMMENT 'Кол-во chokepoint records',
+                    disruptions_json LONGTEXT COMMENT 'Полный JSON disruptions/chokepoints',
+                    density_json LONGTEXT COMMENT 'Vessel density grid',
+                    candidate_count INT COMMENT 'Кол-во naval candidates',
+                    candidates_json LONGTEXT COMMENT 'Полный JSON candidateReports',
+                    total_vessels INT COMMENT 'Общее кол-во судов',
+                    snapshot_hour DATETIME NOT NULL COMMENT 'Для дедупликации',
+                    snapshot_at DATETIME NOT NULL,
+                    loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uq_snapshot_hour (snapshot_hour),
+                    INDEX idx_sequence (sequence_id),
+                    INDEX idx_snapshot (snapshot_at),
+                    INDEX idx_disruptions (disruption_count DESC)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                COMMENT='AIS maritime snapshot (chokepoints + naval candidates)';
+            """)
         conn.commit()
         c.close()
         conn.close()
