@@ -73,13 +73,17 @@ def get_context(at,mode,version):
     chain=generations(mode,version) if version=='AUTO_COMPATIBLE' else None
     versions=[r['dataset_version'] for r in chain] if chain else [version]
     placeholders=','.join(['%s']*len(versions))
-    x=_select(f"""SELECT dataset_version,mode,cutoff_utc,schema_hash,feature_values,missing_masks,provenance,
+    # Select only the tiny PK first. Sorting large rich JSON rows can exhaust
+    # MySQL's sort buffer even for a single hour; the full read is an exact PK.
+    present={r['dataset_version'] for r in _select(f"SELECT dataset_version FROM vlad_model100_h1_features WHERE dataset_version IN ({placeholders}) AND mode=%s AND cutoff_utc=%s",(*versions,mode,utc(at).replace(tzinfo=None)),len(versions))}
+    actual=next((v for v in versions if v in present),None)
+    if actual is None:return None
+    x=_select("""SELECT dataset_version,mode,cutoff_utc,schema_hash,feature_values,missing_masks,provenance,
                  row_hash,payload_sha256,builder_version,value_encoding,formed_at_utc,rich_context,rich_sha256,context_sha256
-                 FROM vlad_model100_h1_features WHERE dataset_version IN ({placeholders}) AND mode=%s AND cutoff_utc=%s
-                 ORDER BY FIELD(dataset_version,{placeholders}) LIMIT 1""",
-                 (*versions,mode,utc(at).replace(tzinfo=None),*versions),1)
-    if not x:return None
-    actual=x[0]['dataset_version'];s=schema(actual,mode)
+                 FROM vlad_model100_h1_features WHERE dataset_version=%s AND mode=%s AND cutoff_utc=%s""",
+                 (actual,mode,utc(at).replace(tzinfo=None)),1)
+    if len(x)!=1:raise ContractError('IMMUTABLE_CONTEXT_DISAPPEARED')
+    s=schema(actual,mode)
     c=VerifiedContext.from_export(x[0],s)
     values=[c.values[k] for k in s['feature_order']]
     return dict(verified=True,cutoff_utc=c.cutoff,mode=mode,dataset_version=actual,schema_hash=c.schema_hash,
@@ -113,7 +117,7 @@ def readiness(state, init_config=None):
 def _regime_at_hour(at,mode,version):
     r=get_context(at,mode,version)
     if not r:return None
-    return regime(Context(utc(r['cutoff_utc']),mode,version,r['schema_hash'],tuple(r['feature_values']),
+    return regime(Context(utc(r['cutoff_utc']),mode,r['dataset_version'],r['schema_hash'],tuple(r['feature_values']),
                   tuple(r['missing_masks']),tuple(schema(r['dataset_version'],mode)['feature_order']),r['rich_context']))
 
 def supplementary_snapshot(mode,version):
