@@ -1,0 +1,69 @@
+[service]
+id = 102
+port = 8965
+name = "brain-mql-calendar-eml-s102"
+text = "Экономический календарь MQL — Extended Machine Learning"
+
+[rates]
+table = "brain_rates_eur_usd"
+
+[cache]
+date_from = "2025-01-15"
+# MQL raw factor values are binary 1.0; type=1 would duplicate type=0.
+# Generic EML engine accepts both; enable type=1 only for non-binary inputs.
+types_range = [0]
+var_range = [0, 1]
+param_range = ["0", "1", "2"]
+shift_window = 12
+reload_interval = 3600
+rebuild_interval = 0
+hourly_rebuild_enabled = false
+shared_legacy_compatible = false
+batch_model_size = 1000
+
+[dataset]
+engine = "brain"
+filter_by_date = true
+key_field = "event_id"
+model_can_filter = true
+model_uses_rates = false
+# Uses SnapshotDatasetPoller and versioned values-cache on the archived Framework.
+dynamic_sync = true
+
+[ctx]
+# Model42 registry is read-only. No EML rebuild/DDL on legacy tables.
+weights_table = "brain_calendar_weights"
+weights_code_column = "weight_code"
+key_columns = ["weight_code"]
+
+[ml]
+# Обычный ML (ReverseStore) выключен для модели 102.
+enabled = false
+
+[runtime]
+model_compute_concurrency = 1
+
+[eml]
+# true — обучать EML; false — выдавать исходные факторы MQL без обучения EML.
+enabled = true
+backend = "numba"
+# Full history up to each causal checkpoint; 0 means no rolling window.
+training_bars = 0
+# Causal refit daily on H1 and at each D1 opening. Set H1 to 1 for per-bar research.
+retrain_every_h1_bars = 24
+retrain_every_d1_bars = 1
+# Experimental solver, not prescribed by the supervisor.
+max_iterations = 4
+step = 0.125
+target_precision = 0.95
+max_active = 4096
+max_memory_mib = 512
+state_cache_size = 6
+state_cache_mib = 128
+
+[model]
+# Explicit research assumption, NOT evidence of actual point-in-time availability.
+# In strict mode override DATASET_QUERY to provide verified available_at timestamps.
+availability = "full_date_assumed"
+event_lag_seconds = 0
+min_repeats = 2
