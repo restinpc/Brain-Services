@@ -50,6 +50,14 @@ def authorize(service_id,run,request):
   return p.parent,cfg
  except (OSError,ValueError,KeyError):raise HTTPException(403,'Root-authorized user999 Init required')
 
+def retain_publication_progress(path,state):
+ """The publisher writes counters independently; do not overwrite them with stale state."""
+ if not path.exists():return
+ current=json.loads(path.read_text())
+ if any(current.get(k)!=state.get(k) for k in ('identity','plan_hash')):return
+ for key in ('publication_done','publication_total'):
+  if key in current:state[key]=current[key]
+
 def resume_empty_checkpoint(path,state,expected):
  """An explicitly resumed failed run may retry new inputs only before any result.
 
@@ -98,6 +106,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    atomic(path,state)
    if prepare_cache is not None:
     await prepare_cache(cfg,p,selected)
+    retain_publication_progress(path,state)
    for task in selected[done:]:
     # Existing /values performs its normal singleflight, admission and cache lookup.
     response=await compute(task)
@@ -110,10 +119,12 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    if (await asyncio.to_thread(digest,after['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,after['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED_DURING_CACHE')
    state.update(state='done',updated_at=time.time());atomic(path,state)
   except asyncio.CancelledError:
+   retain_publication_progress(path,state)
    state.update(state='interrupted',error='Service process interrupted',updated_at=time.time());atomic(path,state);raise
   except Exception as exc:
    import logging
    logging.getLogger(__name__).exception('Init cache failed')
+   retain_publication_progress(path,state)
    state.update(state='error',error=type(exc).__name__+': '+str(exc)[:350],error_type=type(exc).__name__,updated_at=time.time());atomic(path,state)
   finally:fcntl.flock(lock,fcntl.LOCK_UN);lock.close()
 
@@ -158,6 +169,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    if (await asyncio.to_thread(digest,final['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,final['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED_BEFORE_READY')
    report('READY',**expected,cache=saved)
   except asyncio.CancelledError:
+   retain_publication_progress(path,state)
    state.update(stage='ERROR',error='Service process interrupted',updated_at=time.time());atomic(path,state);raise
   except Exception as exc:
    import logging

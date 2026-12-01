@@ -79,3 +79,18 @@ class EmptyCheckpointTests(unittest.TestCase):
  def test_unchanged_checkpoint_is_reused(self):
   state={'state':'error','done':10,'identity':'same','plan_hash':'p'}
   self.assertIs(impl.resume_empty_checkpoint(pathlib.Path('/unused'),state,{'identity':'same','plan_hash':'p'}),state)
+
+class PublicationProgressTests(unittest.TestCase):
+ def test_publisher_counts_survive_a_stale_local_error_state(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=pathlib.Path(d)/'cache.json';state={'identity':'i','plan_hash':'p','done':0}
+   impl.atomic(p,dict(state,publication_done=17,publication_total=100))
+   impl.retain_publication_progress(p,state)
+   self.assertEqual(state['publication_done'],17);self.assertEqual(state['publication_total'],100)
+   with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
+    impl.resume_empty_checkpoint(p,dict(state,state='error'),{'identity':'new','plan_hash':'p'})
+ def test_other_identity_counters_are_not_adopted(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=pathlib.Path(d)/'cache.json';state={'identity':'i','plan_hash':'p','done':0}
+   impl.atomic(p,{'identity':'other','plan_hash':'p','publication_done':99})
+   impl.retain_publication_progress(p,state);self.assertNotIn('publication_done',state)
