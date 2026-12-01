@@ -15,9 +15,10 @@ service = cfg['service']
 _defaults = {
     'MODEL100_DATASET_VERSION': cfg['model100']['dataset_version'],
     'MODEL100_MODE': cfg['model100']['mode'],
+    'MODEL100_ANALOG_DATASET_VERSION': cfg['model100']['analog_dataset_version'],
     'MODEL100_CANONICAL_READER': 'brain_reader:get_context',
     'MODEL100_SCHEMA_FILE': str(Path(__file__).with_name(
-        cfg['model100']['dataset_version'] + '_' + cfg['model100']['mode'] + '.json')),
+        cfg['model100']['schema_file'])),
     'MODEL100_ANALOG_INDEX_FILE': str(Path(__file__).with_name('analogs') / 'full_analogs_09b.jsonl.gz'),
     'EURUSD_NATIVE_SUPPLEMENT_PROVIDER': 'brain_reader:supplementary_snapshot',
 }

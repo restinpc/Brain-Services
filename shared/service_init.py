@@ -53,7 +53,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
  async def manifest(run:str,request:Request):
   directory,cfg=authorize(service_id,run,request)
   p=await plan(cfg)
-  identity=digest(p['identity']);task_hash=digest(p['tasks'])
+  identity=await asyncio.to_thread(digest,p['identity']);task_hash=await asyncio.to_thread(digest,p['tasks'])
   return {'status':'ok','contract':1,'service_id':service_id,'identity':identity,'plan_hash':task_hash,'total':len(p['tasks']),'dataset':p['summary']}
 
  @app.get('/brain_init/dependency')
@@ -61,13 +61,13 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
   directory,cfg=authorize(parent,run,request)
   if service_id not in cfg.get('children',[]):raise HTTPException(403,'Not an authorized Init dependency')
   p=await plan(cfg)
-  return {'status':'ok','service_id':service_id,'identity':digest(p['identity']),'dataset':p['summary']}
+  return {'status':'ok','service_id':service_id,'identity':(await asyncio.to_thread(digest,p['identity'])),'dataset':p['summary']}
 
  async def fill(directory,cfg,expected,lock):
   path=directory/'cache.json';state=json.loads(path.read_text()) if path.exists() else {}
   try:
    p=await plan(cfg)
-   if digest(p['identity'])!=expected['identity'] or digest(p['tasks'])!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED')
+   if (await asyncio.to_thread(digest,p['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,p['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED')
    selected=[t for index,t in enumerate(p['tasks']) if index%4==cfg['node_index']]
    if state and (state.get('identity')!=expected['identity'] or state.get('plan_hash')!=expected['plan_hash']):raise RuntimeError('INIT_CHECKPOINT_IDENTITY_CONFLICT')
    done=int(state.get('done',0));assert 0<=done<=len(selected)
@@ -84,7 +84,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
     state.update(done=state['done']+1,updated_at=time.time());atomic(path,state)
    # No READY against a dataset/config changed while cache was being computed.
    after=await plan(cfg)
-   if digest(after['identity'])!=expected['identity'] or digest(after['tasks'])!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED_DURING_CACHE')
+   if (await asyncio.to_thread(digest,after['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,after['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED_DURING_CACHE')
    state.update(state='done',updated_at=time.time());atomic(path,state)
   except asyncio.CancelledError:
    state.update(state='interrupted',error='Service process interrupted',updated_at=time.time());atomic(path,state);raise
@@ -118,7 +118,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
     except HTTPException as e:
      if e.status_code!=503 or time.monotonic()>deadline:raise
      report('DATASETS',detail=str(e.detail));await asyncio.sleep(10)
-   expected={'identity':digest(p['identity']),'plan_hash':digest(p['tasks']),'total':len(p['tasks'])}
+   expected={'identity':(await asyncio.to_thread(digest,p['identity'])),'plan_hash':(await asyncio.to_thread(digest,p['tasks'])),'total':len(p['tasks'])}
    report('DATASET_READY',**expected,dataset=p['summary'],worker_host=p.get('worker_host'))
    await barrier('DATASET_READY',expected)
    report('CACHE',**expected)
@@ -130,7 +130,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    report('CACHE_VERIFIED',**expected,cache=saved)
    await barrier('CACHE_VERIFIED',expected,True)
    final=await plan(cfg)
-   if digest(final['identity'])!=expected['identity'] or digest(final['tasks'])!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED_BEFORE_READY')
+   if (await asyncio.to_thread(digest,final['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,final['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED_BEFORE_READY')
    report('READY',**expected,cache=saved)
   except asyncio.CancelledError:
    state.update(stage='ERROR',error='Service process interrupted',updated_at=time.time());atomic(path,state);raise
@@ -186,8 +186,11 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
   if s.dynamic_status.get('last_error') or s.dynamic_status.get('aux_last_error'):raise HTTPException(503,'Dataset synchronization is degraded')
   start=datetime.datetime.fromisoformat(cfg['date_from']);end=min(datetime.datetime.fromisoformat(cfg['date_to']),cutoff())
   if start>end:raise HTTPException(503,'No eligible historical cache interval')
-  for pair in cfg['pairs']:
-   for day in cfg['days']:await refresh_rates(rates_table(pair,day),s)
+  pairs=list(getattr(model_module,'INIT_PAIRS',cfg['pairs']))
+  days=list(getattr(model_module,'INIT_DAYS',cfg['days']))
+  if not pairs or not days or set(pairs)-set(cfg['pairs']) or set(days)-set(cfg['days']):raise HTTPException(503,'Init scope is outside the authorized pairs/timeframes')
+  for pair in pairs:
+   for day in days:await refresh_rates(rates_table(pair,day),s)
   async with gate.read():
    expected=None
    query=s.DATASET_QUERY or ('SELECT * FROM `'+s.DATASET_TABLE+'`' if s.DATASET_TABLE else None)
@@ -198,21 +201,28 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
    extra={}
    hook=getattr(model_module,'MODEL_INIT_READINESS',None)
    if hook:
-    extra=hook(s)
+    import inspect
+    if 'init_config' in inspect.signature(hook).parameters:
+     extra=await asyncio.to_thread(hook,s,init_config={'date_from':str(start),'date_to':str(end)})
+    else:extra=await asyncio.to_thread(hook,s)
     if hasattr(extra,'__await__'):extra=await extra
-    if extra.get('ready') is not True:raise HTTPException(503,'Model-specific dataset is not ready')
+    if extra.get('ready') is not True:raise HTTPException(503,'Model-specific dataset is not ready: '+str(extra.get('reason','readiness check failed'))[:250])
    elif not query:raise HTTPException(503,'Custom dataset requires MODEL_INIT_READINESS contract')
    slots=[{'type':tp,'var':v,'param':p} for tp in s.TYPES_RANGE for v in s.VAR_RANGE for p in s.PARAM_RANGE]
    todo=[];histories={}
-   for pair in cfg['pairs']:
-    for day in cfg['days']:
+   for pair in pairs:
+    for day in days:
      rows=[r for r in s.global_rates.get(rates_table(pair,day),[]) if start<=r['date']<=end]
      if not rows:raise HTTPException(503,'No rates for requested pair/timeframe')
      histories[str(pair)+'/'+str(day)]=rows
-     for r in rows:
+     for n,r in enumerate(rows):
       for slot in slots:todo.append(dict(slot,pair=pair,day=day,date=r['date'].strftime('%Y-%m-%d %H:%M:%S')))
+      if n%128==0:await asyncio.sleep(0)
    if not todo:raise HTTPException(503,'No cache tasks')
-   identity={'service':s.SERVICE_ID,'config':cfg['config_sha'],'dataset':digest(s.dataset),'weights':s.weight_codes,'contexts':digest(sorted((str(k),v) for k,v in s.ctx_index.items())),'urls':s.url_map,'history':digest(histories),'slots':slots,'extra':extra,'revision':s.snapshot_cache_revision,'model_code':hashlib.sha256(pathlib.Path(model_module.__file__).read_bytes()).hexdigest(),'framework_code':hashlib.sha256(pathlib.Path(engine_for.__code__.co_filename).read_bytes()).hexdigest()}
+   identity_dataset=s.dataset
+   if getattr(model_module,'INIT_DATASET_INDEX_ONLY',False):
+    identity_dataset=[r for r in s.dataset if r.get(s.DATASET_DATE_FIELD) is not None and r[s.DATASET_DATE_FIELD]<=end]
+   identity={'service':s.SERVICE_ID,'config':cfg['config_sha'],'dataset':digest(identity_dataset),'weights':s.weight_codes,'contexts':digest(sorted((str(k),v) for k,v in s.ctx_index.items())),'urls':s.url_map,'history':digest(histories),'slots':slots,'extra':extra,'revision':s.snapshot_cache_revision,'model_code':hashlib.sha256(pathlib.Path(model_module.__file__).read_bytes()).hexdigest(),'framework_code':hashlib.sha256(pathlib.Path(engine_for.__code__.co_filename).read_bytes()).hexdigest()}
    import socket
    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as route:
     route.connect((s.engine_super.url.host,int(s.engine_super.url.port or 3306)));worker_host=route.getsockname()[0]

@@ -26,6 +26,11 @@ def install_supplement(supplement):
     with _supplement_lock: _supplement = supplement
 
 
+# Init prepares only this service's declared EURUSD H1 scope.
+INIT_PAIRS = (1,)
+INIT_DAYS = (0,)
+INIT_DATASET_INDEX_ONLY = True
+
 PRETEST_ALLOW_EMPTY = True
 RATES_TABLE = 'brain_rates_eur_usd'
 FILTER_DATASET_BY_DATE = True
@@ -67,7 +72,7 @@ def encode_profile(row,param,encoder_type=4,news_policy=0,include_analogs=True):
         path=os.environ.get('MODEL100_ANALOG_INDEX_FILE','')
         if not path:
             raise ContractError('TYPE1_CAUSAL_ANALOG_INDEX_NOT_CONNECTED')
-        index=_analog_index(path,row.mode,row.dataset_version)
+        index=_analog_index(path,row.mode,os.getenv('MODEL100_ANALOG_DATASET_VERSION',row.dataset_version))
     base = Encoder(row,analog_index=index).encode(param, int(type), int(var))
     # P0-P6 retain their original source isolation. P7 adds the new sources.
     # Separate namespace: never reuse old learned weights with changed feature semantics.
@@ -133,3 +138,9 @@ def batch_model(rates: list[dict], dataset: list[dict], dates: list[datetime], *
         out[dt] = model(rates,dataset,dt,type=type,var=var,param=param,
                         dataset_index=dataset_index)
     return out
+
+
+def MODEL_INIT_READINESS(state, init_config=None):
+    # Data coverage is a deployment contract; the encoder and learner are unchanged.
+    from brain_reader import readiness
+    return readiness(state, init_config)

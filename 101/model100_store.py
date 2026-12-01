@@ -106,7 +106,7 @@ def read_context(cutoff: datetime, *, mode: str | None = None,
         rich=rich['groups']
     if not isinstance(values,list) or not isinstance(masks,list) or not isinstance(rich,Mapping):
         raise ContractError('INVALID_V2_CONTENT_SHAPE')
-    if utc(raw.get('cutoff_utc'))!=at or raw.get('mode')!=mode or raw.get('dataset_version')!=version:
+    if utc(raw.get('cutoff_utc'))!=at or raw.get('mode')!=mode or (version != 'AUTO_COMPATIBLE' and raw.get('dataset_version')!=version):
         raise ContractError('V2_ROW_IDENTITY_MISMATCH')
     if not isinstance(raw.get('schema_hash'),str) or len(raw['schema_hash'])!=64:
         raise ContractError('INVALID_SCHEMA_HASH')
@@ -123,8 +123,13 @@ def read_context(cutoff: datetime, *, mode: str | None = None,
                 _schema_hash_cache[schema_path]=digest(schema_doc) if 'config' in schema_doc and 'rich_contract' in schema_doc else None
             expected_hash=_schema_hash_cache[schema_path]
             if expected_hash is not None and expected_hash!=raw['schema_hash']:
-                raise ContractError('PINNED_SCHEMA_HASH_MISMATCH')
-    return Context(cutoff=at,mode=mode,dataset_version=version,
+                from model100_context_versions import compatible_schema
+                from export_contract import digest
+                actual_schema=raw.get('verified_schema')
+                pinned=json.loads(Path(schema_path).read_text(encoding='utf8'))
+                if version!='AUTO_COMPATIBLE' or not isinstance(actual_schema,dict) or digest(actual_schema)!=raw['schema_hash'] or not compatible_schema(pinned,actual_schema):
+                    raise ContractError('PINNED_SCHEMA_HASH_MISMATCH')
+    return Context(cutoff=at,mode=mode,dataset_version=raw['dataset_version'],
                    schema_hash=raw['schema_hash'],
                    values=tuple(num(v) if v is not None else None for v in values),
                    masks=tuple(masks),feature_order=names,rich=rich,verified=True)

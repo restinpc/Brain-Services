@@ -7,12 +7,15 @@ from datetime import timezone
 from functools import lru_cache
 from threading import RLock,local
 from time import monotonic
+from pathlib import Path
+from model100_context_versions import resolve_generations
+from export_contract import digest
 import os,json
 from export_contract import Context as VerifiedContext,utc,ContractError
 from model100_core import Context
 from event_layers import Supplement,before_hour,regime
 
-_tls=local();_lock=RLock();_snapshot=None;_loaded_at=0.
+_tls=local();_lock=RLock();_snapshot=None;_loaded_at=0.;_generation_cache={}
 
 def _connect():
     import mysql.connector
@@ -51,24 +54,67 @@ def schema(version,mode):
     if len(x)!=1:raise ContractError('NO_PINNED_SCHEMA')
     s=x[0]['schema_json'];return json.loads(s) if isinstance(s,str) else s
 
+def generations(mode,version):
+    key=(mode,version,os.environ.get('MODEL100_SCHEMA_FILE'))
+    with _lock:
+        cached=_generation_cache.get(key)
+        if cached and monotonic()-cached[0]<60:return cached[1]
+    rows=_select("SELECT dataset_version,schema_json,status_json,schema_hash FROM vlad_model100_h1_feature_sets WHERE mode=%s AND dataset_version LIKE 'model100-h1-v2full-%%'",(mode,),128)
+    for r in rows:
+        if digest(json.loads(r['schema_json']) if isinstance(r['schema_json'],str) else r['schema_json'])!=r['schema_hash']:
+            raise ContractError('REGISTRY_SCHEMA_HASH_MISMATCH')
+    pinned=json.loads(Path(os.environ['MODEL100_SCHEMA_FILE']).read_text())
+    chain=resolve_generations(rows,version,pinned)
+    with _lock:_generation_cache[key]=(monotonic(),chain)
+    return chain
+
+
 def get_context(at,mode,version):
-    s=schema(version,mode)
-    x=_select('''SELECT dataset_version,mode,cutoff_utc,schema_hash,feature_values,missing_masks,provenance,
+    chain=generations(mode,version) if version=='AUTO_COMPATIBLE' else None
+    versions=[r['dataset_version'] for r in chain] if chain else [version]
+    placeholders=','.join(['%s']*len(versions))
+    x=_select(f"""SELECT dataset_version,mode,cutoff_utc,schema_hash,feature_values,missing_masks,provenance,
                  row_hash,payload_sha256,builder_version,value_encoding,formed_at_utc,rich_context,rich_sha256,context_sha256
-                 FROM vlad_model100_h1_features WHERE dataset_version=%s AND mode=%s AND cutoff_utc=%s''',
-                 (version,mode,utc(at).replace(tzinfo=None)),1)
+                 FROM vlad_model100_h1_features WHERE dataset_version IN ({placeholders}) AND mode=%s AND cutoff_utc=%s
+                 ORDER BY FIELD(dataset_version,{placeholders}) LIMIT 1""",
+                 (*versions,mode,utc(at).replace(tzinfo=None),*versions),1)
     if not x:return None
+    actual=x[0]['dataset_version'];s=schema(actual,mode)
     c=VerifiedContext.from_export(x[0],s)
     values=[c.values[k] for k in s['feature_order']]
-    return dict(verified=True,cutoff_utc=c.cutoff,mode=mode,dataset_version=version,schema_hash=c.schema_hash,
+    return dict(verified=True,cutoff_utc=c.cutoff,mode=mode,dataset_version=actual,schema_hash=c.schema_hash,
+                requested_dataset_version=version,verified_schema=s,
                 feature_values=values,missing_masks=[int(v is None) for v in values],rich_context=c.groups)
+
+
+def readiness(state, init_config=None):
+    from datetime import datetime
+    import reverse_learning as rl
+    mode=os.environ['MODEL100_MODE'];version=os.environ['MODEL100_DATASET_VERSION']
+    chain=generations(mode,version);versions=[r['dataset_version'] for r in chain]
+    placeholders=','.join(['%s']*len(versions))
+    available={r['cutoff_utc'] for r in _select(f"SELECT DISTINCT cutoff_utc FROM vlad_model100_h1_features WHERE mode=%s AND dataset_version IN ({placeholders})",(mode,*versions),1000000)}
+    rates=state.np_rates.get('brain_rates_eur_usd')
+    if not rates:raise ContractError('NATIVE_H1_RATES_NOT_READY')
+    init_config=init_config or {}
+    start=datetime.fromisoformat(init_config.get('date_from',state.CACHE_DATE_FROM))
+    end=datetime.fromisoformat(init_config['date_to']) if init_config.get('date_to') else datetime.max
+    controls=[r['date'] for r in state.global_rates.get('brain_rates_eur_usd',[]) if start<=r['date']<=end]
+    required=set()
+    for var in state.VAR_RANGE:
+        for at in controls:
+            required.update(d for d,_ in rl.collect_extremums_back(rates,at,limit=state.ML_EXTREMUM_LIMIT,extremum_interval=var))
+    missing=required-available
+    if missing:return dict(ready=False,reason='NATIVE_EXTREMUM_CONTEXT_GAPS: '+str(len(missing))+' first='+str(min(missing)))
+    return dict(ready=True,generations=versions,required_extrema=len(required),missing_extrema=0)
+
 
 @lru_cache(maxsize=8192)
 def _regime_at_hour(at,mode,version):
     r=get_context(at,mode,version)
     if not r:return None
     return regime(Context(utc(r['cutoff_utc']),mode,version,r['schema_hash'],tuple(r['feature_values']),
-                  tuple(r['missing_masks']),tuple(schema(version,mode)['feature_order']),r['rich_context']))
+                  tuple(r['missing_masks']),tuple(schema(r['dataset_version'],mode)['feature_order']),r['rich_context']))
 
 def supplementary_snapshot(mode,version):
     """Refresh source snapshot no more than once per hour; historical clocks stay intact.

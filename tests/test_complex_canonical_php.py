@@ -43,7 +43,9 @@ class CanonicalPhpTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError,'Signal not found'):
             await ns['_fetch_one_monolith_values'](client,11,1,0,'2025-03-03 00:00:00',{'signal_id':3477,'k':0.4})
     def test_all_signal_and_rate_reads_use_canonical_connection(self):
-        for name in ['Complex_service/server.py','101/server.py','102/server.py','103/server.py']:
+        # Numeric IDs may now belong to ordinary services after fixture retirement.
+        names=['Complex_service/server.py']+[str(p.relative_to(ROOT)) for p in ROOT.glob('[0-9]*/server.py') if '__canonical_php_cache_v1' in p.read_text()]
+        for name in names:
             source=(ROOT/name).read_text()
             self.assertEqual(source.count('async with engine_super.connect() as conn:'),7,name)
             self.assertNotIn('async with engine_brain.connect()',source,name)

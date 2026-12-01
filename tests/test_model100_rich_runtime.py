@@ -37,7 +37,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(contract()['max_bytes'])
 
     def test_writer_uses_new_immutable_generation(self):
-        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-20261128')
+        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-20261201')
         self.assertEqual(runtime.VERSION if hasattr(runtime, 'VERSION') else contract()['version'], 'model100-rich-v2full-2')
 
     def test_verified_shard_reconstructs(self):
@@ -83,10 +83,10 @@ class RuntimeTests(unittest.TestCase):
     def no_pending_without_files(self,history):
         from unittest.mock import MagicMock
         state=dict(bootstrap_end_utc='2026-01-01',lanes={})
-        reg=dict(schema_json=canonical(dict(rich_contract=contract())),builder_code_sha256='code',status_json=canonical(state))
+        reg=dict(dataset_version=runtime.DATASET,schema_json=canonical(dict(rich_contract=contract())),builder_code_sha256='code',status_json=canonical(state))
         cursors=[]
         for _ in range(2):
-            main=MagicMock();main.fetchone.side_effect=[reg] if history else [reg,dict(last_cutoff=None)];main.fetchall.return_value=[]
+            main=MagicMock();main.fetchone.side_effect=[reg];main.fetchall.side_effect=[[reg],[]]
             status=MagicMock();status.fetchone.return_value=dict(status_json=canonical(state));cursors.extend([main,status])
         db=MagicMock();db.cursor.side_effect=cursors
         with patch.object(runtime,'code_hash',return_value='code'),patch.object(Path,'read_text',side_effect=AssertionError('FILE_DEPENDENCY')):
@@ -115,6 +115,32 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(store,'get_context_range',rows):
             value=asyncio.run(store.get_context(None,'2026-01-01','RESEARCH'))
         self.assertEqual(value,{'ok':True});self.assertEqual(closed,[True])
+
+    def test_native_hour_survives_missing_yahoo(self):
+        from unittest.mock import MagicMock, AsyncMock
+        from datetime import datetime
+        at,schema,row,rich,record=self.fixture()
+        state=dict(enabled=True,bootstrap_end_utc='2026-01-02T00:00:00Z',recovery_start_utc='2025-01-01',lanes={})
+        reg=dict(dataset_version=runtime.DATASET,schema_json=canonical(schema),builder_code_sha256='code',status_json=canonical(state))
+        main=MagicMock();main.fetchone.return_value=reg
+        main.fetchall.side_effect=[[reg],[{'cutoff_utc':datetime(2026,1,1,15)}]]
+        status=MagicMock();status.fetchone.return_value={'status_json':canonical(state)}
+        disabled=MagicMock();disabled.fetchone.return_value={'schema_json':'{}','status_json':'{"enabled":false}'}
+        db=MagicMock();db.cursor.side_effect=[main,status,disabled]
+        built=[]
+        def insert(db,rows,schema,version):
+            for fixed,rich in rows:
+                self.assertEqual(fixed['features']['price.missing'],1)
+                self.assertIsNone(fixed['features']['price.close'])
+                self.assertEqual(fixed['missing_masks']['price.close'],1)
+                self.assertEqual(fixed['timestamp'],at)
+                built.append(encode_context(fixed,rich,schema,version))
+            return {'inserted':len(built),'unchanged':0}
+        with tempfile.TemporaryDirectory() as d,patch.object(runtime,'RUNTIME',Path(d)),patch.object(runtime,'code_hash',return_value='code'),patch.object(runtime,'capture',new=AsyncMock(return_value=dict(prices=[],macro=[],news=[],proxy=[],gdelt=[]))),patch.object(runtime,'capture_extra',new=AsyncMock(return_value={})),patch.object(runtime,'insert_contexts',side_effect=insert):
+            result=runtime.update_v2(db,history=True)
+        self.assertEqual(result['V2_RESEARCH']['inserted'],1)
+        self.assertTrue(any('FROM brain_rates_eur_usd' in str(call) for call in main.execute.call_args_list))
+        self.assertEqual(len(built),1)
 
 
 if __name__=='__main__':unittest.main()
