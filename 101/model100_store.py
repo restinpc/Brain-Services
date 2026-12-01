@@ -34,6 +34,12 @@ def install_provider(provider: Callable[[datetime, str, str], Mapping] | None) -
         _context_cache.clear()
 
 
+def invalidate_context_cache():
+    """Historical revision changes invalidate decoded AUTO contexts, never datasets."""
+    with _lock:
+        _context_cache.clear()
+
+
 def _get_provider():
     global _cached_provider
     with _lock:

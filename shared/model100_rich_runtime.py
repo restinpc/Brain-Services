@@ -8,7 +8,7 @@ from pathlib import Path
 from .model100_h1_features import Config,canonical,digest,clock,_atomic
 from .model100_feature_store import TABLE,SETS,parsed
 from .model100_feature_cli import capture
-from .model100_rich_context import V2FeatureBuilder as FeatureBuilder
+from .model100_native_prices import NativePriceFeatureBuilder as FeatureBuilder
 from .model100_rich_context import RichContextBuilder,VERSION,GROUPS,MAX_BYTES,contract
 from .model100_rich_store import insert_contexts
 
@@ -17,7 +17,7 @@ RUNTIME=Path('/brain/model100-featurebuilder-20261109/v2-runtime')
 V1='model100-h1-v1hex-20261109'
 # New writer generation. Reader defaults in model100_rich_context/store remain
 # pinned to the existing dataset until a separately approved consumer switch.
-DATASET='model100-h1-v2full-20261201'
+DATASET='model100-h1-v2full-native-20261201'
 
 
 def code_hash():
@@ -25,7 +25,7 @@ def code_hash():
            'shared/model100_rich_store.py','shared/model100_rich_runtime.py',
            'shared/model100_h1_features.py','shared/model100_feature_sources.py',
            'shared/model100_feature_cli.py','shared/model100_feature_store.py',
-           'parser/model100_feature_store_parser.py','shared/model100_context_versions.py']
+           'parser/model100_feature_store_parser.py','shared/model100_context_versions.py','shared/model100_native_prices.py']
     return digest({n:hashlib.sha256((ROOT/n).read_bytes()).hexdigest() for n in names})
 
 
@@ -130,11 +130,11 @@ def update_v2(db,history=False):
             lower=clock(state.get('recovery_start_utc','2025-01-01')) if history else live_lower_bound(bootstrap,None)
             upper=min(now,bootstrap) if history else now
             placeholders=','.join(['%s']*len(versions))
-            c.execute(f"""SELECT DISTINCT n.date AS cutoff_utc FROM brain_rates_eur_usd n
-                         WHERE n.date>=%s AND n.date<=%s AND NOT EXISTS
+            c.execute(f"""SELECT DISTINCT DATE_ADD(n.date,INTERVAL 1 HOUR) AS cutoff_utc FROM brain_rates_eur_usd n
+                         WHERE n.date>=%s AND n.date<%s AND NOT EXISTS
                          (SELECT 1 FROM {TABLE} f WHERE f.mode=%s AND f.dataset_version IN ({placeholders})
-                          AND f.cutoff_utc=n.date) ORDER BY n.date LIMIT 256""",
-                      (lower.replace(tzinfo=None),upper.replace(tzinfo=None),mode,*versions))
+                          AND f.cutoff_utc=DATE_ADD(n.date,INTERVAL 1 HOUR)) ORDER BY n.date LIMIT 256""",
+                      ((lower-timedelta(hours=1)).replace(tzinfo=None),upper.replace(tzinfo=None),mode,*versions))
             due=[clock(r['cutoff_utc']).isoformat() for r in c.fetchall()];c.close()
             if due:
                 # Bound captures by time as well as row count on sparse gaps.
@@ -158,12 +158,18 @@ def update_v2(db,history=False):
                     # Reproducibility evidence only; the original history capture
                     # remains pinned so a retry cannot silently change old rows.
                     _atomic(latest,canonical(meta).encode())
+                from .model100_native_prices import capture_native_prices,apply_native_prices
+                native = capture_native_prices(db,clock(due[0])-timedelta(days=4),due[-1])
+                native_ref = retain(native,mode+'-native-prices')
+                extra = {**extra,'yahoo_prices':data.get('prices',[])}
+                data = apply_native_prices(data,native)
+                meta = {**meta,'native_prices':native_ref}
                 base=FeatureBuilder(data,Config(mode=mode),schema)
                 rich=RichContextBuilder(base,extra)
                 counts=insert_contexts(db,((base.build_at(t),rich.build_at(t)) for t in due),schema,version=DATASET)
                 result=dict(status='SUCCESS_NEW_DATA' if counts['inserted'] else 'SUCCESS_UNCHANGED',
                             **counts,first_cutoff=due[0],last_cutoff=due[-1],capture=meta,
-                            rich_source_diagnostics=extra.get('diagnostics',{}),batch_limit=256,calendar='BRAIN_EURUSD_H1_CUTOFF',source_generations=versions)
+                            rich_source_diagnostics=extra.get('diagnostics',{}),batch_limit=256,calendar='BRAIN_EURUSD_H1_BAR_CLOSE',source_generations=versions)
             write_status(db,mode,history,result);out[key]=result
         except Exception as e:
             db.rollback();out[key]=dict(status='FAILED_RETRY_NEXT_NATIVE_TICK',error_type=type(e).__name__,reason=str(e)[:160])

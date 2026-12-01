@@ -186,7 +186,7 @@ class RichContextBuilder:
                      semantic_metadata_status='MATCHED_ROW_VERSION' if same_version else 'VERSION_UNAVAILABLE',
                      independent_source_count=None, embedding=None,
                      temporal_uncertainty=bool(r['_uncertain']))
-            e['event_version_sha256']=digest(select(e,('event_id','event_type','cluster_id','cluster_similarity','feed','topic_id','quality_score','novelty','confirmation_count','text_sha','nlp_artifact_sha','nlp_updated_at')))
+            e['event_version_sha256']=digest(select(e,('event_id','event_type','cluster_id','cluster_similarity','feed','topic_id','topic_focus','quality_score','novelty','confirmation_count','text_sha','nlp_artifact_sha','nlp_updated_at')))
             out.append(e)
         windows = {}
         for h in (1, 3, 6, 12, 24):
@@ -379,8 +379,15 @@ class RichContextBuilder:
             derived['last_return_acceleration']=(rows[-1]['log_return']-rows[-2]['log_return']) if len(rows)>1 and rows[-1]['log_return'] is not None and rows[-2]['log_return'] is not None else None
             hi=max(r['high'] for r in rows);lo=min(r['low'] for r in rows)
             derived['position_in_72h_range']=(rows[-1]['close']-lo)/(hi-lo) if hi>lo else None
-        return {'provider':'YAHOO_EURUSD','h1_sequence':rows,'missing_calendar_hours':gaps,
-                'windows':derived,'window_unit':'CALENDAR_HOURS','no_synthetic_candles':True}
+        result = {'provider':getattr(self.base,'price_provider','YAHOO_EURUSD'),'h1_sequence':rows,'missing_calendar_hours':gaps,
+                  'windows':derived,'window_unit':'CALENDAR_HOURS','no_synthetic_candles':True}
+        if getattr(self.base,'price_provider','YAHOO_EURUSD') == 'BRAIN_EURUSD':
+            from .model100_h1_features import Config
+            auxiliary = FeatureBuilder({'prices':self.extras.get('yahoo_prices', [])},
+                                       Config(mode=self.base.config.mode, groups=('price',)))
+            result['auxiliary_yahoo'] = RichContextBuilder(auxiliary, groups=('price',))._price(t)
+            result['source_table'] = self.base.price_source_table
+        return result
 
     def _binance(self,t):
         idx=self.base.proxy;lo,hi=idx.bounds(t, 96)

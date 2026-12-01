@@ -37,7 +37,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(contract()['max_bytes'])
 
     def test_writer_uses_new_immutable_generation(self):
-        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-20261201')
+        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-native-20261201')
         self.assertEqual(runtime.VERSION if hasattr(runtime, 'VERSION') else contract()['version'], 'model100-rich-v2full-2')
 
     def test_verified_shard_reconstructs(self):
@@ -120,6 +120,8 @@ class RuntimeTests(unittest.TestCase):
         from unittest.mock import MagicMock, AsyncMock
         from datetime import datetime
         at,schema,row,rich,record=self.fixture()
+        from shared.model100_native_prices import native_schema
+        schema=native_schema(schema)
         state=dict(enabled=True,bootstrap_end_utc='2026-01-02T00:00:00Z',recovery_start_utc='2025-01-01',lanes={})
         reg=dict(dataset_version=runtime.DATASET,schema_json=canonical(schema),builder_code_sha256='code',status_json=canonical(state))
         main=MagicMock();main.fetchone.return_value=reg
@@ -136,7 +138,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(fixed['timestamp'],at)
                 built.append(encode_context(fixed,rich,schema,version))
             return {'inserted':len(built),'unchanged':0}
-        with tempfile.TemporaryDirectory() as d,patch.object(runtime,'RUNTIME',Path(d)),patch.object(runtime,'code_hash',return_value='code'),patch.object(runtime,'capture',new=AsyncMock(return_value=dict(prices=[],macro=[],news=[],proxy=[],gdelt=[]))),patch.object(runtime,'capture_extra',new=AsyncMock(return_value={})),patch.object(runtime,'insert_contexts',side_effect=insert):
+        with tempfile.TemporaryDirectory() as d,patch.object(runtime,'RUNTIME',Path(d)),patch.object(runtime,'code_hash',return_value='code'),patch.object(runtime,'capture',new=AsyncMock(return_value=dict(prices=[],macro=[],news=[],proxy=[],gdelt=[]))),patch.object(runtime,'capture_extra',new=AsyncMock(return_value={})),patch.object(runtime,'insert_contexts',side_effect=insert),patch('shared.model100_native_prices.capture_native_prices',return_value=[]):
             result=runtime.update_v2(db,history=True)
         self.assertEqual(result['V2_RESEARCH']['inserted'],1)
         self.assertTrue(any('FROM brain_rates_eur_usd' in str(call) for call in main.execute.call_args_list))

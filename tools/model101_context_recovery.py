@@ -26,7 +26,7 @@ def main():
     import mysql.connector
     db = mysql.connector.connect(host=os.environ['SUPER_HOST'], port=int(os.getenv('SUPER_PORT', '3306')),
         user=os.environ['SUPER_USER'], password=os.environ['SUPER_PASSWORD'], database='brain', autocommit=True)
-    proof = Path('/home/brain-recovery/service-init-20261201/context-recovery')
+    proof = Path('/home/brain-recovery/service-init-20261201/native-price-recovery')
     proof.mkdir(mode=0o700, parents=True, exist_ok=True)
     verified = set()
 
@@ -38,7 +38,7 @@ def main():
             state = chain[0]['state']
             versions = [r['dataset_version'] for r in chain]
             marks = ','.join(['%s'] * len(versions))
-            cur.execute(f"SELECT DISTINCT n.date FROM brain_rates_eur_usd n WHERE n.date>=%s AND n.date<=%s AND NOT EXISTS (SELECT 1 FROM vlad_model100_h1_features f WHERE f.mode=%s AND f.dataset_version IN ({marks}) AND f.cutoff_utc=n.date) ORDER BY n.date", (clock(state['recovery_start_utc']).replace(tzinfo=None), clock(state['bootstrap_end_utc']).replace(tzinfo=None), mode, *versions))
+            cur.execute(f"SELECT DISTINCT DATE_ADD(n.date,INTERVAL 1 HOUR) AS date FROM brain_rates_eur_usd n WHERE n.date>=%s AND n.date<%s AND NOT EXISTS (SELECT 1 FROM vlad_model100_h1_features f WHERE f.mode=%s AND f.dataset_version IN ({marks}) AND f.cutoff_utc=DATE_ADD(n.date,INTERVAL 1 HOUR)) ORDER BY n.date", ((clock(state['recovery_start_utc'])-timedelta(hours=1)).replace(tzinfo=None), clock(state['bootstrap_end_utc']).replace(tzinfo=None), mode, *versions))
             dates = [clock(r['date']) for r in cur.fetchall()]
             return chain, dates
         finally:
@@ -65,7 +65,8 @@ def main():
                     cur = db.cursor(dictionary=True)
                     cur.execute('SELECT schema_json FROM vlad_model100_h1_feature_sets WHERE mode=%s AND schema_hash=%s LIMIT 1', (mode, manifest['schema_hash']))
                     row = cur.fetchone(); cur.close()
-                    if not row or not compatible_schema(json.loads(row['schema_json']) if isinstance(row['schema_json'], str) else row['schema_json'], chain[0]['schema']):
+                    from shared.model100_native_prices import native_schema
+                    if not row or not compatible_schema(native_schema(json.loads(row['schema_json']) if isinstance(row['schema_json'], str) else row['schema_json']), chain[0]['schema']):
                         raise RuntimeError('PINNED_CAPTURE_FEATURE_CONTRACT_CHANGED')
                     if mode not in verified:
                         read_input(original['base']); read_input(original['extra'])

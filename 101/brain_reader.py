@@ -109,6 +109,9 @@ def readiness(state, init_config=None):
     for var in state.VAR_RANGE:
         for at in controls:
             required.update(d for d,_ in rl.collect_extremums_back(rates,at,limit=state.ML_EXTREMUM_LIMIT,extremum_interval=var))
+    if os.getenv('MODEL101_CONTEXT_CLOCK') == 'BRAIN_BAR_CLOSE':
+        from model100_native_prices import closed_context_cutoff
+        required={closed_context_cutoff(t).replace(tzinfo=None) for t in required}
     missing=required-available
     if missing:return dict(ready=False,reason='NATIVE_EXTREMUM_CONTEXT_GAPS: '+str(len(missing))+' first='+str(min(missing)))
     return dict(ready=True,generations=versions,required_extrema=len(required),missing_extrema=0)
@@ -151,8 +154,18 @@ def snapshot_contract():
     root=Path(__file__).parent
     proof=dict(schema_sha256=digest(semantic),mode=mode,source_uuid=identity,
                immutable_store='MODEL100_IMMUTABLE_HISTORY',
+               historical_revisions=sorted({r.get('state',{}).get('historical_revision') for r in chain if r.get('state',{}).get('historical_revision')}),
                reader=os.environ['MODEL100_CANONICAL_READER'],supplement=os.environ['EURUSD_NATIVE_SUPPLEMENT_PROVIDER'],
                code={f:hashlib.sha256((root/f).read_bytes()).hexdigest() for f in files})
+    global _reader_revision,_snapshot
+    revision=digest(proof)
+    with _lock:
+        if globals().get('_reader_revision') not in (None,revision):
+            from model100_store import invalidate_context_cache
+            invalidate_context_cache()
+            _regime_at_hour.cache_clear()
+            _snapshot=None
+        _reader_revision=revision
     return proof,dict(strategy='immutable-v2-canonical-reader',source_rows=stats['source_rows'],
                       source_first_cutoff=str(stats['first_cutoff']),source_last_cutoff=str(stats['last_cutoff']),
                       source_generations=versions)

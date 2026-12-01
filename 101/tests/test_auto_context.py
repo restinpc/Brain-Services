@@ -79,3 +79,24 @@ class ImmutableSourceNamespace(unittest.TestCase):
         self.assertEqual(before,after)
         self.assertEqual(metrics['source_rows'],101)
         self.assertEqual(metrics['source_generations'],['new'])
+
+
+class HistoricalRevision(unittest.TestCase):
+    def test_revision_invalidates_but_hourly_append_preserves_context_cache(self):
+        import brain_reader,model100_store
+        schema={'feature_order':fixture_names(),'config':{'mode':'RESEARCH'},'rich_contract':{'max_bytes':None}}
+        chain=[{'dataset_version':'native','schema':schema,'state':{'historical_revision':'r1'}}]
+        count=[100]
+        def select(sql,*args):
+            if 'source_uuid' in sql:return [{'source_uuid':'b1'}]
+            return [{'source_rows':count[0],'first_cutoff':'2025-01-01','last_cutoff':'2026-01-01'}]
+        env={'MODEL100_MODE':'RESEARCH','MODEL100_DATASET_VERSION':'AUTO_COMPATIBLE','MODEL100_CANONICAL_READER':'brain_reader:get_context','EURUSD_NATIVE_SUPPLEMENT_PROVIDER':'brain_reader:supplementary_snapshot'}
+        with patch.dict(os.environ,env),patch.object(brain_reader,'generations',return_value=chain),patch.object(brain_reader,'_select',side_effect=select),patch.object(model100_store,'invalidate_context_cache') as clear:
+            brain_reader._reader_revision=None
+            before,_=brain_reader.snapshot_contract()
+            count[0]+=1
+            after,_=brain_reader.snapshot_contract()
+            self.assertEqual(before,after);clear.assert_not_called()
+            chain[0]['state']['historical_revision']='r2'
+            changed,_=brain_reader.snapshot_contract()
+            self.assertNotEqual(before,changed);clear.assert_called_once()
