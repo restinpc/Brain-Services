@@ -97,7 +97,9 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
   except asyncio.CancelledError:
    state.update(state='interrupted',error='Service process interrupted',updated_at=time.time());atomic(path,state);raise
   except Exception as exc:
-   state.update(state='error',error=str(exc)[:400],updated_at=time.time());atomic(path,state)
+   import logging
+   logging.getLogger(__name__).exception('Init cache failed')
+   state.update(state='error',error=type(exc).__name__+': '+str(exc)[:350],error_type=type(exc).__name__,updated_at=time.time());atomic(path,state)
   finally:fcntl.flock(lock,fcntl.LOCK_UN);lock.close()
 
  async def lifecycle(directory,cfg,lock):
@@ -143,7 +145,9 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
   except asyncio.CancelledError:
    state.update(stage='ERROR',error='Service process interrupted',updated_at=time.time());atomic(path,state);raise
   except Exception as exc:
-   state.update(stage='ERROR',error=str(getattr(exc,'detail',exc))[:400],updated_at=time.time());atomic(path,state)
+   import logging
+   logging.getLogger(__name__).exception('Init failed at stage %s',state.get('stage'))
+   state.update(stage='ERROR',error=type(exc).__name__+': '+str(getattr(exc,'detail',exc))[:350],error_type=type(exc).__name__,updated_at=time.time());atomic(path,state)
   finally:fcntl.flock(lock,fcntl.LOCK_UN);lock.close()
 
  @app.post('/brain_init/start')
