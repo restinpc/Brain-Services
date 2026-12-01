@@ -55,6 +55,12 @@ precision_metric = 'mean'
 mode = 'RESEARCH'
 dataset_version = 'AUTO_COMPATIBLE'
 schema_file = 'model100-h1-v2full-native-20261201_RESEARCH.json'
-context_clock = 'BRAIN_BAR_CLOSE'
 analog_dataset_version = 'model100-h1-v2full-20261109b'
 # Actual verified reader is configured through MODEL100_CANONICAL_READER env.
+
+# Input-price timestamp contract; generic conversion is owned by Framework.
+[input_time.sources.brain_rates_eur_usd]
+timeframe = 'H1'
+timezone = 'UTC'
+timestamp_semantics = 'bar_open'
+context_semantics = 'bar_close'

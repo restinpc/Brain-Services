@@ -108,7 +108,9 @@ class NativeClockIntegration(unittest.TestCase):
   from datetime import datetime,timedelta,timezone
   at=datetime(2026,11,15,22,tzinfo=timezone.utc)
   sentinel=object()
-  with patch.dict(os.environ,{'MODEL101_CONTEXT_CLOCK':'BRAIN_BAR_CLOSE'}),patch.object(model,'read_context',return_value=sentinel) as read,patch.object(model,'encode_profile',return_value={'same':1}) as encode:
+  import brain_framework
+  cfg={'input_time':{'sources':{'brain_rates_eur_usd':{'timeframe':'H1','timezone':'UTC','timestamp_semantics':'bar_open','context_semantics':'bar_close'}}}}
+  with patch.object(brain_framework,'get_service_config',return_value=cfg),patch.object(model,'read_context',return_value=sentinel) as read,patch.object(model,'encode_profile',return_value={'same':1}) as encode:
    for tp in model.TYPES_RANGE:
     for var in model.VAR_RANGE:
      for param in model.PARAM_RANGE:

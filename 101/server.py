@@ -16,7 +16,6 @@ service = cfg['service']
 _defaults = {
     'MODEL100_DATASET_VERSION': cfg['model100']['dataset_version'],
     'MODEL100_MODE': cfg['model100']['mode'],
-    'MODEL101_CONTEXT_CLOCK': cfg['model100']['context_clock'],
     'MODEL100_ANALOG_DATASET_VERSION': cfg['model100']['analog_dataset_version'],
     'MODEL100_CANONICAL_READER': 'brain_reader:get_context',
     'MODEL100_SCHEMA_FILE': str(Path(__file__).with_name(

@@ -1525,6 +1525,41 @@ def _timeframe_seconds(is_daily: bool) -> int:
     return 86400 if is_daily else 3600
 
 
+def model_input_cutoff(value: datetime, source: str, *, config=None) -> datetime:
+    """Resolve a configured source timestamp to the feature cutoff; default is unchanged.
+
+    This adapts input clocks only. Cache keys, control dates, extrema and learning
+    remain on their established clocks. No missing or future bar is fabricated.
+    """
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+    settings = (get_service_config() if config is None else config).get('input_time', {})
+    if not settings:
+        return value
+    sources = settings.get('sources', {})
+    if source not in sources:
+        raise ValueError('INPUT_TIME_SOURCE_NOT_CONFIGURED:' + source)
+    contract = sources[source]
+    frame = contract.get('timeframe')
+    if frame not in ('H1', 'D1'):
+        raise ValueError('INPUT_TIME_UNSUPPORTED_TIMEFRAME')
+    semantics = contract.get('timestamp_semantics')
+    if semantics not in ('bar_open', 'bar_close') or contract.get('context_semantics') != 'bar_close':
+        raise ValueError('INPUT_TIME_UNSUPPORTED_SEMANTICS')
+    zone = ZoneInfo(contract['timezone'])
+    if value.tzinfo is None:
+        early, late = value.replace(tzinfo=zone, fold=0), value.replace(tzinfo=zone, fold=1)
+        if early.utcoffset() != late.utcoffset():
+            raise ValueError('INPUT_TIME_AMBIGUOUS_OR_NONEXISTENT_LOCAL_CLOCK')
+        value = early
+    local = value.astimezone(zone)
+    if local != _normalize_frame_date(local, frame == 'D1'):
+        raise ValueError('INPUT_TIME_UNALIGNED_BAR')
+    if semantics == 'bar_open':
+        local += _timeframe_delta(frame == 'D1')
+    return local.astimezone(timezone.utc)
+
+
 def _normalize_frame_date(dt: datetime, is_daily: bool) -> datetime:
     if is_daily:
         return dt.replace(hour=0, minute=0, second=0, microsecond=0)

@@ -109,9 +109,8 @@ def readiness(state, init_config=None):
     for var in state.VAR_RANGE:
         for at in controls:
             required.update(d for d,_ in rl.collect_extremums_back(rates,at,limit=state.ML_EXTREMUM_LIMIT,extremum_interval=var))
-    if os.getenv('MODEL101_CONTEXT_CLOCK') == 'BRAIN_BAR_CLOSE':
-        from shared.model100_native_prices import closed_context_cutoff
-        required={closed_context_cutoff(t).replace(tzinfo=None) for t in required}
+    from brain_framework import model_input_cutoff
+    required={model_input_cutoff(t,'brain_rates_eur_usd').replace(tzinfo=None) for t in required}
     missing=required-available
     if missing:return dict(ready=False,reason='NATIVE_EXTREMUM_CONTEXT_GAPS: '+str(len(missing))+' first='+str(min(missing)))
     return dict(ready=True,generations=versions,required_extrema=len(required),missing_extrema=0)

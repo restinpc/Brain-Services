@@ -2,7 +2,7 @@ import copy
 import unittest
 from shared.model100_h1_features import Config, FeatureBuilder, clock
 from shared.model100_rich_context import V2FeatureBuilder, RichContextBuilder, contract, unpack
-from shared.model100_native_prices import native_schema, apply_native_prices, closed_context_cutoff, NativePriceFeatureBuilder
+from shared.model100_native_prices import native_schema, apply_native_prices, NativePriceFeatureBuilder
 from shared.model100_context_versions import compatible_schema
 
 class NativePrices(unittest.TestCase):
@@ -47,7 +47,9 @@ class NativePrices(unittest.TestCase):
         self.assertNotIn('primary_price',schema['input_contracts'])
 
     def test_closed_clock_across_weekend_is_not_next_observed_bar(self):
-        self.assertEqual(closed_context_cutoff('2026-11-13T23:00:00+00:00'),clock('2026-11-14T00:00:00+00:00'))
+        from shared.brain_framework import model_input_cutoff
+        cfg={'input_time':{'sources':{'brain':{'timeframe':'H1','timezone':'UTC','timestamp_semantics':'bar_open','context_semantics':'bar_close'}}}}
+        self.assertEqual(model_input_cutoff(clock('2026-11-13T23:00:00+00:00'),'brain',config=cfg),clock('2026-11-14T00:00:00+00:00'))
 
     def test_yahoo_cannot_replace_or_blend_native_price(self):
         data,cfg,schema,rows=self.fixture()

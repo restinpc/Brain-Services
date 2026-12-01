@@ -1,4 +1,7 @@
 import asyncio,importlib.util,sys,pickle,os
+import tempfile
+_numba_cache=tempfile.TemporaryDirectory(prefix='brain-reverse-parity-')
+os.environ['NUMBA_CACHE_DIR']=_numba_cache.name
 from datetime import datetime,timedelta
 import numpy as np
 sys.path.insert(0,'/brain/Brain-Services/shared')

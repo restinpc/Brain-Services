@@ -38,10 +38,6 @@ def apply_native_prices(data, rows):
     return out
 
 
-def closed_context_cutoff(bar_open):
-    return clock(bar_open) + timedelta(hours=1)
-
-
 class NativePriceFeatureBuilder(V2FeatureBuilder):
     """Opt-in V2 contract adapter. V1 and original Model100 code remain unchanged."""
     def __init__(self, data, config, schema):

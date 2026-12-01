@@ -37,7 +37,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(contract()['max_bytes'])
 
     def test_writer_uses_new_immutable_generation(self):
-        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-native-20261201b')
+        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-native-20261201c')
         self.assertEqual(runtime.VERSION if hasattr(runtime, 'VERSION') else contract()['version'], 'model100-rich-v2full-2')
 
     def test_verified_shard_reconstructs(self):
