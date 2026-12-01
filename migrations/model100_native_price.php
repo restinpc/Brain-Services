@@ -64,12 +64,12 @@ PY;
   }
   if($repairs){
    $receipt='/home/brain-recovery/service-init-20261201/native-price-boundary-before.json';
-   if(file_exists($receipt))throw new RuntimeException('BOUNDARY_RECEIPT_EXISTS');
+   if(file_exists($receipt))$receipt.='.'.gmdate('YmdHis');
    $f=fopen($receipt,'x');chmod($receipt,0600);fwrite($f,json_encode($repairs,JSON_THROW_ON_ERROR));fflush($f);fsync($f);fclose($f);
    $db->begin_transaction();
    try{
     foreach($repairs as$r){
-     $q=$db->prepare("UPDATE vlad_model100_h1_feature_sets SET status_json=? WHERE dataset_version=? AND mode=? AND status_json=?");
+     $q=$db->prepare("UPDATE vlad_model100_h1_feature_sets SET status_json=? WHERE dataset_version=? AND mode=? AND CAST(status_json AS CHAR)=?");
      $q->bind_param('ssss',$r['after'],$new,$r['mode'],$r['before']);$q->execute();
      if($q->affected_rows!==1)throw new RuntimeException('BOUNDARY_CONCURRENT_UPDATE');
      $q->close();
