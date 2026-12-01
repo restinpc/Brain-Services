@@ -1,0 +1,7 @@
+{
+  "dataset_version": "model100-h1-v2full-20261109b",
+  "mode": "RESEARCH",
+  "records": 148257,
+  "sha256_uncompressed_jsonl": "961881a460a754a87b471675fee9c64e5db752e438ee9f0ad8977aa2f79c26da",
+  "version": "model100-causal-analogs-v1"
+}
