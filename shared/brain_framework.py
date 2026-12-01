@@ -6345,6 +6345,7 @@ def build_app(model_module) -> FastAPI:
         return {
             "status": "ok", "version": f"1.{version}.0",
             "mode": MODE, "name": s.NODE_NAME, "text": s.SERVICE_TEXT,
+            "service_id": s.SERVICE_ID,
             "metadata": {
                 "framework_version":  FRAMEWORK_VERSION,
                 "framework_sha":      _FRAMEWORK_SHA256,
