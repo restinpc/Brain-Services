@@ -100,3 +100,19 @@ class HistoricalRevision(unittest.TestCase):
             chain[0]['state']['historical_revision']='r2'
             changed,_=brain_reader.snapshot_contract()
             self.assertNotEqual(before,changed);clear.assert_called_once()
+
+
+class NativeClockIntegration(unittest.TestCase):
+ def test_all_120_slots_use_closed_native_cutoff_without_altering_slots(self):
+  import model
+  from datetime import datetime,timedelta,timezone
+  at=datetime(2026,11,15,22,tzinfo=timezone.utc)
+  sentinel=object()
+  with patch.dict(os.environ,{'MODEL101_CONTEXT_CLOCK':'BRAIN_BAR_CLOSE'}),patch.object(model,'read_context',return_value=sentinel) as read,patch.object(model,'encode_profile',return_value={'same':1}) as encode:
+   for tp in model.TYPES_RANGE:
+    for var in model.VAR_RANGE:
+     for param in model.PARAM_RANGE:
+      self.assertEqual(model.model([],[],at,type=tp,var=var,param=param),{'same':1})
+      self.assertEqual(read.call_args.args,(at+timedelta(hours=1),))
+      self.assertEqual(encode.call_args.args,(sentinel,param))
+   self.assertEqual(read.call_count,120)
