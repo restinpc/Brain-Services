@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 load_dotenv()
 _shared=os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','shared')
 sys.path.insert(1,_shared)
+sys.path.insert(2,os.path.abspath(os.path.join(_shared,'..')))
 import tomllib
 from pathlib import Path
 cfg = tomllib.loads(Path(__file__).with_name('config.toml').read_text(encoding='utf8'))

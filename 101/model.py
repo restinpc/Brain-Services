@@ -62,7 +62,7 @@ def model(rates: list[dict], dataset: list[dict], date: datetime, *,
     if type not in TYPES_RANGE or var not in VAR_RANGE or param not in PARAM_RANGE:
         raise ContractError("UNKNOWN_MODEL_CONFIG")
     if os.getenv('MODEL101_CONTEXT_CLOCK') == 'BRAIN_BAR_CLOSE':
-        from model100_native_prices import closed_context_cutoff
+        from shared.model100_native_prices import closed_context_cutoff
         at = closed_context_cutoff(at)
     return encode_profile(read_context(at),param)
 
