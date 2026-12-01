@@ -41,5 +41,5 @@ app=build_app(model)
 if __name__=='__main__':
     import uvicorn
     cfg=get_service_config() or {}
-    uvicorn.run('server:app', host='127.0.0.1',
+    uvicorn.run('server:app', host=str((cfg.get('service') or {}).get('host','0.0.0.0')),
                 port=int((cfg.get('service') or {}).get('port',8960)), reload=False)

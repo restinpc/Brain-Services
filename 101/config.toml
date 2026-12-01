@@ -5,6 +5,7 @@
 [service]
 id = 101
 port = 8964
+host = '0.0.0.0'
 name = 'brain-eurusd-h1-native-ml-s101'
 text = 'EURUSD H1 event context and native reverse learning v0.4'
 
