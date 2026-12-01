@@ -179,7 +179,7 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
  from cache_helper import _cache_get,cache_hash
  async def plan(cfg):
   if not s.last_reload:raise HTTPException(503,'Initial dataset preparation not completed')
-  if not s.weight_codes:raise HTTPException(503,'Model weight dictionary is not ready')
+  if s.WEIGHTS_TABLE and not s.weight_codes:raise HTTPException(503,'Model weight dictionary is not ready')
   if (s.CTX_TABLE or s.CTX_QUERY) and not s.ctx_index:raise HTTPException(503,'Model context dictionary is not ready')
   if not s.compute_worker:raise HTTPException(503,'Init requires existing local compute-worker role')
   if s.dynamic_cache_stale:raise HTTPException(503,'Historical cache is stale; existing dataset repair required')
