@@ -23,7 +23,7 @@ try {
  foreach($rows as&$r){$mode=$db->real_escape_string($r['mode']);$r['last_cutoff']=$db->query("SELECT MAX(cutoff_utc) FROM vlad_model100_h1_features WHERE dataset_version='$old' AND mode='$mode'")->fetch_row()[0];if(!$r['last_cutoff'])throw new RuntimeException('SOURCE_PROGRESS_REQUIRED');}unset($r);
  $python=<<<'PY'
 import sys,json
-from shared.model100_h1_features import digest,canonical
+from shared.model100_h1_features import digest,canonical,clock
 from shared.model100_rich_context import contract
 from shared.model100_native_prices import native_schema
 from shared.model100_rich_runtime import code_hash,DATASET
@@ -32,11 +32,13 @@ out=[]
 for row in json.load(sys.stdin):
  schema=json.loads(row['schema_json'])
  assert digest(schema)==row['schema_hash'],'SOURCE_SCHEMA_DRIFT'
+ source_state=json.loads(row['status_json'])
+ boundary=max(clock(row['last_cutoff']),clock(source_state['bootstrap_end_utc']))
  previous=dict(schema['rich_contract'])
  assert previous==contract(),'FEATURE_CONTRACT_CHANGE'
  schema['rich_contract']=contract()
  schema=native_schema(schema)
- out.append(dict(mode=row['mode'],schema_hash=digest(schema),schema_json=canonical(schema),builder_code_sha256=code_hash(),builder_version=row['builder_version'],status_json=canonical(dict(enabled=True,bootstrap_end_utc=row['last_cutoff']+'+00:00',bootstrap_rows=0,history_policy='NATIVE_H1_GAP_RECOVERY',recovery_start_utc='2024-12-01T00:00:00+00:00',historical_revision=DATASET,lanes={},cutover_note='Native Brain closed OHLC primary, distinct full-history contract; preserve old Model100 rows.'))))
+ out.append(dict(mode=row['mode'],schema_hash=digest(schema),schema_json=canonical(schema),builder_code_sha256=code_hash(),builder_version=row['builder_version'],status_json=canonical(dict(enabled=True,bootstrap_end_utc=boundary.isoformat(),bootstrap_rows=0,history_policy='NATIVE_H1_GAP_RECOVERY',recovery_start_utc='2024-12-01T00:00:00+00:00',historical_revision=DATASET,lanes={},cutover_note='Native Brain closed OHLC primary, distinct full-history contract; preserve old Model100 rows.'))))
 print(json.dumps(out))
 PY;
  $pipes=[];$proc=proc_open(['python3','-c',$python],[0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']],$pipes,'/brain/Brain-Services');
@@ -50,7 +52,32 @@ PY;
  if($existing){
   if(count($existing)!==2)throw new RuntimeException('PARTIAL_TARGET_REGISTRY');
   foreach($existing as$r){$p=array_values(array_filter($plan,fn($p)=>$p['mode']===$r['mode']))[0];if($r['schema_hash']!==$p['schema_hash']||$r['builder_code_sha256']!==$p['builder_code_sha256'])throw new RuntimeException('TARGET_REGISTRY_DRIFT');}
-  echo json_encode(['status'=>'ALREADY_APPLIED','dataset'=>$new])."\n";exit;
+  $repairs=[];
+  foreach($plan as$p){
+   $mode=$db->real_escape_string($p['mode']);
+   $before=$db->query("SELECT status_json FROM vlad_model100_h1_feature_sets WHERE dataset_version='$new' AND mode='$mode'")->fetch_row()[0];
+   $state=json_decode($before,true,512,JSON_THROW_ON_ERROR);$expected=json_decode($p['status_json'],true,512,JSON_THROW_ON_ERROR);
+   if(strtotime($state['bootstrap_end_utc'])<strtotime($expected['bootstrap_end_utc'])){
+    $state['bootstrap_end_utc']=$expected['bootstrap_end_utc'];
+    $repairs[]=['mode'=>$p['mode'],'before'=>$before,'after'=>json_encode($state,JSON_THROW_ON_ERROR)];
+   }
+  }
+  if($repairs){
+   $receipt='/home/brain-recovery/service-init-20261201/native-price-boundary-before.json';
+   if(file_exists($receipt))throw new RuntimeException('BOUNDARY_RECEIPT_EXISTS');
+   $f=fopen($receipt,'x');chmod($receipt,0600);fwrite($f,json_encode($repairs,JSON_THROW_ON_ERROR));fflush($f);fsync($f);fclose($f);
+   $db->begin_transaction();
+   try{
+    foreach($repairs as$r){
+     $q=$db->prepare("UPDATE vlad_model100_h1_feature_sets SET status_json=? WHERE dataset_version=? AND mode=? AND status_json=?");
+     $q->bind_param('ssss',$r['after'],$new,$r['mode'],$r['before']);$q->execute();
+     if($q->affected_rows!==1)throw new RuntimeException('BOUNDARY_CONCURRENT_UPDATE');
+     $q->close();
+    }
+    $db->commit();
+   }catch(Throwable$e){$db->rollback();throw$e;}
+  }
+  echo json_encode(['status'=>'ALREADY_APPLIED','dataset'=>$new,'boundary_repairs'=>count($repairs)])."\n";exit;
  }
  $path='/home/brain-recovery/service-init-20261201/native-price-registry-before.json';
  if(file_exists($path))throw new RuntimeException('RECEIPT_ALREADY_EXISTS');
