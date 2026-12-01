@@ -37,7 +37,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(contract()['max_bytes'])
 
     def test_writer_uses_new_immutable_generation(self):
-        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-native-20261201c')
+        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-native-20261201d')
         self.assertEqual(runtime.VERSION if hasattr(runtime, 'VERSION') else contract()['version'], 'model100-rich-v2full-2')
 
     def test_verified_shard_reconstructs(self):
@@ -144,5 +144,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(any('FROM brain_rates_eur_usd' in str(call) for call in main.execute.call_args_list))
         self.assertEqual(len(built),1)
 
+
+class BoundedReplay(unittest.TestCase):
+    def test_existing_four_day_research_capture_window(self):
+        data={'capture_mode':'RESEARCH','news':[{'press':'cnn','source_id':i,'date_dt':d} for i,d in enumerate(['2024-01-01','2026-01-01','2026-01-03','2027-01-01'])]}
+        extra={'news':[{'press':'cnn','source_id':i} for i in range(4)]}
+        new,enriched=runtime.bounded_research_news(data,extra,'2026-01-04','2026-01-05')
+        self.assertEqual([r['source_id'] for r in new['news']],[1,2])
+        self.assertEqual([r['source_id'] for r in enriched['news']],[1,2])
+        self.assertEqual(len(data['news']),4)
+    def test_strict_receipt_clock_capture_is_not_filtered_by_publication(self):
+        data={'capture_mode':'STRICT_ASOF','news':[]};extra={}
+        a,b=runtime.bounded_research_news(data,extra,'2026-01-04','2026-01-05')
+        self.assertIs(a,data);self.assertIs(b,extra)
 
 if __name__=='__main__':unittest.main()

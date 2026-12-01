@@ -17,7 +17,7 @@ RUNTIME=Path('/brain/model100-featurebuilder-20261109/v2-runtime')
 V1='model100-h1-v1hex-20261109'
 # New writer generation. Reader defaults in model100_rich_context/store remain
 # pinned to the existing dataset until a separately approved consumer switch.
-DATASET='model100-h1-v2full-native-20261201c'
+DATASET='model100-h1-v2full-native-20261201d'
 
 
 def code_hash():
@@ -104,6 +104,21 @@ def live_lower_bound(bootstrap,last):
     return max(boundary,clock(last)-timedelta(days=7)) if last else boundary
 
 
+def bounded_research_news(data,extra,start,end):
+    """Apply the existing source-capture date window to a retained full snapshot.
+
+    Four preceding days exceed every V2 news/previous-window dependency (48h).
+    Keep the original retained SHA references; never refit or rewrite source rows.
+    STRICT_ASOF receipt-time admission is left entirely to its existing builder.
+    """
+    if data.get('capture_mode') != 'RESEARCH':
+        return data,extra
+    lower=clock(start)-timedelta(days=4);upper=clock(end)
+    news=[r for r in data.get('news',[]) if clock(r.get('date_dt')) and lower<=clock(r['date_dt'])<=upper]
+    keys={(r['press'],int(r['source_id'])) for r in news}
+    return {**data,'news':news},{**extra,'news':[r for r in extra.get('news',[]) if (r['press'],int(r['source_id'])) in keys]}
+
+
 def update_v2(db,history=False):
     out={};now=datetime.now(timezone.utc).replace(minute=0,second=0,microsecond=0)
     for mode in ('RESEARCH','STRICT_ASOF'):
@@ -158,6 +173,7 @@ def update_v2(db,history=False):
                     # Reproducibility evidence only; the original history capture
                     # remains pinned so a retry cannot silently change old rows.
                     _atomic(latest,canonical(meta).encode())
+                data,extra=bounded_research_news(data,extra,due[0],due[-1])
                 from .model100_native_prices import capture_native_prices,apply_native_prices
                 native = capture_native_prices(db,clock(due[0])-timedelta(days=4),due[-1])
                 native_ref = retain(native,mode+'-native-prices')
