@@ -26,7 +26,17 @@ def capture_native_prices(db, start, end):
         cur.execute('SELECT id,date,open,close,max,min FROM brain_rates_eur_usd '
                     'WHERE date>=%s AND date<%s ORDER BY date,id',
                     (clock(start).replace(tzinfo=None), clock(end).replace(tzinfo=None)))
-        return [{**r, 'date': r['date'].isoformat()} for r in cur.fetchall()]
+        rows = []
+        for r in cur.fetchall():
+            r = {**r, 'date': r['date'].isoformat()}
+            if rows and rows[-1]['date'] == r['date']:
+                previous = rows[-1]
+                if any(previous[k] != r[k] for k in ('open', 'close', 'max', 'min')):
+                    raise ValueError('CONFLICTING_NATIVE_PRICE_HOUR')
+                previous.setdefault('duplicate_native_candle_ids', [previous['id']]).append(r['id'])
+            else:
+                rows.append(r)
+        return rows
     finally:
         cur.close()
 
@@ -63,6 +73,8 @@ class NativePriceFeatureBuilder(V2FeatureBuilder):
         row = self.native_rows[clock(proof['bar_open'])]
         history = [self.native_rows[clock(r['bar_open'])] for r in self.prices
                    if clock(proof['bar_open'])-timedelta(hours=72) <= clock(r['bar_open']) <= clock(proof['bar_open']) and r['_at'] <= t]
+        if 'duplicate_native_candle_ids' in row:
+            proof['duplicate_native_candle_ids'] = row['duplicate_native_candle_ids']
         proof.update(provider=self.price_provider, source_table=self.price_source_table,
                      source=self.price_provider, native_candle_id=row['id'], rowset_sha256=digest(history),
                      assumption=PRICE_CONTRACT['research_availability'])

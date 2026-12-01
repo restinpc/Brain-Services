@@ -72,3 +72,23 @@ class NativePrices(unittest.TestCase):
         self.assertEqual(first,unpack(rich.build_at(cutoff)))
         expected=RichContextBuilder(FeatureBuilder({'prices':yahoo},cfg),groups=('price',))._price(clock(cutoff))
         self.assertEqual(first['groups']['price']['auxiliary_yahoo'],expected)
+
+
+    def test_exact_native_duplicates_keep_all_ids_without_blending(self):
+        from shared.model100_native_prices import capture_native_prices
+        class Cursor:
+            def execute(self,*a): pass
+            def fetchall(self): return self.rows
+            def close(self): pass
+        class DB:
+            def cursor(self,**kw): return cursor
+        _,_,_,rows=self.fixture()
+        rows[0]['date']=clock(rows[0]['date'])
+        cursor=Cursor();cursor.rows=[rows[0],{**rows[0],'id':13}]
+        got=capture_native_prices(DB(),rows[0]['date'],rows[0]['date'])
+        self.assertEqual(len(got),1)
+        self.assertEqual(got[0]['duplicate_native_candle_ids'],[12,13])
+        self.assertEqual(got[0]['close'],rows[0]['close'])
+        cursor.rows=[rows[0],{**rows[0],'id':13,'close':1.99}]
+        with self.assertRaisesRegex(ValueError,'CONFLICTING_NATIVE_PRICE_HOUR'):
+            capture_native_prices(DB(),rows[0]['date'],rows[0]['date'])

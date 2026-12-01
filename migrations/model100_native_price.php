@@ -17,7 +17,7 @@ $lease=BrainParserWriterFence::acquireForRegisteredTable('vlad_model100_h1_featu
 if($lease===false)throw new RuntimeException('WRITER_BUSY');
 try {
  if($db->query("SELECT GET_LOCK('model100-h1-feature-store',0)")->fetch_row()[0]!=1)throw new RuntimeException('WRITER_BUSY');
- $old='model100-h1-v2full-native-20261201c';$new='model100-h1-v2full-native-20261201d';
+ $old='model100-h1-v2full-native-20261201d';$new='model100-h1-v2full-native-20261201e';
  $rows=$db->query("SELECT * FROM vlad_model100_h1_feature_sets WHERE dataset_version='$old' ORDER BY mode")->fetch_all(MYSQLI_ASSOC);
  if(count($rows)!==2)throw new RuntimeException('SOURCE_REGISTRY_REQUIRED');
  foreach($rows as&$r){$mode=$db->real_escape_string($r['mode']);$r['last_cutoff']=$db->query("SELECT MAX(cutoff_utc) FROM vlad_model100_h1_features WHERE dataset_version='$old' AND mode='$mode'")->fetch_row()[0];if(!$r['last_cutoff'])throw new RuntimeException('SOURCE_PROGRESS_REQUIRED');}unset($r);
@@ -27,7 +27,7 @@ from shared.model100_h1_features import digest,canonical,clock
 from shared.model100_rich_context import contract
 from shared.model100_native_prices import native_schema
 from shared.model100_rich_runtime import code_hash,DATASET
-assert DATASET=='model100-h1-v2full-native-20261201d'
+assert DATASET=='model100-h1-v2full-native-20261201e'
 out=[]
 for row in json.load(sys.stdin):
  schema=json.loads(row['schema_json'])
@@ -79,7 +79,7 @@ PY;
   }
   echo json_encode(['status'=>'ALREADY_APPLIED','dataset'=>$new,'boundary_repairs'=>count($repairs)])."\n";exit;
  }
- $path='/home/brain-recovery/service-init-20261201/native-price-d-registry-before.json';
+ $path='/home/brain-recovery/service-init-20261201/native-price-e-registry-before.json';
  if(file_exists($path))throw new RuntimeException('RECEIPT_ALREADY_EXISTS');
  $f=fopen($path,'x');chmod($path,0600);fwrite($f,json_encode(['old'=>$rows,'plan'=>$plan,'at'=>gmdate('c')],JSON_THROW_ON_ERROR));fflush($f);fsync($f);fclose($f);
  $db->begin_transaction();
