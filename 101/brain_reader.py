@@ -76,6 +76,7 @@ def get_context(at,mode,version):
     # Select only the tiny PK first. Sorting large rich JSON rows can exhaust
     # MySQL's sort buffer even for a single hour; the full read is an exact PK.
     present={r['dataset_version'] for r in _select(f"SELECT dataset_version FROM vlad_model100_h1_features WHERE dataset_version IN ({placeholders}) AND mode=%s AND cutoff_utc=%s",(*versions,mode,utc(at).replace(tzinfo=None)),len(versions))}
+    if len(present)>1:raise ContractError('AMBIGUOUS_IMMUTABLE_CONTEXT_GENERATIONS')
     actual=next((v for v in versions if v in present),None)
     if actual is None:return None
     x=_select("""SELECT dataset_version,mode,cutoff_utc,schema_hash,feature_values,missing_masks,provenance,
