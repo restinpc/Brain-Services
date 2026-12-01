@@ -17,6 +17,14 @@ def canonical(value):
   raise TypeError(type(v).__name__)
  return json.dumps(value,default=encode,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False)
 def digest(value):return hashlib.sha256(canonical(value).encode()).hexdigest()
+def cache_end(cfg, live_cutoff, fresh_lag_days):
+ """Freeze this Init's eligible calendar range; subsequent new days are separate work."""
+ end=min(datetime.datetime.fromisoformat(cfg['date_to']),live_cutoff)
+ if cfg.get('requested_at'):
+  requested=datetime.datetime.fromisoformat(cfg['requested_at'])
+  day=(requested-datetime.timedelta(days=fresh_lag_days)).date()
+  end=min(end,datetime.datetime.combine(day,datetime.time.max))
+ return end
 def atomic(path,value):
  tmp=path.with_name(path.name+'.'+str(os.getpid())+'.tmp')
  try:
@@ -184,7 +192,7 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
   if not s.compute_worker:raise HTTPException(503,'Init requires existing local compute-worker role')
   if s.dynamic_cache_stale:raise HTTPException(503,'Historical cache is stale; existing dataset repair required')
   if s.dynamic_status.get('last_error') or s.dynamic_status.get('aux_last_error'):raise HTTPException(503,'Dataset synchronization is degraded')
-  start=datetime.datetime.fromisoformat(cfg['date_from']);end=min(datetime.datetime.fromisoformat(cfg['date_to']),cutoff())
+  start=datetime.datetime.fromisoformat(cfg['date_from']);end=cache_end(cfg,cutoff(),s.CACHE_FRESH_LAG_DAYS)
   if start>end:raise HTTPException(503,'No eligible historical cache interval')
   pairs=list(getattr(model_module,'INIT_PAIRS',cfg['pairs']))
   days=list(getattr(model_module,'INIT_DAYS',cfg['days']))
