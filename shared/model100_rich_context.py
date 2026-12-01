@@ -134,6 +134,12 @@ class RichContextBuilder:
         self.groups = tuple(groups)
         self.news_extra = {(r['press'], int(r['source_id'])): r for r in self.extras.get('news', [])}
         self.proxy_extra={r['event_time_utc']:r for r in self.extras.get('proxy',[])}
+        self.auxiliary_price_builder = None
+        if getattr(base,'price_provider','YAHOO_EURUSD') == 'BRAIN_EURUSD':
+            from .model100_h1_features import Config
+            auxiliary = FeatureBuilder({'prices':self.extras.get('yahoo_prices', [])},
+                                       Config(mode=base.config.mode, groups=('price',)))
+            self.auxiliary_price_builder = RichContextBuilder(auxiliary, groups=('price',))
         self.forecasts_by_target=defaultdict(list)
         for r in getattr(base,'forecast_vintages',[]):
             self.forecasts_by_target[(r['target_original_sha256'],str(r.get('reference_period'))[:10])].append(r)
@@ -382,10 +388,7 @@ class RichContextBuilder:
         result = {'provider':getattr(self.base,'price_provider','YAHOO_EURUSD'),'h1_sequence':rows,'missing_calendar_hours':gaps,
                   'windows':derived,'window_unit':'CALENDAR_HOURS','no_synthetic_candles':True}
         if getattr(self.base,'price_provider','YAHOO_EURUSD') == 'BRAIN_EURUSD':
-            from .model100_h1_features import Config
-            auxiliary = FeatureBuilder({'prices':self.extras.get('yahoo_prices', [])},
-                                       Config(mode=self.base.config.mode, groups=('price',)))
-            result['auxiliary_yahoo'] = RichContextBuilder(auxiliary, groups=('price',))._price(t)
+            result['auxiliary_yahoo'] = self.auxiliary_price_builder._price(t)
             result['source_table'] = self.base.price_source_table
         return result
 

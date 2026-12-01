@@ -57,3 +57,16 @@ class NativePrices(unittest.TestCase):
         old=V2FeatureBuilder({**data,'prices':yahoo},cfg,schema)
         self.assertEqual(old.build_at('2026-11-15T23:00:00+00:00')['features']['price.close'],1.6)
         self.assertEqual(old.build_at('2026-11-15T23:00:00+00:00')['provenance']['price']['provider'],'YAHOO_EURUSD')
+
+    def test_auxiliary_index_reused_with_identical_context_values(self):
+        data,cfg,schema,rows=self.fixture()
+        yahoo=[dict(date=rows[0]['date'],open=1.5,close=1.6,max=1.7,min=1.4)]
+        base=NativePriceFeatureBuilder(apply_native_prices(data,rows),cfg,native_schema(schema))
+        rich=RichContextBuilder(base,{'yahoo_prices':yahoo},groups=('price',))
+        auxiliary=rich.auxiliary_price_builder
+        cutoff='2026-11-15T23:00:00+00:00'
+        first=unpack(rich.build_at(cutoff))
+        self.assertIs(rich.auxiliary_price_builder,auxiliary)
+        self.assertEqual(first,unpack(rich.build_at(cutoff)))
+        expected=RichContextBuilder(FeatureBuilder({'prices':yahoo},cfg),groups=('price',))._price(clock(cutoff))
+        self.assertEqual(first['groups']['price']['auxiliary_yahoo'],expected)

@@ -17,7 +17,7 @@ $lease=BrainParserWriterFence::acquireForRegisteredTable('vlad_model100_h1_featu
 if($lease===false)throw new RuntimeException('WRITER_BUSY');
 try {
  if($db->query("SELECT GET_LOCK('model100-h1-feature-store',0)")->fetch_row()[0]!=1)throw new RuntimeException('WRITER_BUSY');
- $old='model100-h1-v2full-20261201';$new='model100-h1-v2full-native-20261201';
+ $old='model100-h1-v2full-native-20261201';$new='model100-h1-v2full-native-20261201b';
  $rows=$db->query("SELECT * FROM vlad_model100_h1_feature_sets WHERE dataset_version='$old' ORDER BY mode")->fetch_all(MYSQLI_ASSOC);
  if(count($rows)!==2)throw new RuntimeException('SOURCE_REGISTRY_REQUIRED');
  foreach($rows as&$r){$mode=$db->real_escape_string($r['mode']);$r['last_cutoff']=$db->query("SELECT MAX(cutoff_utc) FROM vlad_model100_h1_features WHERE dataset_version='$old' AND mode='$mode'")->fetch_row()[0];if(!$r['last_cutoff'])throw new RuntimeException('SOURCE_PROGRESS_REQUIRED');}unset($r);
@@ -27,7 +27,7 @@ from shared.model100_h1_features import digest,canonical,clock
 from shared.model100_rich_context import contract
 from shared.model100_native_prices import native_schema
 from shared.model100_rich_runtime import code_hash,DATASET
-assert DATASET=='model100-h1-v2full-native-20261201'
+assert DATASET=='model100-h1-v2full-native-20261201b'
 out=[]
 for row in json.load(sys.stdin):
  schema=json.loads(row['schema_json'])
@@ -38,7 +38,7 @@ for row in json.load(sys.stdin):
  assert previous==contract(),'FEATURE_CONTRACT_CHANGE'
  schema['rich_contract']=contract()
  schema=native_schema(schema)
- out.append(dict(mode=row['mode'],schema_hash=digest(schema),schema_json=canonical(schema),builder_code_sha256=code_hash(),builder_version=row['builder_version'],status_json=canonical(dict(enabled=True,bootstrap_end_utc=boundary.isoformat(),bootstrap_rows=0,history_policy='NATIVE_H1_GAP_RECOVERY',recovery_start_utc='2024-12-01T00:00:00+00:00',historical_revision=DATASET,lanes={},cutover_note='Native Brain closed OHLC primary, distinct full-history contract; preserve old Model100 rows.'))))
+ out.append(dict(mode=row['mode'],schema_hash=digest(schema),schema_json=canonical(schema),builder_code_sha256=code_hash(),builder_version=row['builder_version'],status_json=canonical(dict(enabled=True,bootstrap_end_utc=boundary.isoformat(),bootstrap_rows=0,history_policy='NATIVE_H1_GAP_RECOVERY',recovery_start_utc='2024-12-01T00:00:00+00:00',historical_revision=source_state['historical_revision'],history_source_version=row['dataset_version'],lanes={},cutover_note='Native Brain closed OHLC primary, distinct full-history contract; preserve old Model100 rows.'))))
 print(json.dumps(out))
 PY;
  $pipes=[];$proc=proc_open(['python3','-c',$python],[0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']],$pipes,'/brain/Brain-Services');
@@ -63,7 +63,7 @@ PY;
    }
   }
   if($repairs){
-   $receipt='/home/brain-recovery/service-init-20261201/native-price-boundary-before.json';
+   $receipt='/home/brain-recovery/service-init-20261201/native-price-b-boundary-before.json';
    if(file_exists($receipt))$receipt.='.'.gmdate('YmdHis');
    $f=fopen($receipt,'x');chmod($receipt,0600);fwrite($f,json_encode($repairs,JSON_THROW_ON_ERROR));fflush($f);fsync($f);fclose($f);
    $db->begin_transaction();
@@ -79,7 +79,7 @@ PY;
   }
   echo json_encode(['status'=>'ALREADY_APPLIED','dataset'=>$new,'boundary_repairs'=>count($repairs)])."\n";exit;
  }
- $path='/home/brain-recovery/service-init-20261201/native-price-registry-before.json';
+ $path='/home/brain-recovery/service-init-20261201/native-price-b-registry-before.json';
  if(file_exists($path))throw new RuntimeException('RECEIPT_ALREADY_EXISTS');
  $f=fopen($path,'x');chmod($path,0600);fwrite($f,json_encode(['old'=>$rows,'plan'=>$plan,'at'=>gmdate('c')],JSON_THROW_ON_ERROR));fflush($f);fsync($f);fclose($f);
  $db->begin_transaction();
