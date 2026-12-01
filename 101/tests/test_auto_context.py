@@ -42,3 +42,40 @@ class AutomaticContext(unittest.TestCase):
         self.actual['rich_contract']['availability']='FUTURE';self.raw['schema_hash']=digest(self.actual)
         with self.assertRaisesRegex(ContractError,'PINNED_SCHEMA'):
             read_context(T,mode='RESEARCH',version='AUTO_COMPATIBLE')
+
+
+class ImmutableSourceNamespace(unittest.TestCase):
+    def test_append_changes_metrics_not_cache_namespace(self):
+        import asyncio,model,brain_reader
+        contract={'schema':'same','code':'same','source_uuid':'same'}
+        count=[100]
+        def snapshot():return copy.deepcopy(contract),{'source_rows':count[0]}
+        async def run():
+            with patch.object(brain_reader,'snapshot_contract',side_effect=snapshot):
+                ns=model.dataset_snapshot_factory(None)
+                await ns.refresh();before=ns.revision
+                count[0]=101
+                self.assertFalse(await ns.refresh())
+                self.assertEqual(ns.revision,before)
+                self.assertEqual(ns.metrics['source_rows'],101)
+                contract['schema']='changed'
+                self.assertTrue(await ns.refresh())
+                self.assertNotEqual(ns.revision,before)
+        asyncio.run(run())
+
+    def test_concrete_generation_is_separate_from_semantic_contract(self):
+        import brain_reader
+        schema={'feature_order':fixture_names(),'config':{'mode':'RESEARCH'},'rich_contract':{'max_bytes':524288}}
+        chain=[{'dataset_version':'old','schema':schema}]
+        count=[100]
+        def select(sql,*args):
+            if 'source_uuid' in sql:return [{'source_uuid':'canonical-b1'}]
+            return [{'source_rows':count[0],'first_cutoff':'2025-01-01','last_cutoff':'2026-01-01'}]
+        env={'MODEL100_MODE':'RESEARCH','MODEL100_DATASET_VERSION':'AUTO_COMPATIBLE','MODEL100_CANONICAL_READER':'brain_reader:get_context','EURUSD_NATIVE_SUPPLEMENT_PROVIDER':'brain_reader:supplementary_snapshot'}
+        with patch.dict(os.environ,env),patch.object(brain_reader,'generations',return_value=chain),patch.object(brain_reader,'_select',side_effect=select):
+            before,metrics=brain_reader.snapshot_contract()
+            chain[0]['dataset_version']='new';schema['rich_contract']['max_bytes']=None;count[0]=101
+            after,metrics=brain_reader.snapshot_contract()
+        self.assertEqual(before,after)
+        self.assertEqual(metrics['source_rows'],101)
+        self.assertEqual(metrics['source_generations'],['new'])

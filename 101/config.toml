@@ -29,7 +29,9 @@ ml_batch_size = 300
 
 [dataset]
 # Small hourly index only: never SELECT full 7.46 GB rich_context into Framework RAM.
-query = "SELECT DISTINCT cutoff_utc AS date FROM vlad_model100_h1_features WHERE dataset_version LIKE 'model100-h1-v2full-%' AND mode='RESEARCH' AND cutoff_utc >= '2025-01-01' ORDER BY cutoff_utc"
+# The canonical reader is lazy; existing NamespaceSnapshot tracks the immutable
+# source contract, not an hourly-changing duplicate index of timestamps.
+query = ''
 engine = 'super'
 date_field = 'date'
 key_field = 'date'

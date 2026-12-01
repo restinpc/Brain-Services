@@ -137,3 +137,22 @@ def supplementary_snapshot(mode,version):
         rates=_select('SELECT * FROM vlad_mt_rates_h1 WHERE source_id=%s AND symbol=%s',('mt5-eurusd-01','EURUSD'),limit)
         bank=Supplement(reaction,surprise,rates,regime_lookup=lambda at:_regime_at_hour(before_hour(at),mode,version))
         _snapshot=((mode,version),bank);_loaded_at=monotonic();return bank
+
+
+def snapshot_contract():
+    import copy,hashlib
+    mode=os.environ['MODEL100_MODE'];version=os.environ['MODEL100_DATASET_VERSION']
+    chain=generations(mode,version);versions=[r['dataset_version'] for r in chain]
+    semantic=copy.deepcopy(chain[0]['schema']);semantic['rich_contract']['max_bytes']=None
+    marks=','.join(['%s']*len(versions))
+    stats=_select(f"SELECT COUNT(*) AS source_rows,MIN(cutoff_utc) AS first_cutoff,MAX(cutoff_utc) AS last_cutoff FROM vlad_model100_h1_features WHERE mode=%s AND dataset_version IN ({marks})",(mode,*versions),1)[0]
+    identity=_select('SELECT @@server_uuid AS source_uuid',(),1)[0]['source_uuid']
+    files=['model.py','model100_core.py','model100_store.py','model100_analogs.py','event_layers.py','brain_reader.py','export_contract.py','config.toml','analogs/full_analogs_09b.jsonl.gz.manifest.json']
+    root=Path(__file__).parent
+    proof=dict(schema_sha256=digest(semantic),mode=mode,source_uuid=identity,
+               immutable_store='MODEL100_IMMUTABLE_HISTORY',
+               reader=os.environ['MODEL100_CANONICAL_READER'],supplement=os.environ['EURUSD_NATIVE_SUPPLEMENT_PROVIDER'],
+               code={f:hashlib.sha256((root/f).read_bytes()).hexdigest() for f in files})
+    return proof,dict(strategy='immutable-v2-canonical-reader',source_rows=stats['source_rows'],
+                      source_first_cutoff=str(stats['first_cutoff']),source_last_cutoff=str(stats['last_cutoff']),
+                      source_generations=versions)

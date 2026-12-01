@@ -29,7 +29,6 @@ def install_supplement(supplement):
 # Init prepares only this service's declared EURUSD H1 scope.
 INIT_PAIRS = (1,)
 INIT_DAYS = (0,)
-INIT_DATASET_INDEX_ONLY = True
 
 PRETEST_ALLOW_EMPTY = True
 RATES_TABLE = 'brain_rates_eur_usd'
@@ -144,3 +143,20 @@ def MODEL_INIT_READINESS(state, init_config=None):
     # Data coverage is a deployment contract; the encoder and learner are unchanged.
     from brain_reader import readiness
     return readiness(state, init_config)
+
+
+_context_namespace={'context_contract':None}
+_context_metrics={}
+
+def dataset_snapshot_factory(gate):
+    # Reuse Framework's existing custom-loader adapter. Immutable context inserts
+    # cannot revise an already computed historical result; a contract/code change
+    # receives a different namespace. No feature or training calculation changes.
+    from brain_framework import NamespaceSnapshot
+    def load():
+        from brain_reader import snapshot_contract
+        contract,metrics=snapshot_contract()
+        _context_metrics.clear();_context_metrics.update(metrics)
+        return {'context_contract':contract}
+    return NamespaceSnapshot(_context_namespace,('context_contract',),gate=gate,
+                             loader=load,describe=lambda:dict(_context_metrics))

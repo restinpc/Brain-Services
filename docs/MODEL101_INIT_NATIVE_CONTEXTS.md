@@ -26,7 +26,8 @@ continue from actual missing keys. No additional scheduler or writer is created.
 
 Init is restricted to the service's EURUSD H1 scope, with all 120 Param/Type/Var
 combinations. Dataset completeness and every required 50-extremum window are
-checked before cache construction. Fresh source arrivals beyond the frozen cache
-cutoff do not invalidate the historical index-only identity. CPU work yields to
+checked before cache construction. The existing NamespaceSnapshot adapter tracks a schema/code/immutable-store
+contract; source row counts and new hours are separate freshness metrics.
+Appending immutable contexts does not invalidate already correct historical cache. CPU work yields to
 health/status requests. Optional weight dictionaries are required only when configured.
 READY does not activate a model, create trading signals or change training flags.

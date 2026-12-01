@@ -219,14 +219,11 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
       for slot in slots:todo.append(dict(slot,pair=pair,day=day,date=r['date'].strftime('%Y-%m-%d %H:%M:%S')))
       if n%128==0:await asyncio.sleep(0)
    if not todo:raise HTTPException(503,'No cache tasks')
-   identity_dataset=s.dataset
-   if getattr(model_module,'INIT_DATASET_INDEX_ONLY',False):
-    identity_dataset=[r for r in s.dataset if r.get(s.DATASET_DATE_FIELD) is not None and r[s.DATASET_DATE_FIELD]<=end]
-   identity={'service':s.SERVICE_ID,'config':cfg['config_sha'],'dataset':digest(identity_dataset),'weights':s.weight_codes,'contexts':digest(sorted((str(k),v) for k,v in s.ctx_index.items())),'urls':s.url_map,'history':digest(histories),'slots':slots,'extra':extra,'revision':s.snapshot_cache_revision,'model_code':hashlib.sha256(pathlib.Path(model_module.__file__).read_bytes()).hexdigest(),'framework_code':hashlib.sha256(pathlib.Path(engine_for.__code__.co_filename).read_bytes()).hexdigest()}
+   identity={'service':s.SERVICE_ID,'config':cfg['config_sha'],'dataset':digest(s.dataset),'weights':s.weight_codes,'contexts':digest(sorted((str(k),v) for k,v in s.ctx_index.items())),'urls':s.url_map,'history':digest(histories),'slots':slots,'extra':extra,'revision':s.snapshot_cache_revision,'model_code':hashlib.sha256(pathlib.Path(model_module.__file__).read_bytes()).hexdigest(),'framework_code':hashlib.sha256(pathlib.Path(engine_for.__code__.co_filename).read_bytes()).hexdigest()}
    import socket
    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as route:
     route.connect((s.engine_super.url.host,int(s.engine_super.url.port or 3306)));worker_host=route.getsockname()[0]
-   return {'worker_host':worker_host,'identity':identity,'tasks':todo,'summary':{'loaded_rows':len(s.dataset),'source_rows':expected,'weights':len(s.weight_codes),'date_from':str(start),'date_to':str(end),'tasks':len(todo)}}
+   return {'worker_host':worker_host,'identity':identity,'tasks':todo,'summary':{'loaded_rows':len(s.dataset),'source_rows':expected,'custom_dataset':extra,'weights':len(s.weight_codes),'date_from':str(start),'date_to':str(end),'tasks':len(todo)}}
  async def compute(task):
   from cache_helper import _rj_encode,_rj_decode
   response=await values(**task)
@@ -244,26 +241,64 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
    reports=await peer_reports(s.engine_super,cfg)
    addresses={cfg['nodes'][i]:str(ipaddress.ip_address(r['worker_host'])) for i,r in enumerate(reports)}
    port=urllib.parse.urlsplit(s.service_url).port
+   slot_params={}
+   for slot_index,task in enumerate(p['tasks']):
+    if slot_index%512==0:await asyncio.sleep(0)
+    key=tuple(task[k] for k in ('type','var','param'))
+    if key not in slot_params:
+     params=values_params(dict(zip(('type','var','param'),key)))
+     slot_params[key]=(params,cache_hash(params))
+   async with s.engine_cache.connect() as conn:
+    existing=(await conn.execute(text('SELECT pair,day_flag,params_hash,date_val FROM `'+s.cache_table+'` WHERE service_url=:url AND date_val>=:start AND date_val<=:end'),{'url':s.service_url,'start':datetime.datetime.fromisoformat(cfg['date_from']),'end':datetime.datetime.fromisoformat(cfg['date_to'])})).fetchall()
+   present=set(existing);queues=[[] for _ in cfg['nodes']]
+   for index,task in enumerate(p['tasks']):
+    params,ph=slot_params[tuple(task[k] for k in ('type','var','param'))]
+    key=(task['pair'],task['day'],ph,datetime.datetime.fromisoformat(task['date']))
+    if key not in present:queues[index%4].append(task)
+    if index%512==0:await asyncio.sleep(0)
+   progress={'publication_total':len(p['tasks']),'publication_done':len(p['tasks'])-sum(map(len,queues))}
+   path=ROOT/str(s.SERVICE_ID)/cfg['run']/'cache.json';last_report=0.
+   def report_publication(force=False):
+    nonlocal last_report
+    if not force and time.monotonic()-last_report<5:return
+    state=json.loads(path.read_text()) if path.exists() else {}
+    state.update(progress,updated_at=time.time());atomic(path,state);last_report=time.monotonic()
+   report_publication(True)
+   from cache_helper import _rj_encode,_rj_decode
    async with httpx.AsyncClient(timeout=300,trust_env=False) as client:
-    for index,task in enumerate(p['tasks']):
-     if await cache_read(task) is not None:continue
-     host=addresses[cfg['nodes'][index%4]]
+    async def publish_node(node_index):
+     host=addresses[cfg['nodes'][node_index]]
      if ':' in host:host='['+host+']'
-     args={k:task[k] for k in ['pair','day','type','var','param']}
-     response=await client.get('http://'+host+':'+str(port)+'/values',params={**args,'date':task['date']})
-     response.raise_for_status();payload=response.json()
-     if payload.get('status')!='ok' or not isinstance(payload.get('payLoad'),dict):raise RuntimeError('INIT_COMPUTE_VALUES_FAILED')
-     params=values_params({k:task[k] for k in ['type','var','param']})
-     await _cache_set(s.engine_cache,s.service_url,task['pair'],task['day'],datetime.datetime.fromisoformat(task['date']),params,cache_hash(params),payload['payLoad'],table_name=s.cache_table)
-     if await cache_read(task) is None:raise RuntimeError('INIT_CANONICAL_CACHE_PUBLICATION_FAILED')
+     for task in queues[node_index]:
+      args={k:task[k] for k in ['pair','day','type','var','param']}
+      response=await client.get('http://'+host+':'+str(port)+'/values',params={**args,'date':task['date']})
+      response.raise_for_status();payload=response.json()
+      if payload.get('status')!='ok' or not isinstance(payload.get('payLoad'),dict):raise RuntimeError('INIT_COMPUTE_VALUES_FAILED: '+str(payload.get('error','invalid payload'))[:200])
+      params,ph=slot_params[tuple(task[k] for k in ('type','var','param'))]
+      await _cache_set(s.engine_cache,s.service_url,task['pair'],task['day'],datetime.datetime.fromisoformat(task['date']),params,ph,payload['payLoad'],table_name=s.cache_table)
+      stored=await cache_read(task)
+      if stored is None or digest(stored)!=digest(_rj_decode(_rj_encode(payload['payLoad']))):raise RuntimeError('INIT_CANONICAL_CACHE_PUBLICATION_FAILED')
+      progress['publication_done']+=1;report_publication()
+    workers=[asyncio.create_task(publish_node(i)) for i in range(len(queues))]
+    try:await asyncio.gather(*workers)
+    except BaseException:
+     for worker in workers:worker.cancel()
+     await asyncio.gather(*workers,return_exceptions=True)
+     raise
+   report_publication(True)
   else:
    deadline=time.monotonic()+3600
-   for task in selected:
+   path=ROOT/str(s.SERVICE_ID)/cfg['run']/'cache.json'
+   for index,task in enumerate(selected):
     while await cache_read(task) is None:
      if time.monotonic()>deadline:raise RuntimeError('INIT_CANONICAL_CACHE_WAIT_TIMEOUT')
      remote=await peer_reports(s.engine_super,cfg)
      if any(n.get('stage')=='ERROR' for n in remote):raise RuntimeError('Init cache publisher failed')
      await asyncio.sleep(5)
+    deadline=time.monotonic()+3600
+    if index%64==0 or index+1==len(selected):
+     state=json.loads(path.read_text()) if path.exists() else {}
+     state.update(publication_done=index+1,publication_total=len(selected),updated_at=time.time());atomic(path,state)
  install(app,s.SERVICE_ID,plan,compute,cache_read,lambda cfg:peer_reports(s.engine_super,cfg),prepare_cache)
 
 def install_complex(app,namespace):
