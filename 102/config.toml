@@ -22,7 +22,29 @@ shared_legacy_compatible = false
 batch_model_size = 1000
 
 [dataset]
-engine = "brain"
+engine = "super"
+# Canonical B1 source; publication values stay in Brain, identity is known as-of release.
+query = """
+SELECT b.Id AS id, i.event_id, b.Url AS url, b.CurrencyCode AS currency_code,
+       b.Importance AS importance, b.ForecastValue AS forecast_value,
+       b.PreviousValue AS previous_value, b.OldPreviousValue AS old_previous_value,
+       b.ActualValue AS actual_value, b.FullDate AS event_time, b.FullDate AS date,
+       b.EventType AS event_type,
+       CASE WHEN i.event_id IS NULL THEN 'SOURCE_EVENT_ID_UNAVAILABLE'
+            WHEN i.known_from>b.FullDate THEN 'IDENTITY_NOT_KNOWN_AT_RELEASE'
+            ELSE 'ASOF_CANONICAL_CATALOG' END AS event_identity_status
+FROM brain.brain_calendar b
+LEFT JOIN (
+ SELECT Url,MIN(EventId) AS event_id,MIN(FullDate) AS known_from
+ FROM vlad.brain_calendar
+ WHERE Url IS NOT NULL AND Url<>'' AND EventId IS NOT NULL AND FullDate IS NOT NULL
+ GROUP BY Url HAVING COUNT(DISTINCT EventId)=1
+) i ON b.Url=i.Url AND i.known_from<=b.FullDate
+WHERE b.ActualValue IS NOT NULL AND b.Processed=1 AND b.FullDate IS NOT NULL
+  AND b.Url IS NOT NULL AND b.CurrencyCode IS NOT NULL
+  AND (b.EventType IS NULL OR b.EventType NOT IN (2))
+ORDER BY b.FullDate,b.Id
+"""
 filter_by_date = true
 key_field = "event_id"
 model_can_filter = true

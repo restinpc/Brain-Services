@@ -20,20 +20,8 @@ SERVICE_TEXT='Экономический календарь MQL — Extended Mac
 RATES_TABLE='brain_rates_eur_usd'
 DATASET_ENGINE='brain'
 DATASET_KEY='event_id'
-# Based on the actual Model42 model.py + context_idx.py from Brain-Services(9).zip.
-# EventId is taken directly from each publication; no future/global URL->ID mapping.
-DATASET_QUERY='''
-SELECT EventId AS event_id, Url AS url, CurrencyCode AS currency_code,
-       Importance AS importance, ForecastValue AS forecast_value,
-       PreviousValue AS previous_value, OldPreviousValue AS old_previous_value,
-       ActualValue AS actual_value, FullDate AS event_time, FullDate AS date,
-       EventType AS event_type
-FROM brain_calendar
-WHERE ActualValue IS NOT NULL AND Processed=1 AND FullDate IS NOT NULL
-  AND Url IS NOT NULL AND EventId IS NOT NULL AND CurrencyCode IS NOT NULL
-  AND (EventType IS NULL OR EventType NOT IN (2))
-ORDER BY FullDate
-'''
+# Source identity is configured as-of publication; never replace it with row Id.
+DATASET_QUERY=None
 WEIGHTS_TABLE='brain_calendar_weights'
 WEIGHTS_CODE_COLUMN='weight_code'
 CTX_QUERY='SELECT weight_code FROM brain_calendar_weights'
@@ -48,6 +36,8 @@ PARAM_RANGE=['0','1','2']
 CACHE_DATE_FROM='2025-01-15'
 CFG_PATH=Path(__file__).with_name('config.toml')
 CFG=tomllib.loads(CFG_PATH.read_text(encoding='utf-8'))
+DATASET_QUERY=CFG['dataset']['query']
+DATASET_ENGINE=CFG['dataset']['engine']
 USE_EML_VALUES=eml_enabled(CFG)
 # Model102 reserves type/var/param for EML; old ML requires its own configuration.
 if CFG.get('ml', {}).get('enabled', False):
@@ -151,3 +141,19 @@ def model(rates,dataset,date,*,type=0,var=0,param='0',dataset_index=None):
 def batch_model(rates,dataset,dates,*,type=0,var=0,param='0',dataset_index=None):
     mode,direction,p=parse_params(type,var,param)
     return _predict_many(dataset,dates,dataset_index or {},mode,direction,p)
+
+
+def MODEL_INIT_READINESS(state,init_config=None):
+    """Source-specific coverage. Existing FeatureIndex excludes rows without identity."""
+    from collections import Counter
+    if not state.dataset:
+        return {'ready':False,'reason':'MQL_DATASET_EMPTY'}
+    quality=Counter(r.get('event_identity_status','UNSPECIFIED') for r in state.dataset)
+    resolved=sum(r.get('event_id') is not None for r in state.dataset)
+    if not resolved:
+        return {'ready':False,'reason':'MQL_CANONICAL_EVENT_IDENTITIES_UNAVAILABLE'}
+    return {'ready':True,'source_rows':len(state.dataset),'resolved_event_identity_rows':resolved,
+            'unresolved_event_identity_rows':len(state.dataset)-resolved,
+            'identity_quality':dict(sorted(quality.items())),
+            'identity_policy':'UNIQUE_CANONICAL_URL_KNOWN_NO_LATER_THAN_RELEASE',
+            'unresolved_policy':'RETAIN_SOURCE_ROW_EXCLUDE_FROM_FEATURES_NO_SYNTHETIC_ID'}
