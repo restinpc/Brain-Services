@@ -1,0 +1,62 @@
+import unittest,tempfile,pathlib,sys,json,time,asyncio
+from fastapi import FastAPI,HTTPException
+from fastapi.testclient import TestClient
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'shared'))
+import service_init as impl
+
+class InitTests(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory();impl.ROOT=pathlib.Path(self.tmp.name);self.run='a'*32;self.sid=9101
+  self.dir=impl.ROOT/str(self.sid)/self.run;self.dir.mkdir(parents=True,mode=0o700)
+  self.dir.parent.chmod(0o700);impl.ROOT.chmod(0o700)
+  self.cfg={'actor':999,'model':self.sid,'run':self.run,'token':'token','node_index':0,'jobs':[1,2,3,4]}
+  self.req=self.dir/'request.json';self.req.write_text(json.dumps(self.cfg));self.req.chmod(0o600)
+  self.calls=[];self.cache={};self.inject_failure=None;self.bad_peers=False;self.bad_readback=False;self.identity='fixed';self.incomplete=False
+  async def plan(cfg):
+   if self.incomplete:raise HTTPException(503,'Dataset source has 16 rows but only 8 loaded')
+   return {'identity':self.identity,'tasks':[{'i':i} for i in range(16)],'summary':{'loaded':16,'source':16}}
+  async def compute(task):
+   if task['i']==self.inject_failure:raise RuntimeError('Injected transient failure')
+   self.calls.append(task['i']);self.cache[task['i']]={'x':task['i']};await asyncio.sleep(.01)
+   return {'status':'ok','payLoad':self.cache[task['i']]}
+  async def read(task):return None if self.bad_readback else self.cache.get(task['i'])
+  async def peers(cfg):
+   p=self.dir/'init.json';state=json.loads(p.read_text()) if p.exists() else {}
+   rows=[dict(state,node=i) for i in range(4)]
+   if self.bad_peers:rows[3]['identity']='different'
+   return rows
+  app=FastAPI();impl.install(app,self.sid,plan,compute,read,peers);self.client=TestClient(app);self.client.__enter__()
+  self.headers={'x-brain-init-token':'token'};self.url='/brain_init/start?run='+self.run
+ def tearDown(self):self.client.__exit__(None,None,None);self.tmp.cleanup()
+ def state(self):return self.client.get('/brain_init/status?run='+self.run,headers=self.headers).json()['init']
+ def wait(self,stage):
+  for _ in range(200):
+   s=self.state()
+   if s['stage']==stage:return s
+   time.sleep(.01)
+  self.failTest(str(s))
+ def start(self):return self.client.post(self.url,headers=self.headers)
+ def test_unauthorized(self):self.assertEqual(self.client.post(self.url).status_code,403)
+ def test_wrong_actor(self):
+  self.cfg['actor']=1;self.req.write_text(json.dumps(self.cfg));self.assertEqual(self.start().status_code,403)
+ def test_unsafe_permissions(self):self.req.chmod(0o644);self.assertEqual(self.start().status_code,403)
+ def test_symlink(self):
+  target=self.dir/'other.json';self.req.rename(target);self.req.symlink_to(target);self.assertEqual(self.start().status_code,403)
+ def test_invalid_run(self):self.assertEqual(self.client.get('/brain_init/status?run=../a',headers=self.headers).status_code,400)
+ def test_full_cycle_and_partition(self):
+  self.start();s=self.wait('READY');self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[0,4,8,12])
+ def test_duplicate_and_ready_noop(self):
+  self.start();self.start();self.wait('READY');self.start();self.assertEqual(self.calls,[0,4,8,12])
+ def test_resume_only_unfinished(self):
+  self.inject_failure=4;self.start();s=self.wait('ERROR');self.assertEqual(s['cache']['done'],1)
+  self.inject_failure=None;self.start();self.wait('READY');self.assertEqual(self.calls,[0,4,8,12])
+ def test_data_mismatch_blocks_cache(self):
+  self.bad_peers=True;self.start();self.wait('ERROR');self.assertEqual(self.calls,[])
+ def test_readback_required(self):
+  self.bad_readback=True;self.start();s=self.wait('ERROR');self.assertIn('READBACK',s['error']);self.assertEqual(s['cache']['done'],0)
+ def test_completeness_failure(self):
+  self.incomplete=True;r=self.client.get('/brain_init/manifest?run='+self.run,headers=self.headers);self.assertEqual(r.status_code,503);self.assertEqual(self.calls,[])
+ def test_no_model_training_or_reset_calls(self):
+  source=pathlib.Path(impl.__file__).read_text();self.assertNotIn('UPDATE brain_models',source);self.assertNotIn('TRUNCATE',source);self.assertNotIn('DELETE FROM',source)
+
+if __name__=='__main__':unittest.main(verbosity=2)

@@ -13,9 +13,9 @@ from .model100_h1_features import canonical, digest, clock, number, HOUR, EventI
 VERSION = 'model100-rich-v2full-2'
 DATASET = 'model100-h1-v2full-20261109b'
 GROUPS = ('news', 'macro', 'price', 'gdelt', 'binance', 'cftc', 'fxcm')
-# Bounded transport ceiling, not a feature selection rule. Full admitted
-# contexts exceeded 512 KiB without violating any per-group content bound.
-MAX_BYTES = 1048576
+# No application byte ceiling. Source selection and integrity checks remain;
+# the configured database protocol is the effective transport boundary.
+MAX_BYTES = None
 
 
 def contract():
@@ -156,7 +156,7 @@ class RichContextBuilder:
                    'groups': {k: methods[k](t) for k in self.groups}}
         encoded = pack(context)
         encoded['group_sha256']={k:digest(v) for k,v in encoded['groups'].items()}
-        if len(canonical(encoded).encode()) > MAX_BYTES:
+        if MAX_BYTES is not None and len(canonical(encoded).encode()) > MAX_BYTES:
             raise ValueError('RICH_CONTEXT_SIZE_LIMIT')
         return encoded
 

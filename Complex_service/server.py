@@ -732,6 +732,9 @@ async def patch_service():
     return {"status": "ok", "version": new}
 
 
+from service_init import install_complex
+install_complex(app, globals())
+
 if __name__ == "__main__":
     import asyncio as _asyncio
     async def _get_workers():
@@ -747,3 +750,4 @@ if __name__ == "__main__":
     except Exception as e:
         log(f"Critical: {e!r}", NODE_NAME, level="error", force=True)
         send_error_trace(e, NODE_NAME)
+

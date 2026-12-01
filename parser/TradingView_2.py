@@ -142,7 +142,9 @@ class TradingViewMacroCollector:
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         """
         with self.engine.begin() as conn:
-            conn.execute(text(create_sql))
+            _ddl_exists = conn.execute(text("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:table LIMIT 1"), {"table": self.table_name})
+            if _ddl_exists.first() is None:
+                conn.execute(text(create_sql))
 
         # На существующей таблице из дампа был только PRIMARY(id).
         # Индекс нужен для быстрых rolling-upsert/backfill по диапазонам дат.

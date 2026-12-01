@@ -1426,6 +1426,27 @@ def _load_service_config(model_dir: str) -> dict:
     """
     import os
 
+    # Host-only deltas stay out of Git; shared model defaults remain canonical.
+    local_path = os.path.join(model_dir, "config.local.json")
+    local_config = {}
+    if os.path.exists(local_path):
+        with open(local_path, "r", encoding="utf-8") as handle:
+            local_config = _json_cfg.load(handle)
+        if not isinstance(local_config, dict):
+            raise ValueError("config.local.json must contain an object")
+
+    def apply_local(data):
+        def merge(base, patch):
+            for key, value in patch.items():
+                if value is None:
+                    base.pop(key, None)
+                elif isinstance(value, dict) and isinstance(base.get(key), dict):
+                    merge(base[key], value)
+                else:
+                    base[key] = value
+            return base
+        return merge(data, local_config)
+
     toml_path = os.path.join(model_dir, "config.toml")
     if os.path.exists(toml_path):
         try:
@@ -1438,7 +1459,7 @@ def _load_service_config(model_dir: str) -> dict:
                 with open(toml_path, "rb") as f:
                     data = tomli.load(f)
             log(f"   config: {toml_path}", "brain-framework", force=True)
-            return data
+            return apply_local(data)
         except ImportError:
             log("   config: tomli not installed, trying config.json",
                 "brain-framework", level="warning")
@@ -1451,13 +1472,13 @@ def _load_service_config(model_dir: str) -> dict:
             with open(json_path, "r", encoding="utf-8") as f:
                 data = _json_cfg.load(f)
             log(f"   config: {json_path}", "brain-framework", force=True)
-            return data
+            return apply_local(data)
         except Exception as e:
             log(f"   config: json error — {e}", "brain-framework", level="error")
 
     log("   config: no config file, using model.py attributes",
         "brain-framework", force=True)
-    return {}
+    return apply_local({})
 
 
 # ── run_standard_model v21 ────────────────────────────────────────────────────
@@ -8318,4 +8339,9 @@ def build_app(model_module) -> FastAPI:
             "results": results,
         })
 
+    # Init is owned by the microservice; legacy Models Init is independent.
+    from service_init import install_framework
+    install_framework(app, s, model_module, ep_values, _refresh_rates, _rates_table,
+                      _values_params, _cache_cutoff_dt, _model_state_gate, _engine_for)
     return app
+

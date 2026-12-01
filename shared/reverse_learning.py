@@ -1441,7 +1441,6 @@ class ReverseStore:
             return None
 
         if not row:
-            self._universe_cache[cache_key] = None
             return None
 
         try:

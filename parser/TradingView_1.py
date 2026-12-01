@@ -281,33 +281,36 @@ def backfill_missing_columns():
 
     TMP = "_backfill_tmp"
     try:
-        hist_df.to_sql(
-            name=TMP, con=engine,
-            if_exists='replace', index=False,
-            chunksize=2000, method='multi',
-        )
-
-        set_clause = ",\n ".join(
-            f"t.`{col}` = s.`{col}`" for col in update_cols
-        )
-        sql = f"""
-            UPDATE `{TABLE_NAME}` t
-            JOIN `{TMP}` s ON s.`datetime` = t.`datetime`
-            SET {set_clause}
-            WHERE t.`{check_col}` IS NULL
-        """
         with engine.begin() as conn:
-            result = conn.execute(text(sql))
-            updated = result.rowcount
+            # Keep staging data private to this connection; persistent DDL
+            # conflicts with the online backup lock.
+            ddl = pd.io.sql.get_schema(hist_df, TMP, con=conn)
+            if ddl.count("CREATE TABLE ") != 1:
+                raise RuntimeError("Unexpected backfill staging schema")
+            conn.execute(text(ddl.replace("CREATE TABLE ", "CREATE TEMPORARY TABLE ", 1)))
+            try:
+                hist_df.to_sql(
+                    name=TMP, con=conn,
+                    if_exists='append', index=False,
+                    chunksize=2000, method='multi',
+                )
+
+                set_clause = ",\n ".join(
+                    f"t.`{col}` = s.`{col}`" for col in update_cols
+                )
+                sql = f"""
+                    UPDATE `{TABLE_NAME}` t
+                    JOIN `{TMP}` s ON s.`datetime` = t.`datetime`
+                    SET {set_clause}
+                    WHERE t.`{check_col}` IS NULL
+                """
+                result = conn.execute(text(sql))
+                updated = result.rowcount
+            finally:
+                conn.execute(text(f"DROP TEMPORARY TABLE IF EXISTS `{TMP}`"))
         print(f"  Бэкфилл завершён: обновлено {updated} строк")
     except Exception as e:
         print(f"  Ошибка при бэкфилле: {e}")
-    finally:
-        try:
-            with engine.begin() as conn:
-                conn.execute(text(f"DROP TABLE IF EXISTS `{TMP}`"))
-        except Exception:
-            pass
 
 
 #  Сохранение новых данных 
