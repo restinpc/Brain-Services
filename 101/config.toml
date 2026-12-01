@@ -1,4 +1,0 @@
-[service]
-id = 101
-port = 8964
-name = "brain-complex-11-14-microservice"
