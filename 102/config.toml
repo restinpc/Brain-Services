@@ -79,7 +79,8 @@ max_iterations = 4
 step = 0.125
 target_precision = 0.95
 max_active = 4096
-max_memory_mib = 512
+# Resource ceiling only; unchanged solver, history and active-neuron guard.
+max_memory_mib = 8192
 state_cache_size = 6
 state_cache_mib = 128
 

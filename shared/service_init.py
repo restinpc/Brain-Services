@@ -50,6 +50,21 @@ def authorize(service_id,run,request):
   return p.parent,cfg
  except (OSError,ValueError,KeyError):raise HTTPException(403,'Root-authorized user999 Init required')
 
+def resume_empty_checkpoint(path,state,expected):
+ """An explicitly resumed failed run may retry new inputs only before any result.
+
+ Preserve the previous zero-result checkpoint as an immutable receipt. Completed
+ work always requires its original exact input/plan identity.
+ """
+ if not state or all(state.get(k)==expected[k] for k in ('identity','plan_hash')):return state
+ if state.get('state')!='error' or state.get('done')!=0 or state.get('publication_done',0)!=0:
+  raise RuntimeError('INIT_CHECKPOINT_IDENTITY_CONFLICT')
+ receipt=path.with_name(path.name+'.failed-'+digest(state)+'.json')
+ if receipt.exists():
+  if digest(json.loads(receipt.read_text()))!=digest(state):raise RuntimeError('INIT_CHECKPOINT_RECEIPT_CONFLICT')
+ else:atomic(receipt,state)
+ return {}
+
 def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
  """plan(cfg) -> {identity,tasks}; tasks contain exact existing /values kwargs.
 
@@ -77,7 +92,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    p=await plan(cfg)
    if (await asyncio.to_thread(digest,p['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,p['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED')
    selected=[t for index,t in enumerate(p['tasks']) if index%4==cfg['node_index']]
-   if state and (state.get('identity')!=expected['identity'] or state.get('plan_hash')!=expected['plan_hash']):raise RuntimeError('INIT_CHECKPOINT_IDENTITY_CONFLICT')
+   state=resume_empty_checkpoint(path,state,expected)
    done=int(state.get('done',0));assert 0<=done<=len(selected)
    state.update(state='running',identity=expected['identity'],plan_hash=expected['plan_hash'],total=len(selected),done=done,error=None,updated_at=time.time())
    atomic(path,state)

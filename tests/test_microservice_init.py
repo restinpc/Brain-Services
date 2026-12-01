@@ -60,3 +60,22 @@ class InitTests(unittest.TestCase):
   source=pathlib.Path(impl.__file__).read_text();self.assertNotIn('UPDATE brain_models',source);self.assertNotIn('TRUNCATE',source);self.assertNotIn('DELETE FROM',source)
 
 if __name__=='__main__':unittest.main(verbosity=2)
+
+class EmptyCheckpointTests(unittest.TestCase):
+ def test_failed_zero_result_retry_archives_original(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=pathlib.Path(d)/'cache.json';state={'state':'error','done':0,'identity':'old','plan_hash':'p','error':'resource guard'};impl.atomic(p,state)
+   self.assertEqual(impl.resume_empty_checkpoint(p,state,{'identity':'new','plan_hash':'p'}),{})
+   receipts=list(pathlib.Path(d).glob('cache.json.failed-*.json'));self.assertEqual(len(receipts),1)
+   self.assertEqual(json.loads(receipts[0].read_text()),state)
+   self.assertEqual(json.loads(p.read_text()),state)
+ def test_completed_or_running_or_unknown_work_stays_protected(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=pathlib.Path(d)/'cache.json'
+   for partial in ({'state':'error','done':1},{'state':'running','done':0},{'state':'error','done':0,'publication_done':1},{'state':'error'}):
+    with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
+     impl.resume_empty_checkpoint(p,dict(partial,identity='old',plan_hash='p'),{'identity':'new','plan_hash':'p'})
+   self.assertEqual(list(pathlib.Path(d).iterdir()),[])
+ def test_unchanged_checkpoint_is_reused(self):
+  state={'state':'error','done':10,'identity':'same','plan_hash':'p'}
+  self.assertIs(impl.resume_empty_checkpoint(pathlib.Path('/unused'),state,{'identity':'same','plan_hash':'p'}),state)
