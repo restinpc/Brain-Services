@@ -30,7 +30,7 @@ ml_batch_size = 300
 [dataset]
 # Small hourly index only: never SELECT full 7.46 GB rich_context into Framework RAM.
 query = "SELECT cutoff_utc AS date FROM vlad_model100_h1_features WHERE dataset_version='model100-h1-v2full-20261109b' AND mode='RESEARCH' ORDER BY cutoff_utc"
-engine = 'vlad'
+engine = 'super'
 date_field = 'date'
 key_field = 'date'
 filter_by_date = true

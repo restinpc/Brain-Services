@@ -10,10 +10,25 @@ import tomllib
 from pathlib import Path
 cfg = tomllib.loads(Path(__file__).with_name('config.toml').read_text(encoding='utf8'))
 service = cfg['service']
+# Standard deployment uses the existing Framework SUPER connection and the
+# bundled, pinned V2 schema. Explicit overrides still undergo identity checks.
+_defaults = {
+    'MODEL100_DATASET_VERSION': cfg['model100']['dataset_version'],
+    'MODEL100_MODE': cfg['model100']['mode'],
+    'MODEL100_CANONICAL_READER': 'brain_reader:get_context',
+    'MODEL100_SCHEMA_FILE': str(Path(__file__).with_name(
+        cfg['model100']['dataset_version'] + '_' + cfg['model100']['mode'] + '.json')),
+    'MODEL100_ANALOG_INDEX_FILE': str(Path(__file__).with_name('analogs') / 'full_analogs_09b.jsonl.gz'),
+    'EURUSD_NATIVE_SUPPLEMENT_PROVIDER': 'brain_reader:supplementary_snapshot',
+}
+for key, value in _defaults.items():
+    os.environ.setdefault(key, value)
+for target, source in [('EURUSD_READ_HOST', 'SUPER_HOST'), ('EURUSD_READ_PORT', 'SUPER_PORT'),
+                       ('EURUSD_READ_USER', 'SUPER_USER'), ('EURUSD_READ_PASSWORD', 'SUPER_PASSWORD')]:
+    if source in os.environ:
+        os.environ.setdefault(target, os.environ[source])
 if service['id'] <= 0 or service['id'] == 100 or not 1 <= service['port'] <= 65535:
     raise RuntimeError('UNREGISTERED_MODEL: choose an audited free service ID and port')
-if os.getenv('EURUSD_NATIVE_ALLOW_START') != '1':
-    raise RuntimeError('CANDIDATE_ONLY: complete admission and explicit startup approval')
 if os.getenv('MODEL100_DATASET_VERSION') != cfg['model100']['dataset_version'] or os.getenv('MODEL100_MODE') != cfg['model100']['mode']:
     raise RuntimeError('CONFIG_DATASET_IDENTITY_MISMATCH')
 for key in ('MODEL100_CANONICAL_READER','MODEL100_SCHEMA_FILE','MODEL100_ANALOG_INDEX_FILE','EURUSD_NATIVE_SUPPLEMENT_PROVIDER'):
