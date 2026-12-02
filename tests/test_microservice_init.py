@@ -45,7 +45,7 @@ class InitTests(unittest.TestCase):
    s=self.state()
    if s['stage']==stage:return s
    time.sleep(.01)
-  self.failTest(str(s))
+  self.fail(str(s))
  def start(self):return self.client.post(self.url,headers=self.headers)
  def test_child_only_reads_canonical_cache(self):
   self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
@@ -57,21 +57,49 @@ class InitTests(unittest.TestCase):
  def test_canonical_writer_mapping_fails_closed(self):
   with self.assertRaisesRegex(RuntimeError,'INIT_CANONICAL_WRITER_MAPPING_INVALID'):
    impl.canonical_writer_report([{'transport_job_id':1}]*4,self.cfg)
+ def test_transport_parser_ignores_only_final_truncated_record(self):
+  valid={'stage':'CACHE','identity':'i'}
+  raw='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:'+json.dumps(valid)+'\nBRAIN_INIT:{"stage":"CACHE","cache":{'})
+  envelope,state=impl.parse_transport_report(raw,1)
+  self.assertTrue(envelope['truncated']);self.assertEqual(state['identity'],'i')
+  with self.assertRaises(json.JSONDecodeError):impl.parse_transport_report('BRAIN_SHELL_V1:{bad',1)
+  malformed='BRAIN_SHELL_V1:'+json.dumps({'truncated':False,'stdout':'BRAIN_INIT:{bad'})
+  with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(malformed,1)
+  nonfinal='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:{bad\nBRAIN_INIT:'+json.dumps(valid)})
+  with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(nonfinal,1)
+ def test_cache_barrier_waits_for_child_error_then_recovers(self):
+  self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
+  self.cache.update({i:{'x':i} for i in range(16)})
+  identity=impl.digest('fixed');plan_hash=impl.digest([{'i':i} for i in range(16)]);polls={'cache':0}
+  async def peer_handler(cfg,state,rows):
+   if state.get('stage')=='DATASET_READY':return [dict(r,stage='DATASET_READY',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
+   if state.get('stage')=='CACHE_VERIFIED':
+    polls['cache']+=1
+    if polls['cache']==1:
+     return [dict(r,stage='ERROR',error='prior child wait timed out') if r['transport_job_id']==cfg['jobs'][1] else dict(r,stage='CACHE_VERIFIED',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
+    return [dict(r,stage='CACHE_VERIFIED',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
+   return [dict(r,stage='CACHE',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
+  self.peer_handler=peer_handler
+  real_sleep=asyncio.sleep
+  async def fast_sleep(_seconds):await real_sleep(.001)
+  with mock.patch.object(impl.asyncio,'sleep',fast_sleep):
+   self.start();s=self.wait('READY')
+  self.assertGreaterEqual(polls['cache'],2);self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[])
  def test_child_wait_ignores_sibling_error_while_canonical_writer_advances(self):
   self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
-  plan_hash=impl.digest([{'i':i} for i in range(16)])
+  identity=impl.digest('fixed');plan_hash=impl.digest([{'i':i} for i in range(16)])
   polls={'n':0}
   async def peer_handler(cfg,state,rows):
    polls['n']+=1
    if polls['n']==1:
-    return [dict(r,stage='DATASET_READY',identity='fixed',plan_hash=plan_hash,total=16) for r in rows]
+    return [dict(r,stage='DATASET_READY',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
    if polls['n']>=4:
-    return [dict(r,stage='CACHE_VERIFIED',identity='fixed',plan_hash=plan_hash,total=16) for r in rows]
+    return [dict(r,stage='CACHE_VERIFIED',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
    out=[]
    for r in rows:
-    if r['transport_job_id']==cfg['jobs'][0]:out.append(dict(r,stage='CACHE',cache={'publication_done':245026+polls['n'],'eml_prewarm':{'checkpoints_done':7}}))
+    if r['transport_job_id']==cfg['jobs'][0]:out.append(dict(r,stage='CACHE',identity=identity,plan_hash=plan_hash,total=16,cache={'publication_done':245026+polls['n'],'eml_prewarm':{'checkpoints_done':7}}))
     elif r['transport_job_id']==cfg['jobs'][2]:out.append(dict(r,stage='ERROR',error='prior child wait timed out'))
-    else:out.append(dict(r,stage='CACHE'))
+    else:out.append(dict(r,stage='CACHE',identity=identity,plan_hash=plan_hash,total=16))
    if polls['n']>=3:self.cache.update({i:{'x':i} for i in (2,6,10,14)})
    return out
   self.peer_handler=peer_handler
@@ -82,9 +110,9 @@ class InitTests(unittest.TestCase):
   self.assertGreaterEqual(polls['n'],3);self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[])
  def test_child_wait_fails_when_canonical_writer_errors(self):
   self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
-  plan_hash=impl.digest([{'i':i} for i in range(16)])
+  identity=impl.digest('fixed');plan_hash=impl.digest([{'i':i} for i in range(16)])
   async def peer_handler(cfg,state,rows):
-   if state.get('stage')=='DATASET_READY':return [dict(r,stage='DATASET_READY',identity='fixed',plan_hash=plan_hash,total=16) for r in rows]
+   if state.get('stage')=='DATASET_READY':return [dict(r,stage='DATASET_READY',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
    return [dict(r,stage='ERROR',error='writer failed') if r['transport_job_id']==cfg['jobs'][0] else dict(r,stage='CACHE') for r in rows]
   self.peer_handler=peer_handler
   real_sleep=asyncio.sleep

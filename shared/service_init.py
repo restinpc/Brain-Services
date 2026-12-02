@@ -177,12 +177,15 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    while True:
     remote=await peers(cfg);complete=0
     if len(remote)!=4:raise RuntimeError('INIT_EXPECTED_FOUR_NODES')
+    writer=canonical_writer_report(remote,cfg)
+    if writer.get('stage')=='ERROR':raise RuntimeError('INIT_CANONICAL_CACHE_WRITER_FAILED: '+str(writer.get('error'))[:200])
     for node in remote:
-     if node.get('stage')=='ERROR':raise RuntimeError('Peer Init failed: '+str(node.get('node'))+' '+str(node.get('error'))[:200])
      if node.get('identity') and node.get('stage') in ['DATASET_READY','CACHE','CACHE_VERIFIED','READY']:
       if any(node.get(k)!=expected[k] for k in ['identity','plan_hash','total']):
        if stage=='DATASET_READY':raise HTTPException(503,'Dataset snapshots are converging: '+str(node.get('node')))
        raise RuntimeError('INIT_NODE_DATA_OR_PLAN_MISMATCH: '+str(node.get('node')))
+     if node.get('stage')=='ERROR':continue
+     if node.get('identity') and node.get('stage') in ['DATASET_READY','CACHE','CACHE_VERIFIED','READY']:
       if not cache or node.get('stage') in ['CACHE_VERIFIED','READY']:complete+=1
     if complete==4:return
     if time.monotonic()>deadline:raise RuntimeError('INIT_PEER_WAIT_TIMEOUT: '+stage)
@@ -251,9 +254,7 @@ async def peer_reports(engine,cfg):
  for ident in ids:
   row=next((r for r in rows if r['id']==ident),None);state={'node':ident,'stage':'QUEUED'}
   if not row:raise RuntimeError('Init transport job missing')
-  raw=row['output'] or '';envelope=json.loads(raw[len('BRAIN_SHELL_V1:'):]) if raw.startswith('BRAIN_SHELL_V1:') else {}
-  for line in envelope.get('stdout','').splitlines():
-   if line.startswith('BRAIN_INIT:'):state.update(json.loads(line[len('BRAIN_INIT:'):]))
+  envelope,state=parse_transport_report(row['output'] or '',ident)
   # The JSON payload's `node` is the Brain node id emitted by PHP. Keep the
   # transport job identity separately so callers can resolve cfg['jobs'][0]
   # without confusing job ids with node ids.
@@ -272,6 +273,22 @@ def canonical_writer_report(reports,cfg):
  matches=[r for r in reports if r.get('transport_job_id')==jobs[0]]
  if len(matches)!=1:raise RuntimeError('INIT_CANONICAL_WRITER_MAPPING_INVALID')
  return matches[0]
+
+def parse_transport_report(raw,job_id):
+ envelope=json.loads(raw[len('BRAIN_SHELL_V1:'):]) if raw.startswith('BRAIN_SHELL_V1:') else {}
+ state={'node':job_id,'stage':'QUEUED'}
+ lines=envelope.get('stdout','').splitlines()
+ for index,line in enumerate(lines):
+  if not line.startswith('BRAIN_INIT:'):continue
+  try:reported=json.loads(line[len('BRAIN_INIT:'):])
+  except json.JSONDecodeError:
+   # A bounded tail may end inside one progress record. Ignore only the
+   # final incomplete record when the transport explicitly says it truncated;
+   # malformed complete records and the outer envelope still fail closed.
+   if envelope.get('truncated') is True and index==len(lines)-1:continue
+   raise RuntimeError('INIT_TRANSPORT_STATUS_INVALID')
+  if isinstance(reported,dict):state.update(reported)
+ return envelope,state
 
 def install_framework(app,s,model_module,values,refresh_rates,rates_table,values_params,cutoff,gate,engine_for,fill_worker=None):
  from sqlalchemy import text
