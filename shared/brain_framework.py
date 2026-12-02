@@ -773,6 +773,69 @@ def _hourly_rebuild_lock_path(service_identity: str) -> str:
     return f"/tmp/brain_framework_hourly_rebuild_{key}.lock"
 
 
+async def _run_serialized_dataset_pipeline(engine, lock_name: str, operation,
+                                          table_name: str):
+    """Run one target pipeline under a cancellable, session-scoped MySQL lock."""
+    async with engine.connect() as lock_conn:
+        acquired = 0
+        ownership_uncertain = False
+
+        async def execute_and_commit(statement, params):
+            result = await lock_conn.execute(text(statement), params)
+            value = result.scalar_one_or_none()
+            await lock_conn.commit()
+            return value
+
+        try:
+            while acquired == 0:
+                # Mark uncertainty before the round-trip: cancellation or a
+                # connection error can race a server-side successful grant.
+                ownership_uncertain = True
+                acquire_task = asyncio.create_task(execute_and_commit(
+                    "SELECT GET_LOCK(:lock_name, 0)", {"lock_name": lock_name}
+                ))
+                try:
+                    acquired = await asyncio.shield(acquire_task)
+                except asyncio.CancelledError:
+                    acquired = await acquire_task
+                    ownership_uncertain = acquired == 1
+                    raise
+                ownership_uncertain = acquired == 1
+                if acquired == 0:
+                    await asyncio.sleep(0.25)
+                elif acquired != 1:
+                    raise RuntimeError(
+                        "SHARED_DATASET_PIPELINE_LOCK_ACQUIRE_FAILED "
+                        f"table={table_name} result={acquired!r}"
+                    )
+            return await operation()
+        finally:
+            if acquired == 1 or ownership_uncertain:
+                release_task = asyncio.create_task(execute_and_commit(
+                    "SELECT RELEASE_LOCK(:lock_name)", {"lock_name": lock_name}
+                ))
+                cancelled_during_release = False
+                try:
+                    try:
+                        released = await asyncio.shield(release_task)
+                    except asyncio.CancelledError:
+                        released = await release_task
+                        cancelled_during_release = True
+                except BaseException:
+                    await lock_conn.invalidate()
+                    raise
+                if (acquired == 1 and released != 1) or (
+                    ownership_uncertain and acquired != 1 and released not in (1, 0, None)
+                ):
+                    await lock_conn.invalidate()
+                    raise RuntimeError(
+                        "SHARED_DATASET_PIPELINE_LOCK_RELEASE_FAILED "
+                        f"table={table_name} result={released!r}"
+                    )
+                if cancelled_during_release:
+                    raise asyncio.CancelledError
+
+
 def _hourly_rebuild_retry_decision(
     marker: dict | None, slot: str, now: datetime, max_attempts: int = 2
 ) -> tuple[int | None, str | None]:
@@ -2868,6 +2931,12 @@ async def _refresh_rates_unlocked(table: str, s: _State):
 
 
 async def _refresh_rates(table: str, s: _State):
+    # A throttled no-op must not queue a writer behind a long prediction.
+    # The existing inner check still arbitrates concurrent due refreshes.
+    last = s.last_rates_refresh.get(table)
+    throttle = max(2.0, float(getattr(s, "DYNAMIC_POLL_SECONDS", 60)))
+    if last and (datetime.now() - last).total_seconds() < throttle:
+        return
     gate = getattr(s, "state_gate", None)
     if gate is None:
         return await _refresh_rates_unlocked(table, s)
@@ -3763,6 +3832,48 @@ def build_app(model_module) -> FastAPI:
             s._ml_active_cache[key] = codes
             return codes
 
+        # Reuse the existing batch_model/prewarm path for precisely the
+        # ordered provider dates ReverseStore will request below. The batch
+        # model computes the same all-slot cube, so adjacent slot calls reuse it.
+        if s.batch_model_fn is not None:
+            try:
+                _provider_rates = np_r or s.np_simple_rates
+                _provider_forward = calc_type in (1, 3, 4)
+                _provider_seq = (
+                    rl.collect_extremums_forward(
+                        _provider_rates, target_date,
+                        limit=s.ML_EXTREMUM_LIMIT, extremum_interval=calc_var,
+                    )
+                    if _provider_forward else
+                    rl.collect_extremums_back(
+                        _provider_rates, target_date,
+                        limit=s.ML_EXTREMUM_LIMIT, extremum_interval=calc_var,
+                    )
+                )
+                _provider_model_tag = f"{pair}_{day}_{calc_type}_{calc_var}_{param}"
+                _provider_seq_tuple = tuple(
+                    (int(ext_dt.timestamp()), sign)
+                    for ext_dt, sign in _provider_seq
+                )
+                # maybe_retrain skips active_codes_at entirely when its complete
+                # sequence cache is already present; avoid prewarming that hit.
+                if (
+                    _provider_seq
+                    and rl._seq_codes_cache.get(
+                        (_provider_model_tag, _provider_seq_tuple)
+                    ) is None
+                ):
+                    await _prewarm_ml_active_cache(
+                        pair, day, [(calc_type, calc_var, param)],
+                        _state=s,
+                        exact_ext_dates=[ext_dt for ext_dt, _ in _provider_seq],
+                        request_context=True,
+                    )
+            except Exception as _prewarm_exc:
+                # Provider fallback below remains authoritative on any batch error.
+                log(f"   ML batch prewarm {target_date}: {_prewarm_exc}",
+                    s.NODE_NAME, level="warning")
+
         params_hash = _params_hash({
             "type": calc_type, "var": calc_var, "param": param,
         })
@@ -4387,7 +4498,21 @@ def build_app(model_module) -> FastAPI:
     async def _do_rebuild() -> dict:
         async with _rebuild_lock:
             async with _snapshot_check_lock:
-                return await _do_rebuild_locked()
+                if not s.ENRICHED_TABLE or s.compute_worker is False:
+                    return await _do_rebuild_locked()
+
+                # M81/M85 can share the same enriched, mask, indexes and weights
+                # tables on one node-local MySQL instance. Serialize the whole
+                # target pipeline (including enrichment and index publication),
+                # not just the final INSERT IGNORE, on that database session.
+                lock_digest = hashlib.sha256(
+                    str(s.ENRICHED_TABLE).encode("utf-8")
+                ).hexdigest()[:40]
+                lock_name = f"brain:dataset-pipeline:{lock_digest}"
+                return await _run_serialized_dataset_pipeline(
+                    s.engine_vlad, lock_name, _do_rebuild_locked,
+                    str(s.ENRICHED_TABLE),
+                )
 
     async def _auto_build_weights() -> dict:
         """
@@ -5131,6 +5256,8 @@ def build_app(model_module) -> FastAPI:
         dt_from: datetime | None = None,
         dt_to: datetime | None = None,
         _state=None,
+        exact_ext_dates: list[datetime] | None = None,
+        request_context: bool = False,
     ) -> int:
         """
         Прогревает _ml_active_cache для всех экстремумов пары/таймфрейма.
@@ -5148,6 +5275,9 @@ def build_app(model_module) -> FastAPI:
         Теперь фильтруем ext_dates по окну fill_cache + 90-дневный lookback-буфер.
         """
         s = _state if _state is not None else _framework_state
+        def _update_fill_status(values):
+            if not request_context:
+                s.fill_status.update(values)
         if s.batch_model_fn is None:
             return 0
 
@@ -5186,50 +5316,55 @@ def build_app(model_module) -> FastAPI:
         warmed = 0
 
         for (calc_var, calc_param), calc_types in slots_by_var.items():
-            if s.fill_cancel.is_set():
+            if not request_context and s.fill_cancel.is_set():
                 break
 
             # ── Получаем экстремумы ДЛЯ ДАННОГО ИНТЕРВАЛА через reverse_learning ──
             # np_r["ext_max"] вычислен с interval≈3 (одна свеча слева/справа).
             # Для calc_var=5/7/9 это неверный набор дат.
             # _get_all_extremums кеширует результат: O(1) для повторных вызовов.
-            try:
-                all_ext, _ = rl._get_all_extremums(np_r, interval=calc_var)
-                # FIX: фильтруем по окну fill_cache + 90-дневный lookback-буфер.
-                # collect_extremums_back с limit=50 и interval=9 смотрит назад
-                # не более ~450 свечей ≈ 18 дней ч/б. 90 дней с запасом.
-                if dt_from is not None:
-                    _lb_ts  = int((dt_from - timedelta(days=90)).timestamp())
-                    _end_ts = int((dt_to or datetime.now()).timestamp()) + 86400
-                    ext_dates = [
-                        datetime.fromtimestamp(t)
-                        for t, _ in all_ext
-                        if _lb_ts <= t <= _end_ts
-                    ]
-                else:
-                    ext_dates = [datetime.fromtimestamp(t) for t, _ in all_ext]
-            except Exception:
-                # Fallback: если rl недоступен — используем np_r["ext_max"] (interval≈3)
-                ext_max = np_r.get("ext_max")
-                ext_min = np_r.get("ext_min")
-                ext_dates_raw: list[datetime] = []
-                if ext_max is not None:
-                    ext_dates_raw += [rows[i]["date"] for i, v in enumerate(ext_max) if v]
-                if ext_min is not None:
-                    ext_dates_raw += [rows[i]["date"] for i, v in enumerate(ext_min) if v]
-                # Fallback тоже фильтруем
-                if dt_from is not None:
-                    _lb  = dt_from - timedelta(days=90)
-                    _end = dt_to or datetime.now()
-                    ext_dates_raw = [d for d in ext_dates_raw if _lb <= d <= _end + timedelta(days=1)]
-                ext_dates = sorted(set(ext_dates_raw))
+            if exact_ext_dates is not None:
+                # Direct ML requests supply ReverseStore's already bounded,
+                # ordered sequence. Do not broaden it to the fill-cache window.
+                ext_dates = list(exact_ext_dates)
+            else:
+                try:
+                    all_ext, _ = rl._get_all_extremums(np_r, interval=calc_var)
+                    # FIX: фильтруем по окну fill_cache + 90-дневный lookback-буфер.
+                    # collect_extremums_back с limit=50 и interval=9 смотрит назад
+                    # не более ~450 свечей ≈ 18 дней ч/б. 90 дней с запасом.
+                    if dt_from is not None:
+                        _lb_ts  = int((dt_from - timedelta(days=90)).timestamp())
+                        _end_ts = int((dt_to or datetime.now()).timestamp()) + 86400
+                        ext_dates = [
+                            datetime.fromtimestamp(t)
+                            for t, _ in all_ext
+                            if _lb_ts <= t <= _end_ts
+                        ]
+                    else:
+                        ext_dates = [datetime.fromtimestamp(t) for t, _ in all_ext]
+                except Exception:
+                    # Fallback: если rl недоступен — используем np_r["ext_max"] (interval≈3)
+                    ext_max = np_r.get("ext_max")
+                    ext_min = np_r.get("ext_min")
+                    ext_dates_raw: list[datetime] = []
+                    if ext_max is not None:
+                        ext_dates_raw += [rows[i]["date"] for i, v in enumerate(ext_max) if v]
+                    if ext_min is not None:
+                        ext_dates_raw += [rows[i]["date"] for i, v in enumerate(ext_min) if v]
+                    # Fallback тоже фильтруем
+                    if dt_from is not None:
+                        _lb  = dt_from - timedelta(days=90)
+                        _end = dt_to or datetime.now()
+                        ext_dates_raw = [d for d in ext_dates_raw if _lb <= d <= _end + timedelta(days=1)]
+                    ext_dates = sorted(set(ext_dates_raw))
 
             if not ext_dates:
                 continue
 
             # ── Для каждого train_mode прогреваем кеш ────────────────────────
             for calc_type in calc_types:
-                if s.fill_cancel.is_set():
+                if not request_context and s.fill_cancel.is_set():
                     break
 
                 missing = [
@@ -5249,7 +5384,7 @@ def build_app(model_module) -> FastAPI:
                     _prewarm_total = len(missing)
                     _prewarm_done = 0
                     for _j in range(0, _prewarm_total, _prewarm_bs):
-                        if s.fill_cancel.is_set():
+                        if not request_context and s.fill_cancel.is_set():
                             break
                         _missing_chunk = missing[_j:_j + _prewarm_bs]
                         rates_for_prewarm = (
@@ -5273,7 +5408,7 @@ def build_app(model_module) -> FastAPI:
                             s._ml_active_cache[key] = list(result.keys())
                             warmed += 1
                         _prewarm_done += len(_missing_chunk)
-                        s.fill_status.update({
+                        _update_fill_status({
                             "phase": "ml_prewarm",
                             "prewarm_done": _prewarm_done,
                             "prewarm_total": _prewarm_total,
