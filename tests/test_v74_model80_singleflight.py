@@ -3,13 +3,16 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 import threading
+import sys
+import types
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('v74_model80', ROOT / '80/model.py')
 model80 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(model80)
+with patch.dict(sys.modules, {'brain_framework': types.SimpleNamespace(get_service_config=lambda: {})}):
+    spec.loader.exec_module(model80)
 
 
 class Model80CacheConcurrencyTest(unittest.TestCase):
@@ -27,7 +30,7 @@ class Model80CacheConcurrencyTest(unittest.TestCase):
         calls = []
         lock = threading.Lock()
 
-        def compute(dataset, date, index):
+        def compute(dataset, date, index, _batch_prefixes=None):
             with lock:
                 calls.append(date)
                 if len(calls) > 1:

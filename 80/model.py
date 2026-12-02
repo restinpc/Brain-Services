@@ -1371,6 +1371,7 @@ def _compute_all_slots_for_date(
     dataset: list[dict],
     target_date: datetime,
     dataset_index: dict,
+    _batch_prefixes: dict | None = None,
 ) -> dict[tuple[int, int], dict[str, float]]:
     outputs = {(t, v): {} for t in TYPES_RANGE for v in VAR_RANGE}
     if target_date < _nlp_cfg()["train_cutoff"]:
@@ -1436,11 +1437,27 @@ def _compute_all_slots_for_date(
             prepared = prepared_by_type[event_type]
         if prefix_key not in prefixes:
             prefix_end = bisect.bisect_left(analog_dates, earliest_current)
+            batch_key = None
+            start_index, initial_stats = 0, None
+            if _batch_prefixes is not None and target_date.tzinfo is None:
+                # Only completed outcomes may survive into a later date. A row
+                # skipped as not-yet-closed must remain in the per-date tail.
+                closed_before = _frame_date(target_date, is_daily) - (
+                    timedelta(days=1) if is_daily else timedelta(hours=1)
+                ) * shift
+                prefix_end = min(prefix_end, bisect.bisect_left(analog_dates, closed_before))
+                batch_key = (event_type, shift, ext_name, is_daily)
+                previous = _batch_prefixes.get(batch_key)
+                if previous is not None and previous[0] <= prefix_end:
+                    start_index, initial_stats = previous
             prefix = _aggregate_analogs_by_var(
                 analog_rows, analog_dates, target_date, None, shift,
                 is_daily=is_daily, np_rates=np_rates, ext_name=ext_name,
                 stop_index=prefix_end, prepared=prepared,
+                start_index=start_index, initial_stats=initial_stats,
             )
+            if batch_key is not None:
+                _batch_prefixes[batch_key] = (prefix_end, prefix)
             prefixes[prefix_key] = (prefix_end, prefix)
         prefix_end, prefix = prefixes[prefix_key]
         by_var = _aggregate_analogs_by_var(
@@ -1583,8 +1600,11 @@ def batch_model(
 
     def compute_cube():
         cube = {(t, v): {} for t in TYPES_RANGE for v in VAR_RANGE}
+        # This cache belongs only to this batch's pinned dataset/rates snapshot.
+        # Extending original row-order sums keeps every FP64 operation unchanged.
+        prefixes = {}
         for dt in dates:
-            for slot, value in _compute_all_slots_for_date(dataset, dt, di).items():
+            for slot, value in _compute_all_slots_for_date(dataset, dt, di, prefixes).items():
                 cube[slot][dt] = value
         return cube
 
