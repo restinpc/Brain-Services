@@ -7,3 +7,9 @@ init_snapshot_mib = 128
 init_per_worker_mib = 10240
 init_pool_memory_mib = 327680
 init_host_reserve_mib = 32768
+
+[framework.dataset]
+snapshot_identity = "causal_prefix"
+snapshot_asof = "request_date"
+snapshot_availability = "full_date_assumed"
+date_field = "date"

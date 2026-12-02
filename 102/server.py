@@ -9,6 +9,7 @@ for key in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS','BLIS_NUM
     os.environ[key]=os.getenv('EML_NUM_THREADS','1')
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent/'shared'))
 import model
+model.FRAMEWORK_OPTIONS=model.tomllib.loads(Path(__file__).with_name('eml_init.toml').read_text(encoding='utf-8')).get('framework',{})
 from brain_framework import build_app
 app=build_app(model)
 

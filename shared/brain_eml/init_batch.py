@@ -23,6 +23,7 @@ class Snapshot:
     tasks: tuple
     settings: dict
     version: str
+    asof: datetime | None = None
 
 
 RUNTIME_KEYS=frozenset(('init_optimized','init_workers','init_snapshot_mib','init_per_worker_mib','init_pool_memory_mib','init_host_reserve_mib'))
@@ -62,12 +63,18 @@ def capture(model, state, tasks, rates_table, runtime=None):
         vals=tuple(np.array(a,copy=True) for a in arrays)
         for a in vals:a.flags.writeable=False
         copied[scope]=vals
-    return Snapshot(state.dataset,state.snapshot_cache_revision,tuple(dict(r) for r in state.dataset),copied,tuple(dict(t) for t in tasks),cfg,model.MODEL_CACHE_VERSION)
+    causal_prefix=getattr(state,'DATASET_SNAPSHOT_IDENTITY','strict')=='causal_prefix'
+    asof=max((datetime.fromisoformat(t['date']) for t in tasks),default=None) if causal_prefix else None
+    revision=(state.snapshot_revision_for_asof(asof) if asof is not None else state.snapshot_cache_revision)
+    return Snapshot(state.dataset,revision,tuple(dict(r) for r in state.dataset),copied,tuple(dict(t) for t in tasks),cfg,model.MODEL_CACHE_VERSION,asof)
 
 
 def still_current(snapshot,state):
     # Source revision guard. Rate-prefix revisions are independently covered by
     # the existing model's OHLC hash on every /values; old fits cannot match.
+    if snapshot.asof is not None:
+        return (not state.dynamic_cache_stale
+                and state.snapshot_revision_for_asof(snapshot.asof)==snapshot.revision)
     return state.dataset is snapshot.source and state.snapshot_cache_revision==snapshot.revision
 
 

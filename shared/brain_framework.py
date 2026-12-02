@@ -413,6 +413,8 @@ class SnapshotDatasetPoller:
         self._blocks = {}
         self._hash_sql = None
         self._pending = None
+        self._prefix_index_key = None
+        self._prefix_index = None
         self.metrics = {'strategy': 'streamed-snapshot', 'checks': 0,
                         'unchanged_checks': 0, 'rows_applied_total': 0,
                         'inserted_total': 0, 'updated_total': 0, 'deleted_total': 0}
@@ -578,6 +580,8 @@ class SnapshotDatasetPoller:
             return
         self._rows, self._groups, self._blocks, stats = self._pending
         self._pending = None
+        self._prefix_index_key = None
+        self._prefix_index = None
         self.watermark += 1
         self.metrics['checks'] += 1
         self.metrics['unchanged_checks'] += int(stats['applied'] == 0)
@@ -589,16 +593,66 @@ class SnapshotDatasetPoller:
     def discard(self):
         self._pending = None
 
-    def cache_token(self, *, pending=False):
+    @staticmethod
+    def _groups_cache_token(rows, groups):
+        total = sum(
+            int.from_bytes(digest, 'big') * (len(bucket) if isinstance(bucket, list) else 1)
+            for digest, bucket in groups.items()
+        ) % (1 << 256)
+        return f'{len(rows)}:{total:064x}'
+
+    def cache_token(self, *, pending=False, asof=None):
         rows, groups, blocks = self._rows, self._groups, self._blocks
         if pending and self._pending is not None:
             rows, groups, blocks, _ = self._pending
+        if asof is not None:
+            if not self.date_alias:
+                raise ValueError('Snapshot prefix requires a configured date alias')
+            key = (id(rows), self.date_alias)
+            if key != self._prefix_index_key:
+                by_stamp = {}
+                source_groups = groups if groups else self._groups_for(rows.values())
+                for digest, bucket in source_groups.items():
+                    row = bucket[0] if isinstance(bucket, list) else bucket
+                    stamp = row.get(self.date_alias)
+                    if stamp is None:
+                        raise ValueError('Snapshot prefix date is missing')
+                    if hasattr(stamp, 'tzinfo') and hasattr(asof, 'tzinfo'):
+                        if (stamp.tzinfo is None) != (asof.tzinfo is None):
+                            raise ValueError('Snapshot prefix cutoff timezone mismatch')
+                    try:
+                        hash_value = int.from_bytes(digest, 'big')
+                        count = len(bucket) if isinstance(bucket, list) else 1
+                        current_count, current_hash = by_stamp.get(stamp, (0, 0))
+                        by_stamp[stamp] = (current_count + count, current_hash + hash_value * count)
+                    except TypeError as exc:
+                        raise ValueError('Snapshot prefix date type mismatch') from exc
+                try:
+                    stamps = sorted(by_stamp)
+                except TypeError as exc:
+                    raise ValueError('Snapshot prefix date type mismatch') from exc
+                counts, hashes = [], []
+                count_total = hash_total = 0
+                for stamp in stamps:
+                    count, value = by_stamp[stamp]
+                    count_total += count
+                    hash_total = (hash_total + value) % (1 << 256)
+                    counts.append(count_total)
+                    hashes.append(hash_total)
+                self._prefix_index_key = key
+                self._prefix_index = (stamps, counts, hashes)
+            stamps, counts, hashes = self._prefix_index
+            try:
+                stop = bisect.bisect_right(stamps, asof)
+            except TypeError as exc:
+                raise ValueError('Snapshot prefix cutoff type mismatch') from exc
+            count = counts[stop - 1] if stop else 0
+            token_hash = hashes[stop - 1] if stop else 0
+            return f'{count}:{token_hash:064x}'
         if self._hash_sql:
             return hashlib.sha256(b''.join(str(k).encode() + str(n).encode() + digest
                 for k, (n, digest) in sorted(blocks.items()))).hexdigest()
-        total = sum(int.from_bytes(digest, 'big') * (len(rows) if isinstance(rows, list) else 1)
-                    for digest, rows in groups.items()) % (1 << 256)
-        return f'{len(rows)}:{total:064x}'
+        return self._groups_cache_token(rows, groups)
 
 
 class DatasetPoller:
@@ -2366,6 +2420,10 @@ class _State:
     DATASET_QUERY:       str | None = None
     DATASET_ENGINE:      str        = "vlad"
     FILTER_DATASET_BY_DATE: bool    = False
+    DATASET_SNAPSHOT_IDENTITY: str = 'strict'
+    DATASET_SNAPSHOT_ASOF: str = 'request_date'
+    DATASET_SNAPSHOT_AVAILABILITY: str = 'full_date_assumed'
+    FRAMEWORK_OPTIONS: object = None
     SHIFT_WINDOW:        int        = 12
     RELOAD_INTERVAL:     int        = 3600
     REBUILD_INTERVAL:    int        = 0  # historical config, not scheduler control
@@ -2709,6 +2767,22 @@ def _params_hash(params: dict) -> str:
     return hashlib.md5(
         _json.dumps(params, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
+
+
+def _snapshot_params_hash(
+    params: dict,
+    revision: str | None,
+    *,
+    legacy_compatible: bool = False,
+    require_versioned: bool = False,
+) -> str:
+    """Use the same value-cache key recipe for request reads and cache writers."""
+    if require_versioned and revision and legacy_compatible:
+        raise ValueError('CAUSAL_PREFIX_REQUIRES_VERSIONED_VALUES_CACHE')
+    scoped = dict(params) if not revision or legacy_compatible else {
+        **params, "__dataset_snapshot": revision,
+    }
+    return _params_hash(scoped)
 
 
 def _filter_rates_lte(table: str, date: datetime, s: _State) -> list[dict]:
@@ -3113,7 +3187,12 @@ async def _refresh_simple_rates(s: _State) -> None:
 
 # ── Веса, контекст, датасет ───────────────────────────────────────────────────
 
+def _invalidate_causal_aux_revision(s: _State) -> None:
+    """Drop the memoized auxiliary digest before Framework-owned refreshes."""
+    s._causal_aux_revision = None
+
 async def _load_weight_codes(s: _State, *, strict: bool = False):
+    _invalidate_causal_aux_revision(s)
     if not s.WEIGHTS_TABLE:
         s.weight_codes = []
         return
@@ -3132,6 +3211,7 @@ async def _load_weight_codes(s: _State, *, strict: bool = False):
 
 
 async def _load_ctx_index(s: _State, *, strict: bool = False):
+    _invalidate_causal_aux_revision(s)
     if not s.CTX_TABLE and not s.CTX_QUERY:
         s.ctx_index = {}
         return
@@ -3153,6 +3233,7 @@ async def _load_ctx_index(s: _State, *, strict: bool = False):
 
 
 async def _load_url_map(s: _State, *, strict: bool = False):
+    _invalidate_causal_aux_revision(s)
     if not s.URL_MAP_QUERY:
         s.url_map = {}
         return
@@ -3185,6 +3266,7 @@ def _build_label_from_row(info: dict, ctx_id: int) -> str:
 
 
 async def _load_label_cache(s: _State, *, strict: bool = False):
+    _invalidate_causal_aux_revision(s)
     if not s.CTX_TABLE:
         return
     try:
@@ -3219,10 +3301,13 @@ async def _load_dataset(s: _State, *, strict: bool = False):
             poller = SnapshotDatasetPoller(
                 _engine_for(s.DATASET_ENGINE, s), query,
                 table=(s.DATASET_TABLE if direct else s.ENRICHED_TABLE if enriched else None),
-                date_alias=(s.DATASET_DATE_FIELD if enriched else None),
+                date_alias=(s.DATASET_DATE_FIELD if enriched or s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix' else None),
                 poll_seconds=s.DYNAMIC_POLL_SECONDS,
             )
             s.dataset = await poller.bootstrap()
+            if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+                if not poller.date_alias or any(row.get(poller.date_alias) is None for row in s.dataset):
+                    raise ValueError('CAUSAL_PREFIX_DATE_ALIAS_MISSING')
             s.dynamic_poller = poller
             _build_dataset_index(s)
             s._dataset_load_ok = True
@@ -3563,6 +3648,41 @@ def build_app(model_module) -> FastAPI:
     s.DATASET_QUERY          = _get("dataset", "query",          "DATASET_QUERY",           "", None)
     s.DATASET_ENGINE         = _get("dataset", "engine",         "DATASET_ENGINE",          "", "vlad")
     s.FILTER_DATASET_BY_DATE = bool(_get("dataset", "filter_by_date", "FILTER_DATASET_BY_DATE", "", False))
+    from types import MappingProxyType
+    raw_framework_options = getattr(model_module, 'FRAMEWORK_OPTIONS', {})
+    if not isinstance(raw_framework_options, dict):
+        raise ValueError('FRAMEWORK_OPTIONS must be a mapping')
+    unknown_framework_sections = set(raw_framework_options) - {'dataset'}
+    if unknown_framework_sections:
+        raise ValueError('Unsupported Framework option section: ' + ','.join(sorted(unknown_framework_sections)))
+    dataset_policy = raw_framework_options.get('dataset', {})
+    if not isinstance(dataset_policy, dict) or set(dataset_policy) - {
+        'snapshot_identity', 'snapshot_asof', 'snapshot_availability', 'date_field'
+    }:
+        raise ValueError('Invalid Framework dataset policy')
+    frozen_policy = {
+        'snapshot_identity': str(dataset_policy.get('snapshot_identity', 'strict')).strip().lower(),
+        'snapshot_asof': str(dataset_policy.get('snapshot_asof', 'request_date')).strip().lower(),
+        'snapshot_availability': str(dataset_policy.get('snapshot_availability', 'full_date_assumed')).strip().lower(),
+        'date_field': str(dataset_policy.get('date_field', 'date_dt')).strip(),
+    }
+    s.FRAMEWORK_OPTIONS = MappingProxyType({'dataset': MappingProxyType(frozen_policy)})
+    s.DATASET_SNAPSHOT_IDENTITY = frozen_policy['snapshot_identity']
+    s.DATASET_SNAPSHOT_ASOF = frozen_policy['snapshot_asof']
+    s.DATASET_SNAPSHOT_AVAILABILITY = frozen_policy['snapshot_availability']
+    if 'date_field' in dataset_policy:
+        s.DATASET_DATE_FIELD = frozen_policy['date_field']
+    if s.DATASET_SNAPSHOT_IDENTITY not in ('strict', 'causal_prefix'):
+        raise ValueError('DATASET_SNAPSHOT_IDENTITY must be strict or causal_prefix')
+    if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+        if (not s.FILTER_DATASET_BY_DATE or s.DATASET_SNAPSHOT_ASOF != 'request_date'
+                or not s.DYNAMIC_SYNC_ENABLED or not (s.DATASET_QUERY or s.DATASET_TABLE)
+                or not s.DATASET_DATE_FIELD):
+            raise ValueError('CAUSAL_PREFIX_REQUIRES_DATE_FILTER_AND_REQUEST_DATE')
+        if s.DATASET_SNAPSHOT_AVAILABILITY != 'full_date_assumed':
+            raise ValueError('CAUSAL_PREFIX_AVAILABILITY_CONTRACT_UNSUPPORTED')
+        if s.CACHE_LEGACY_COMPATIBLE:
+            raise ValueError('CAUSAL_PREFIX_REQUIRES_VERSIONED_VALUES_CACHE')
     s.dataset_key_field = _get("dataset", "key_field", "DATASET_KEY", "", "ctx_id")
 
     # ── Контекст и веса ───────────────────────────────────────────────────────
@@ -3960,13 +4080,19 @@ def build_app(model_module) -> FastAPI:
             raise
 
     async def _call_model(pair, day, date_str, calc_type=0, calc_var=0, param="",
-                          _skip_refresh: bool = False, _snapshot_revision=None, _state=None):
+                          _skip_refresh: bool = False, _snapshot_revision=None,
+                          _snapshot_asof=None, _state=None):
         if not _skip_refresh:
             target_date = _parse_date(date_str)
             if target_date is not None:
                 await _refresh_rates(_rates_table(pair, day), s)
         async with _model_state_gate.read():
-            if _snapshot_revision is not None and _snapshot_revision != s.snapshot_cache_revision:
+            current_revision = (
+                _calculate_snapshot_cache_revision(s, asof=_snapshot_asof)
+                if _snapshot_asof is not None and s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix'
+                else s.snapshot_cache_revision
+            )
+            if _snapshot_revision is not None and _snapshot_revision != current_revision:
                 raise _SnapshotChanged("Dataset changed before prediction acquired its read lease")
             return await _call_model_impl(
                 pair, day, date_str, calc_type=calc_type, calc_var=calc_var,
@@ -4033,31 +4159,56 @@ def build_app(model_module) -> FastAPI:
             log(f' CUSTOM_SNAPSHOT failure: {exc}', s.NODE_NAME, level='error', force=True)
             return {'error': str(exc)[:300]}
 
-    def _calculate_snapshot_cache_revision(state, *, pending=False):
+    def _calculate_snapshot_cache_revision(state, *, pending=False, asof=None):
         import pickle
         poller = state.dynamic_poller
         if not isinstance(poller, SnapshotDatasetPoller):
             return custom_snapshot.revision if custom_snapshot is not None else None
         # Values/backtest namespaces only; ReverseStore training hashes and weights
         # keep their established identities. Existing result rows are preserved.
-        payload = (poller.cache_token(pending=pending), state.ctx_index, state.weight_codes, state.url_map, state._label_cache)
+        causal = state.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix'
+        causal_asof = asof if causal else None
+        auxiliary = (state.ctx_index, state.weight_codes, state.url_map, state._label_cache)
         model_cache_version = getattr(model_module, 'MODEL_CACHE_VERSION', None)
-        if model_cache_version:
-            payload = (str(model_cache_version), payload)
+        if causal:
+            policy = dict(state.FRAMEWORK_OPTIONS['dataset'])
+            aux_key = (id(state.ctx_index), id(state.weight_codes), id(state.url_map),
+                       id(state._label_cache), str(model_cache_version), tuple(sorted(policy.items())))
+            cached_aux = getattr(state, '_causal_aux_revision', None)
+            if cached_aux is None or cached_aux[0] != aux_key:
+                aux_payload = (policy, auxiliary, str(model_cache_version))
+                cached_aux = (aux_key, hashlib.sha256(pickle.dumps(aux_payload, protocol=5)).digest())
+                state._causal_aux_revision = cached_aux
+        dataset_token = poller.cache_token(pending=pending, asof=causal_asof)
+        if causal:
+            payload = (dataset_token, cached_aux[1])
+        else:
+            payload = (dataset_token, *auxiliary)
+            if model_cache_version:
+                payload = (str(model_cache_version), payload)
         return hashlib.sha256(pickle.dumps(payload, protocol=5)).hexdigest()
 
     def _refresh_snapshot_cache_revision():
         s.snapshot_cache_revision = _calculate_snapshot_cache_revision(s) or ""
 
-    def _values_params(params, state=None):
+    def _values_params(params, state=None, *, asof=None):
         cache_state = state or s
-        revision = cache_state.snapshot_cache_revision
+        revision = (
+            _calculate_snapshot_cache_revision(cache_state, asof=asof)
+            if asof is not None and cache_state.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix'
+            else cache_state.snapshot_cache_revision
+        )
         if not revision or cache_state.CACHE_LEGACY_COMPATIBLE:
             return dict(params)
         return {**params, "__dataset_snapshot": revision}
 
-    def _values_hash(params):
-        return _params_hash(_values_params(params))
+    # EML Init can validate its frozen inputs through the same date-aware identity
+    # used by /values. The full operational snapshot revision remains unchanged.
+    s.snapshot_revision_for_asof = lambda asof: _calculate_snapshot_cache_revision(s, asof=asof)
+
+    def _values_hash(params, *, asof=None):
+        scoped = _values_params(params, asof=asof)
+        return _params_hash(scoped)
 
     async def _init_dynamic_dataset():
         nonlocal custom_snapshot
@@ -5124,6 +5275,8 @@ def build_app(model_module) -> FastAPI:
     ):
         """Automatic fused fill for standard services; returns handled + counters."""
         s = _state if _state is not None else _framework_state
+        if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+            return False, 0, 0, 0
         _values_hash = lambda params: _params_hash(_values_params(params, s))
         if not type_var_slots:
             return False, 0, 0, 0
@@ -5494,7 +5647,23 @@ def build_app(model_module) -> FastAPI:
         s._ml_active_cache = dict(_framework_state._ml_active_cache)
         for name in ('rates', 'np_rates', 'global_rates', 'global_rates_dates', 'last_rates_refresh'):
             setattr(s, name, dict(getattr(s, name)))
-        _values_hash = lambda params: _params_hash(_values_params(params, s))
+        causal_prefix = s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix'
+        date_revision_by_date = {}
+        if causal_prefix:
+            s.dynamic_poller = _copy.copy(_framework_state.dynamic_poller)
+            s.dynamic_poller._pending = None
+            s.snapshot_revision_for_asof = lambda asof: _calculate_snapshot_cache_revision(s, asof=asof)
+
+        def _values_hash(params, asof=None):
+            if causal_prefix and asof is not None:
+                revision = date_revision_by_date.get(asof)
+                if revision is None:
+                    revision = s.snapshot_revision_for_asof(asof)
+                return _snapshot_params_hash(
+                    params, revision, legacy_compatible=s.CACHE_LEGACY_COMPATIBLE,
+                    require_versioned=causal_prefix,
+                )
+            return _params_hash(_values_params(params, s))
         if not s.cache_writer:
             _framework_state.fill_status = s.fill_status = {
                 "state": "error",
@@ -5563,6 +5732,11 @@ def build_app(model_module) -> FastAPI:
                         s.NODE_NAME, force=True)
                     continue
 
+                date_revision_by_date = (
+                    {r['date']: s.snapshot_revision_for_asof(r['date']) for r in candles}
+                    if causal_prefix else {}
+                )
+
                 np_rates_pd  = s.np_rates.get(tbl)
                 all_dates_pd = [r["date"] for r in all_rows]
                 instr_label  = f"pair{pair_id}/{'d' if day_flag else 'h'}"
@@ -5578,11 +5752,8 @@ def build_app(model_module) -> FastAPI:
                 # вместо N отдельных SELECT на каждый (calc_type, var) слот.
                 _tbl_c = s.cache_table
                 cached_by_hash: dict[str, set] = {}
+                cached_by_params: dict[str, set] = {}
                 try:
-                    _wanted_hashes = [
-                        _values_hash({"type": ct, "var": vv, "param": prm})
-                        for ct, vv, prm in type_var_slots
-                    ]
                     _where_ch = ["service_url=:url", "pair=:pair", "day_flag=:day"]
                     _params_ch = {"url": s.service_url, "pair": pair_id, "day": day_flag}
                     if dt_from is not None:
@@ -5591,20 +5762,46 @@ def build_app(model_module) -> FastAPI:
                     if dt_to is not None:
                         _where_ch.append("date_val<=:dt")
                         _params_ch["dt"] = dt_to
-                    if _wanted_hashes:
-                        _ph_marks = []
-                        for _i, _ph in enumerate(_wanted_hashes):
-                            _name = f"ph{_i}"
-                            _ph_marks.append(f":{_name}")
-                            _params_ch[_name] = _ph
-                        _where_ch.append(f"params_hash IN ({','.join(_ph_marks)})")
-                    async with s.engine_cache.connect() as conn:
-                        _res_ch = await conn.execute(text(f"""
-                            SELECT params_hash, date_val FROM `{_tbl_c}`
-                            WHERE {' AND '.join(_where_ch)}
-                        """), _params_ch)
-                        for _ph, _dv in _res_ch.fetchall():
-                            cached_by_hash.setdefault(_ph, set()).add(_dv)
+                    if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+                        _where_ch.append('params_json IS NOT NULL')
+                        async with s.engine_cache.connect() as conn:
+                            _res_ch = await conn.stream(text(f"""
+                                SELECT params_hash, date_val, params_json FROM `{_tbl_c}`
+                                WHERE {' AND '.join(_where_ch)}
+                            """), _params_ch, execution_options={'yield_per': 8192})
+                            try:
+                                async for _part in _res_ch.partitions(8192):
+                                    for _ph, _dv, _pj in _part:
+                                        try:
+                                            _cached_params = _json.loads(_pj)
+                                            _cached_params.pop('__dataset_snapshot', None)
+                                            _expected = _values_hash(_cached_params, asof=_dv)
+                                            if _expected == _ph:
+                                                _params_key = _params_hash(_cached_params)
+                                                cached_by_params.setdefault(_params_key, set()).add(_dv)
+                                        except (TypeError, ValueError, AttributeError):
+                                            continue
+                            finally:
+                                await _res_ch.close()
+                    else:
+                        _wanted_hashes = [
+                            _values_hash({"type": ct, "var": vv, "param": prm})
+                            for ct, vv, prm in type_var_slots
+                        ]
+                        if _wanted_hashes:
+                            _ph_marks = []
+                            for _i, _ph in enumerate(_wanted_hashes):
+                                _name = f"ph{_i}"
+                                _ph_marks.append(f":{_name}")
+                                _params_ch[_name] = _ph
+                            _where_ch.append(f"params_hash IN ({','.join(_ph_marks)})")
+                        async with s.engine_cache.connect() as conn:
+                            _res_ch = await conn.execute(text(f"""
+                                SELECT params_hash, date_val FROM `{_tbl_c}`
+                                WHERE {' AND '.join(_where_ch)}
+                            """), _params_ch)
+                            for _ph, _dv in _res_ch.fetchall():
+                                cached_by_hash.setdefault(_ph, set()).add(_dv)
                     log(f"  [{instr_label}] cached prefetch: "
                         f"{sum(len(v) for v in cached_by_hash.values())} строк "
                         f"по {len(cached_by_hash)} hash-слотам",
@@ -5653,11 +5850,14 @@ def build_app(model_module) -> FastAPI:
                     nonlocal done, skipped, errors, completed_slots
 
                     extra       = {"type": calc_type, "var": var, "param": calc_param}
-                    p_hash      = _values_hash(extra)
                     params_json = _json.dumps(extra, ensure_ascii=False)
 
                     # OPT-1: используем prefetch вместо отдельного SELECT
-                    cached = cached_by_hash.get(p_hash, set())
+                    if causal_prefix:
+                        cached = cached_by_params.get(_params_hash(extra), set())
+                    else:
+                        p_hash = _values_hash(extra)
+                        cached = cached_by_hash.get(p_hash, set())
 
                     if _ordered_model:
                         # Stateful models must replay the complete ascending timeline,
@@ -5921,7 +6121,8 @@ def build_app(model_module) -> FastAPI:
                             insert_rows.append({
                                 "url":  s.service_url, "pair": pair_id,
                                 "day":  day_flag,      "dv":   candle["date"],
-                                "ph":   p_hash,        "pj":   params_json,
+                                "ph":   _values_hash(extra, asof=candle["date"]),
+                                "pj":   params_json,
                                 "rj":   _rj_encode(result),           # OPT-6: zlib+b64
                             })
                         if insert_rows:
@@ -6051,10 +6252,59 @@ def build_app(model_module) -> FastAPI:
         legacy_table = f"vlad_values_cache_svc{s.PORT}"
         legacy_hash = _params_hash(params)
         attempts = [(primary_table, primary_hash, "versioned")]
-        if (legacy_table, legacy_hash) != (primary_table, primary_hash):
+        if s.DATASET_SNAPSHOT_IDENTITY != 'causal_prefix' and (legacy_table, legacy_hash) != (primary_table, primary_hash):
             attempts.append((legacy_table, legacy_hash, "shared-legacy"))
 
         errors = []
+        if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+            try:
+                dates = [
+                    row['date'] for row in s.global_rates.get(_rates_table(pair, day), [])
+                    if (df is None or row['date'] >= df) and (dt is None or row['date'] <= dt)
+                ]
+                hashes_by_date = {date_val: _values_hash(params, asof=date_val) for date_val in dates}
+                wanted_hashes = list(dict.fromkeys(hashes_by_date.values()))
+                cache_map = {}
+                # Keep the existing params_hash index selective. A single scan of
+                # all cached slots for this model could be orders of magnitude larger.
+                for start in range(0, len(wanted_hashes), 1000):
+                    batch_hashes = wanted_hashes[start:start + 1000]
+                    if not batch_hashes:
+                        continue
+                    query_params = {"url": s.service_url, "pair": pair, "day": day,
+                                    "df": df, "dt": dt}
+                    marks = []
+                    for i, cache_hash in enumerate(batch_hashes):
+                        name = f"ph{i}"
+                        marks.append(f":{name}")
+                        query_params[name] = cache_hash
+                    async with s.engine_cache.connect() as conn:
+                        res = await conn.execute(text(f"""
+                            SELECT params_hash, date_val, params_json, result_json
+                            FROM `{primary_table}`
+                            WHERE service_url=:url AND pair=:pair AND day_flag=:day
+                              AND params_hash IN ({','.join(marks)})
+                              AND (:df IS NULL OR date_val>=:df)
+                              AND (:dt IS NULL OR date_val<=:dt)
+                            ORDER BY date_val
+                        """), query_params)
+                        rows = res.fetchall()
+                    for params_hash, date_val, params_json, result_json in rows:
+                        if hashes_by_date.get(date_val) != params_hash:
+                            continue
+                        try:
+                            stored_params = _json.loads(params_json)
+                            stored_params.pop('__dataset_snapshot', None)
+                            if (_params_hash(stored_params) == _params_hash(params)
+                                    and params_hash == _values_hash(stored_params, asof=date_val)):
+                                cache_map[date_val] = _rj_decode(result_json)
+                        except (TypeError, ValueError, AttributeError):
+                            continue
+                return cache_map, ("versioned" if cache_map else None), errors
+            except Exception as exc:
+                errors.append({"table": primary_table, "params_hash": primary_hash,
+                               "error": str(exc)})
+                return {}, None, errors
         for table_name, params_hash, source in attempts:
             try:
                 async with s.engine_cache.connect() as conn:
@@ -6560,18 +6810,22 @@ def build_app(model_module) -> FastAPI:
 
     async def _cached_snapshot_values(pair, day, date, calc_type, calc_var, param):
         params = {'type': calc_type, 'var': calc_var, 'param': param}
+        asof = _parse_date(date) if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix' else None
+        if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix' and asof is None:
+            raise ValueError('CAUSAL_PREFIX_REQUEST_DATE_INVALID')
         for attempt in range(3):
             if s.dynamic_cache_stale:
                 raise RuntimeError('HISTORICAL_CACHE_STALE: invalidate historical cache before serving /values')
-            revision = s.snapshot_cache_revision
+            revision = _values_params({}, asof=asof).get('__dataset_snapshot', s.snapshot_cache_revision)
             async def compute():
                 return await _call_model(pair, day, date, calc_type=calc_type,
-                    calc_var=calc_var, param=param, _snapshot_revision=revision)
+                    calc_var=calc_var, param=param, _snapshot_revision=revision,
+                    _snapshot_asof=asof)
             try:
                 response = await cached_values(
                     engine_vlad=s.engine_cache, service_url=s.service_url,
                     pair=pair, day=day, date=date,
-                    extra_params=_values_params(params),
+                    extra_params=_values_params(params, asof=asof),
                     compute_fn=compute, node=s.NODE_NAME, table_name=s.cache_table,
                     compute_on_miss=bool(s.compute_worker),
                     miss_fn=(None if s.compute_worker else lambda: _proxy_values_to_brain1(
@@ -6580,7 +6834,8 @@ def build_app(model_module) -> FastAPI:
                 )
             except _SnapshotChanged:
                 continue
-            if revision == s.snapshot_cache_revision and not s.dynamic_cache_stale:
+            current_revision = _values_params({}, asof=asof).get('__dataset_snapshot', s.snapshot_cache_revision)
+            if revision == current_revision and not s.dynamic_cache_stale:
                 return response
         # A busy publisher can win every optimistic race. On a local compute
         # worker, take the existing read lease before selecting the cache key
@@ -6606,7 +6861,7 @@ def build_app(model_module) -> FastAPI:
                 return await cached_values(
                     engine_vlad=s.engine_cache, service_url=s.service_url,
                     pair=pair, day=day, date=date,
-                    extra_params=_values_params(params), compute_fn=compute,
+                    extra_params=_values_params(params, asof=asof), compute_fn=compute,
                     node=s.NODE_NAME, table_name=s.cache_table,
                     compute_on_miss=True, singleflight=False,
                 )
@@ -7194,14 +7449,35 @@ def build_app(model_module) -> FastAPI:
                 t_range = type_list or list(s.TYPES_RANGE or [0])
                 v_range = var_list  or list(s.VAR_RANGE or [0])
                 p_range = param_list or list(s.PARAM_RANGE or [""])
-                hashes  = [
-                    _values_hash({"type": t, "var": v, "param": prm})
-                    for t in t_range for v in v_range for prm in p_range
-                ]
-                placeholders = ", ".join(f":ph{i}" for i in range(len(hashes)))
-                clauses.append(f"params_hash IN ({placeholders})")
-                for i, h in enumerate(hashes):
-                    params[f"ph{i}"] = h
+                if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+                    # Causal keys vary by date. Filter their stored semantic slot
+                    # fields instead of applying one global snapshot hash.
+                    for field_name, values, prefix in (
+                        ("type", t_range, "ct"),
+                        ("var", v_range, "cv"),
+                        ("param", p_range, "cp"),
+                    ):
+                        marks = []
+                        for i, value in enumerate(values):
+                            key = f"{prefix}{i}"
+                            marks.append(f":{key}")
+                            params[key] = value
+                        expression = (
+                            f"JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(params_json) "
+                            f"THEN params_json ELSE '{{}}' END, '$.{field_name}'))"
+                        )
+                        if field_name in ("type", "var"):
+                            expression = f"CAST({expression} AS SIGNED)"
+                        clauses.append(f"{expression} IN ({', '.join(marks)})")
+                else:
+                    hashes  = [
+                        _values_hash({"type": t, "var": v, "param": prm})
+                        for t in t_range for v in v_range for prm in p_range
+                    ]
+                    placeholders = ", ".join(f":ph{i}" for i in range(len(hashes)))
+                    clauses.append(f"params_hash IN ({placeholders})")
+                    for i, h in enumerate(hashes):
+                        params[f"ph{i}"] = h
 
             return " AND ".join(clauses), params
 
@@ -7771,6 +8047,10 @@ def build_app(model_module) -> FastAPI:
                     if r["date"] >= dt_from and r["date"] <= dt_to]
 
             slot_by_hash = {spec["hash"]: spec for spec in slot_specs}
+            slot_by_params = {
+                _params_hash({"type": spec["type"], "var": spec["var"], "param": spec["param"]}): spec
+                for spec in slot_specs
+            }
             per_slot: dict[str, dict] = {
                 spec["key"]: {
                     "params": {"type": spec["type"], "var": spec["var"], "param": spec["param"]},
@@ -7793,16 +8073,40 @@ def build_app(model_module) -> FastAPI:
 
             try:
                 async with s.engine_cache.connect() as conn:
-                    res = await conn.execute(text(f"""
-                        SELECT params_hash, date_val, result_json
-                        FROM `{s.cache_table}`
-                        WHERE service_url=:url AND pair=:pair AND day_flag=:day
-                          AND params_hash IN ({','.join(ph_marks)})
-                          AND date_val >= :df AND date_val <= :dt
-                        ORDER BY date_val
-                    """), query_params)
-                    for p_hash, dt_val, rj_str in res:
-                        spec = slot_by_hash.get(p_hash)
+                    if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+                        res = await conn.execute(text(f"""
+                            SELECT params_hash, date_val, result_json, params_json
+                            FROM `{s.cache_table}`
+                            WHERE service_url=:url AND pair=:pair AND day_flag=:day
+                              AND date_val >= :df AND date_val <= :dt
+                              AND params_json IS NOT NULL
+                            ORDER BY date_val
+                        """), {"url": s.service_url, "pair": pair_id, "day": day_flag,
+                               "df": dt_from, "dt": dt_to})
+                        cache_rows = res.fetchall()
+                    else:
+                        res = await conn.execute(text(f"""
+                            SELECT params_hash, date_val, result_json
+                            FROM `{s.cache_table}`
+                            WHERE service_url=:url AND pair=:pair AND day_flag=:day
+                              AND params_hash IN ({','.join(ph_marks)})
+                              AND date_val >= :df AND date_val <= :dt
+                            ORDER BY date_val
+                        """), query_params)
+                        cache_rows = res.fetchall()
+                    for row in cache_rows:
+                        p_hash, dt_val, rj_str = row[:3]
+                        if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+                            try:
+                                stored_params = _json.loads(row[3])
+                                stored_params.pop('__dataset_snapshot', None)
+                                if p_hash != _values_hash(stored_params, asof=dt_val):
+                                    continue
+                                spec = slot_by_params.get(_params_hash(stored_params))
+                            except (TypeError, ValueError, AttributeError):
+                                continue
+                        else:
+                            spec = slot_by_hash.get(p_hash)
                         if spec is None:
                             continue
                         slot = per_slot[spec["key"]]

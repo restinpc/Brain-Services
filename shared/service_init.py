@@ -335,9 +335,19 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
    hook=getattr(model_module,'MODEL_INIT_READINESS',None)
    if hook:
     import inspect
+    readiness_state=s
+    if getattr(s,'DATASET_SNAPSHOT_IDENTITY','strict')=='causal_prefix':
+     from copy import copy
+     from types import MappingProxyType
+     # Coverage belongs to the same complete historical prefix as the Init
+     # identity. Keep prehistory, the full-source completeness check above,
+     # and all auxiliary inputs; never mutate the live service state.
+     readiness_state=copy(s)
+     readiness_state.dataset=tuple(MappingProxyType(row) for row in s.dataset
+                                  if row[s.DATASET_DATE_FIELD]<=end)
     if 'init_config' in inspect.signature(hook).parameters:
-     extra=await asyncio.to_thread(hook,s,init_config={'date_from':str(start),'date_to':str(end)})
-    else:extra=await asyncio.to_thread(hook,s)
+     extra=await asyncio.to_thread(hook,readiness_state,init_config={'date_from':str(start),'date_to':str(end)})
+    else:extra=await asyncio.to_thread(hook,readiness_state)
     if hasattr(extra,'__await__'):extra=await extra
     if extra.get('ready') is not True:raise HTTPException(503,'Model-specific dataset is not ready: '+str(extra.get('reason','readiness check failed'))[:250])
    elif not query:raise HTTPException(503,'Custom dataset requires MODEL_INIT_READINESS contract')
@@ -352,18 +362,24 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
       for slot in slots:todo.append(dict(slot,pair=pair,day=day,date=r['date'].strftime('%Y-%m-%d %H:%M:%S')))
       if n%128==0:await asyncio.sleep(0)
    if not todo:raise HTTPException(503,'No cache tasks')
-   identity={'service':s.SERVICE_ID,'config':cfg['config_sha'],'dataset':digest(s.dataset),'weights':s.weight_codes,'contexts':digest(sorted((str(k),v) for k,v in s.ctx_index.items())),'urls':s.url_map,'history':digest(histories),'slots':slots,'extra':extra,'revision':s.snapshot_cache_revision,'model_code':hashlib.sha256(pathlib.Path(model_module.__file__).read_bytes()).hexdigest(),'framework_code':hashlib.sha256(pathlib.Path(engine_for.__code__.co_filename).read_bytes()).hexdigest()}
+   causal_prefix=getattr(s,'DATASET_SNAPSHOT_IDENTITY','strict')=='causal_prefix'
+   revision=(s.snapshot_revision_for_asof(end) if causal_prefix else s.snapshot_cache_revision)
+   dataset_identity=(s.dynamic_poller.cache_token(asof=end) if causal_prefix else digest(s.dataset))
+   identity={'service':s.SERVICE_ID,'config':cfg['config_sha'],'dataset':dataset_identity,'weights':s.weight_codes,'contexts':digest(sorted((str(k),v) for k,v in s.ctx_index.items())),'urls':s.url_map,'history':digest(histories),'slots':slots,'extra':extra,'revision':revision,'model_code':hashlib.sha256(pathlib.Path(model_module.__file__).read_bytes()).hexdigest(),'framework_code':hashlib.sha256(pathlib.Path(engine_for.__code__.co_filename).read_bytes()).hexdigest()}
    import socket
    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as route:
     route.connect((s.engine_super.url.host,int(s.engine_super.url.port or 3306)));worker_host=route.getsockname()[0]
-   return {'worker_host':worker_host,'identity':identity,'tasks':todo,'cache_namespace':s.snapshot_cache_revision if not s.CACHE_LEGACY_COMPATIBLE else None,'summary':{'loaded_rows':len(s.dataset),'source_rows':expected,'custom_dataset':extra,'weights':len(s.weight_codes),'date_from':str(start),'date_to':str(end),'tasks':len(todo)}}
+   return {'worker_host':worker_host,'identity':identity,'tasks':todo,'cache_namespace':revision if not s.CACHE_LEGACY_COMPATIBLE else None,'summary':{'loaded_rows':len(s.dataset),'source_rows':expected,'custom_dataset':extra,'weights':len(s.weight_codes),'date_from':str(start),'date_to':str(end),'tasks':len(todo)}}
  async def compute(task):
   from cache_helper import _rj_encode,_rj_decode
   response=await values(**task)
   if response.get('status')=='ok':response={**response,'payLoad':_rj_decode(_rj_encode(response['payLoad']))}
   return response
  async def cache_read(task):
-  params=values_params({k:task[k] for k in ['type','var','param']})
+  date=datetime.datetime.fromisoformat(task['date'])
+  slots={k:task[k] for k in ['type','var','param']}
+  params=(values_params(slots,asof=date) if getattr(s,'DATASET_SNAPSHOT_IDENTITY','strict')=='causal_prefix'
+          else values_params(slots))
   return await _cache_get(s.engine_cache,s.service_url,task['pair'],task['day'],datetime.datetime.fromisoformat(task['date']),cache_hash(params),s.cache_table)
  async def prepare_cache(cfg,p,selected):
   path=ROOT/str(s.SERVICE_ID)/cfg['run']/'cache.json'
