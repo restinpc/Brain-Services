@@ -67,6 +67,10 @@ class InitTests(unittest.TestCase):
   with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(malformed,1)
   nonfinal='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:{bad\nBRAIN_INIT:'+json.dumps(valid)})
   with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(nonfinal,1)
+  complete_bad='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:{bad\n'})
+  with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(complete_bad,1)
+  non_object='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:null'})
+  with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(non_object,1)
  def test_cache_barrier_waits_for_child_error_then_recovers(self):
   self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
   self.cache.update({i:{'x':i} for i in range(16)})

@@ -276,18 +276,24 @@ def canonical_writer_report(reports,cfg):
 
 def parse_transport_report(raw,job_id):
  envelope=json.loads(raw[len('BRAIN_SHELL_V1:'):]) if raw.startswith('BRAIN_SHELL_V1:') else {}
+ if not isinstance(envelope,dict):raise RuntimeError('INIT_TRANSPORT_ENVELOPE_INVALID')
  state={'node':job_id,'stage':'QUEUED'}
- lines=envelope.get('stdout','').splitlines()
+ stdout=envelope.get('stdout','')
+ if not isinstance(stdout,str):raise RuntimeError('INIT_TRANSPORT_ENVELOPE_INVALID')
+ lines=stdout.splitlines()
  for index,line in enumerate(lines):
   if not line.startswith('BRAIN_INIT:'):continue
-  try:reported=json.loads(line[len('BRAIN_INIT:'):])
-  except json.JSONDecodeError:
+  payload=line[len('BRAIN_INIT:'):]
+  try:reported=json.loads(payload)
+  except json.JSONDecodeError as exc:
    # A bounded tail may end inside one progress record. Ignore only the
-   # final incomplete record when the transport explicitly says it truncated;
+   # final EOF-incomplete record when the transport explicitly says it truncated;
    # malformed complete records and the outer envelope still fail closed.
-   if envelope.get('truncated') is True and index==len(lines)-1:continue
+   incomplete_eof=exc.pos==len(payload) or exc.msg.startswith('Unterminated string')
+   if envelope.get('truncated') is True and index==len(lines)-1 and not stdout.endswith(('\n','\r')) and payload.lstrip().startswith('{') and incomplete_eof:continue
    raise RuntimeError('INIT_TRANSPORT_STATUS_INVALID')
-  if isinstance(reported,dict):state.update(reported)
+  if not isinstance(reported,dict):raise RuntimeError('INIT_TRANSPORT_STATUS_INVALID')
+  state.update(reported)
  return envelope,state
 
 def install_framework(app,s,model_module,values,refresh_rates,rates_table,values_params,cutoff,gate,engine_for,fill_worker=None):
