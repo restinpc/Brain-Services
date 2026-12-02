@@ -139,10 +139,13 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
     stored=await cache_read(task);deadline=time.monotonic()+3600;last_progress=(0,0)
     while stored is None and cfg['node_index']!=0:
      remote=await peers(cfg)
-     if any(n.get('stage')=='ERROR' for n in remote):raise RuntimeError('Init cache publisher failed')
-     # A slow publisher is alive only when actual work advances, never merely
-     # because its heartbeat timestamp changes (including exact EML prewarm).
-     publisher=remote[0].get('cache') or {}
+     writer=canonical_writer_report(remote,cfg)
+     if writer.get('stage')=='ERROR':raise RuntimeError('Init cache publisher failed')
+     # Sibling readers can fail independently. Their ERROR state must not
+     # abort this verifier; only the configured B1 transport job owns writes.
+     # A slow writer is alive only when actual work advances, never merely
+     # because its heartbeat timestamp changes.
+     publisher=writer.get('cache') or {}
      progress=(int(publisher.get('publication_done',0)),int((publisher.get('eml_prewarm') or {}).get('checkpoints_done',0)))
      if progress>last_progress:deadline=time.monotonic()+3600;last_progress=progress
      if time.monotonic()>deadline:raise RuntimeError('INIT_CANONICAL_CACHE_WAIT_TIMEOUT')
@@ -251,9 +254,24 @@ async def peer_reports(engine,cfg):
   raw=row['output'] or '';envelope=json.loads(raw[len('BRAIN_SHELL_V1:'):]) if raw.startswith('BRAIN_SHELL_V1:') else {}
   for line in envelope.get('stdout','').splitlines():
    if line.startswith('BRAIN_INIT:'):state.update(json.loads(line[len('BRAIN_INIT:'):]))
+  # The JSON payload's `node` is the Brain node id emitted by PHP. Keep the
+  # transport job identity separately so callers can resolve cfg['jobs'][0]
+  # without confusing job ids with node ids.
+  state['transport_job_id']=ident
   if row['status']>=2 and (state['stage'] not in ['READY','ERROR'] or envelope.get('state')!='SUCCESS' or envelope.get('exit_code')!=0):state.update(stage='ERROR',error='Init transport worker failed or ended before READY')
   reports.append(state)
  return reports
+
+def canonical_writer_report(reports,cfg):
+ jobs=cfg.get('jobs')
+ if not isinstance(jobs,list) or len(jobs)!=4 or len(set(jobs))!=4 or len(reports)!=4:
+  raise RuntimeError('INIT_CANONICAL_WRITER_MAPPING_INVALID')
+ mapped=[r.get('transport_job_id') for r in reports]
+ if any(not isinstance(job,int) or job<=0 for job in mapped) or set(mapped)!=set(jobs):
+  raise RuntimeError('INIT_CANONICAL_WRITER_MAPPING_INVALID')
+ matches=[r for r in reports if r.get('transport_job_id')==jobs[0]]
+ if len(matches)!=1:raise RuntimeError('INIT_CANONICAL_WRITER_MAPPING_INVALID')
+ return matches[0]
 
 def install_framework(app,s,model_module,values,refresh_rates,rates_table,values_params,cutoff,gate,engine_for,fill_worker=None):
  from sqlalchemy import text

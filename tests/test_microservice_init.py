@@ -1,4 +1,5 @@
 import unittest,tempfile,pathlib,sys,json,time,asyncio
+from unittest import mock
 from fastapi import FastAPI,HTTPException
 from fastapi.testclient import TestClient
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'shared'))
@@ -20,7 +21,7 @@ class InitTests(unittest.TestCase):
   self.dir.parent.chmod(0o700);impl.ROOT.chmod(0o700)
   self.cfg={'actor':999,'model':self.sid,'run':self.run,'token':'token','node_index':0,'jobs':[1,2,3,4]}
   self.req=self.dir/'request.json';self.req.write_text(json.dumps(self.cfg));self.req.chmod(0o600)
-  self.calls=[];self.cache={};self.inject_failure=None;self.bad_peers=False;self.bad_readback=False;self.identity='fixed';self.incomplete=False
+  self.calls=[];self.cache={};self.inject_failure=None;self.bad_peers=False;self.bad_readback=False;self.identity='fixed';self.incomplete=False;self.peer_handler=None
   async def plan(cfg):
    if self.incomplete:raise HTTPException(503,'Dataset source has 16 rows but only 8 loaded')
    return {'identity':self.identity,'tasks':[{'i':i} for i in range(16)],'summary':{'loaded':16,'source':16}}
@@ -31,7 +32,8 @@ class InitTests(unittest.TestCase):
   async def read(task):return None if self.bad_readback else self.cache.get(task['i'])
   async def peers(cfg):
    p=self.dir/'init.json';state=json.loads(p.read_text()) if p.exists() else {}
-   rows=[dict(state,node=i) for i in range(4)]
+   rows=[dict(state,node=i,transport_job_id=job) for i,job in enumerate(cfg['jobs'])]
+   if self.peer_handler:return await self.peer_handler(cfg,state,rows)
    if self.bad_peers:rows[3]['identity']='different'
    return rows
   app=FastAPI();impl.install(app,self.sid,plan,compute,read,peers);self.client=TestClient(app);self.client.__enter__()
@@ -49,6 +51,47 @@ class InitTests(unittest.TestCase):
   self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
   self.cache.update({i:{'x':i} for i in range(16)})
   self.start();s=self.wait('READY');self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[])
+ def test_canonical_writer_uses_transport_job_not_node_id_or_list_order(self):
+  reports=[{'transport_job_id':4,'node':15},{'transport_job_id':1,'node':12},{'transport_job_id':3,'node':14},{'transport_job_id':2,'node':13}]
+  self.assertEqual(impl.canonical_writer_report(reports,self.cfg)['node'],12)
+ def test_canonical_writer_mapping_fails_closed(self):
+  with self.assertRaisesRegex(RuntimeError,'INIT_CANONICAL_WRITER_MAPPING_INVALID'):
+   impl.canonical_writer_report([{'transport_job_id':1}]*4,self.cfg)
+ def test_child_wait_ignores_sibling_error_while_canonical_writer_advances(self):
+  self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
+  plan_hash=impl.digest([{'i':i} for i in range(16)])
+  polls={'n':0}
+  async def peer_handler(cfg,state,rows):
+   polls['n']+=1
+   if polls['n']==1:
+    return [dict(r,stage='DATASET_READY',identity='fixed',plan_hash=plan_hash,total=16) for r in rows]
+   if polls['n']>=4:
+    return [dict(r,stage='CACHE_VERIFIED',identity='fixed',plan_hash=plan_hash,total=16) for r in rows]
+   out=[]
+   for r in rows:
+    if r['transport_job_id']==cfg['jobs'][0]:out.append(dict(r,stage='CACHE',cache={'publication_done':245026+polls['n'],'eml_prewarm':{'checkpoints_done':7}}))
+    elif r['transport_job_id']==cfg['jobs'][2]:out.append(dict(r,stage='ERROR',error='prior child wait timed out'))
+    else:out.append(dict(r,stage='CACHE'))
+   if polls['n']>=3:self.cache.update({i:{'x':i} for i in (2,6,10,14)})
+   return out
+  self.peer_handler=peer_handler
+  real_sleep=asyncio.sleep
+  async def fast_sleep(_seconds):await real_sleep(.001)
+  with mock.patch.object(impl.asyncio,'sleep',fast_sleep):
+   self.start();s=self.wait('READY')
+  self.assertGreaterEqual(polls['n'],3);self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[])
+ def test_child_wait_fails_when_canonical_writer_errors(self):
+  self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
+  plan_hash=impl.digest([{'i':i} for i in range(16)])
+  async def peer_handler(cfg,state,rows):
+   if state.get('stage')=='DATASET_READY':return [dict(r,stage='DATASET_READY',identity='fixed',plan_hash=plan_hash,total=16) for r in rows]
+   return [dict(r,stage='ERROR',error='writer failed') if r['transport_job_id']==cfg['jobs'][0] else dict(r,stage='CACHE') for r in rows]
+  self.peer_handler=peer_handler
+  real_sleep=asyncio.sleep
+  async def fast_sleep(_seconds):await real_sleep(.001)
+  with mock.patch.object(impl.asyncio,'sleep',fast_sleep):
+   self.start();s=self.wait('ERROR')
+  self.assertIn('Init cache publisher failed',s['error'])
  def test_partial_canonical_cache_is_reused_by_owner(self):
   self.cache.update({i:{'x':i} for i in range(8)})
   self.start();self.wait('READY');self.assertEqual(self.calls,list(range(8,16)))
