@@ -1768,8 +1768,9 @@ class ReverseStore:
             if universe:
                 self._universe_cache[(pair, day_flag, control_date, params_hash)] = (universe, pr)
 
-            # Skip DB writes on cache hit OR in fill_cache mode
-            if _from_train_cache or skip_db_writes:
+            # A RAM hit is not a durable result for this reserved job.
+            # Only explicit fill_cache mode may skip persistence/finalization.
+            if skip_db_writes:
                 return universe, pr
 
             if universe:
@@ -2006,7 +2007,7 @@ class ReverseStore:
                 if skip_db_writes:
                     return universe, pr
 
-                if universe and not from_train_cache:
+                if universe:
                     await self.save_universe(
                         pair=pair,
                         day_flag=day_flag,
