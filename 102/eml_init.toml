@@ -1,6 +1,6 @@
 [eml]
-# Opt-in only. Enable in an isolated candidate after checking B1 resources.
-init_optimized = false
+# Accepted against real B1 full-history checkpoints; admission still checks resources.
+init_optimized = true
 init_workers = 32
 init_snapshot_mib = 128
 # Includes the 8 GiB original per-fit guard, snapshots and estimated overhead.
