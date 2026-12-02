@@ -168,7 +168,9 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
     for node in remote:
      if node.get('stage')=='ERROR':raise RuntimeError('Peer Init failed: '+str(node.get('node'))+' '+str(node.get('error'))[:200])
      if node.get('identity') and node.get('stage') in ['DATASET_READY','CACHE','CACHE_VERIFIED','READY']:
-      if any(node.get(k)!=expected[k] for k in ['identity','plan_hash','total']):raise RuntimeError('INIT_NODE_DATA_OR_PLAN_MISMATCH: '+str(node.get('node')))
+      if any(node.get(k)!=expected[k] for k in ['identity','plan_hash','total']):
+       if stage=='DATASET_READY':raise HTTPException(503,'Dataset snapshots are converging: '+str(node.get('node')))
+       raise RuntimeError('INIT_NODE_DATA_OR_PLAN_MISMATCH: '+str(node.get('node')))
       if not cache or node.get('stage') in ['CACHE_VERIFIED','READY']:complete+=1
     if complete==4:return
     if time.monotonic()>deadline:raise RuntimeError('INIT_PEER_WAIT_TIMEOUT: '+stage)
@@ -177,13 +179,17 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    report('DATASETS')
    deadline=time.monotonic()+3600
    while True:
-    try:p=await plan(cfg);break
+    try:
+     p=await plan(cfg)
+     expected={'identity':(await asyncio.to_thread(digest,p['identity'])),'plan_hash':(await asyncio.to_thread(digest,p['tasks'])),'total':len(p['tasks'])}
+     report('DATASET_READY',**expected,dataset=p['summary'],worker_host=p.get('worker_host'))
+     await barrier('DATASET_READY',expected)
+     break
     except HTTPException as e:
      if e.status_code!=503 or time.monotonic()>deadline:raise
+     # No cache work has started. Let normal data synchronization converge,
+     # then rebuild the manifest; cache-stage identity checks stay strict.
      report('DATASETS',detail=str(e.detail));await asyncio.sleep(10)
-   expected={'identity':(await asyncio.to_thread(digest,p['identity'])),'plan_hash':(await asyncio.to_thread(digest,p['tasks'])),'total':len(p['tasks'])}
-   report('DATASET_READY',**expected,dataset=p['summary'],worker_host=p.get('worker_host'))
-   await barrier('DATASET_READY',expected)
    report('CACHE',**expected)
    cache_lock=open(directory/'cache.lock','a')
    fcntl.flock(cache_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)

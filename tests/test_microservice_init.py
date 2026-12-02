@@ -67,7 +67,17 @@ class InitTests(unittest.TestCase):
   self.inject_failure=4;self.start();s=self.wait('ERROR');self.assertEqual(s['cache']['done'],0)
   self.inject_failure=None;self.start();self.wait('READY');self.assertEqual(self.calls,list(range(16)))
  def test_data_mismatch_blocks_cache(self):
-  self.bad_peers=True;self.start();self.wait('ERROR');self.assertEqual(self.calls,[])
+  self.bad_peers=True;self.start()
+  for _ in range(200):
+   if 'converging' in str(self.state().get('detail')):break
+   time.sleep(.01)
+  self.assertIn('converging',str(self.state().get('detail')));self.assertEqual(self.calls,[])
+  self.bad_peers=False
+  # The existing 10s readiness interval is intentional, without a new Init job.
+  for _ in range(1500):
+   if self.state()['stage']=='READY':break
+   time.sleep(.01)
+  self.assertEqual(self.state()['stage'],'READY');self.assertEqual(self.calls,list(range(16)))
  def test_readback_required(self):
   self.bad_readback=True;self.start();s=self.wait('ERROR');self.assertIn('READBACK',s['error']);self.assertEqual(s['cache']['done'],0)
  def test_completeness_failure(self):
