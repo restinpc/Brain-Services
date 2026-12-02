@@ -1,6 +1,6 @@
 """
 Описание: SEC EDGAR Parser
-Фокус на BTC/ETH
+           Фокус на BTC/ETH
 Запуск:   python SEC_EDGAR.py <table_name>
 """
 
@@ -13,7 +13,12 @@ import mysql.connector
 import time
 import re
 import hashlib
-from datetime import datetime
+from contextlib import closing
+from datetime import date, datetime, timezone
+from itertools import chain
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import quote
 try:
     from bs4 import BeautifulSoup
 except Exception:
@@ -33,7 +38,7 @@ TRACE_URL  = f"{_HANDLER}/trace.php"
 NODE_NAME  = os.getenv("NODE_NAME", "SEC_EDGAR")
 EMAIL      = os.getenv("ALERT_EMAIL", "samuray150305@gmail.com")
 
-#  RATE LIMITER (≤ 9 запросов в секунду) 
+# ── RATE LIMITER (≤ 9 запросов в секунду) ─────────────────────────────────────
 class RateLimiter:
     def __init__(self, max_per_second: float = 9.0):
         self.max_per_second = max_per_second
@@ -41,15 +46,15 @@ class RateLimiter:
         self.last_call = 0.0
 
     def wait(self):
-        now = time.time()
+        now = time.monotonic()
         elapsed = now - self.last_call
         if elapsed < self.min_interval:
             time.sleep(self.min_interval - elapsed)
-        self.last_call = time.time()
+        self.last_call = time.monotonic()
 
-rate_limiter = RateLimiter(max_per_second=9.0)
+rate_limiter = RateLimiter(max_per_second=4.0)
 
-#  ТРАССИРОВКА ОШИБОК 
+# ── ТРАССИРОВКА ОШИБОК ───────────────────────────────────────────────────────
 def send_error_trace(exc: Exception, script_name: str = "SEC_EDGAR.py"):
     import threading
     logs = f"Node: {NODE_NAME}\nScript: {script_name}\nException: {repr(exc)}\n\nTraceback:\n{traceback.format_exc()}"
@@ -60,39 +65,91 @@ def send_error_trace(exc: Exception, script_name: str = "SEC_EDGAR.py"):
             pass
     threading.Thread(target=_send, daemon=True).start()
 
-#  АРГУМЕНТЫ 
-parser = argparse.ArgumentParser(description="EDGAR Parser с парсингом содержимого документов")
-parser.add_argument("table_name",  help="Имя таблицы в БД")
-parser.add_argument("host",        nargs="?", default=os.getenv("DB_HOST"))
-parser.add_argument("port",        nargs="?", default=os.getenv("DB_PORT", "3306"))
-parser.add_argument("user",        nargs="?", default=os.getenv("DB_USER"))
-parser.add_argument("password",    nargs="?", default=os.getenv("DB_PASSWORD"))
-parser.add_argument("database",    nargs="?", default=os.getenv("DB_NAME"))
-args = parser.parse_args()
+# ── АРГУМЕНТЫ ────────────────────────────────────────────────────────────────
+def add_db_arguments(parser):
+    parser.add_argument("host", nargs="?", default=os.getenv("DB_HOST"))
+    parser.add_argument("port", nargs="?", default=os.getenv("DB_PORT", "3306"))
+    parser.add_argument("user", nargs="?", default=os.getenv("DB_USER"))
+    parser.add_argument("password", nargs="?", default=os.getenv("DB_PASSWORD"))
+    parser.add_argument("database", nargs="?", default=os.getenv("DB_NAME"))
 
-if not all([args.host, args.user, args.password, args.database]):
-    print(" Ошибка: не указаны параметры БД")
-    sys.exit(1)
 
-DB_CONFIG = {
-    "host": args.host, "port": int(args.port),
-    "user": args.user, "password": args.password,
-    "database": args.database,
-}
+def connect_db(args):
+    if not all((args.host, args.user, args.database)):
+        raise ValueError("Укажите DB_HOST, DB_USER и DB_NAME или используйте --dry-run")
+    return mysql.connector.connect(host=args.host, port=int(args.port), user=args.user,
+                                   password=args.password, database=args.database)
 
-#  DATASETS (можно добавлять новые CIK) 
+
+def sec_session():
+    user_agent = os.getenv("SEC_USER_AGENT")
+    if not user_agent and EMAIL:
+        user_agent = f"For Brain Services {EMAIL}"
+    if not user_agent:
+        raise ValueError("Укажите SEC_USER_AGENT с названием организации и контактным email")
+    session = requests.Session()
+    session.headers["User-Agent"] = user_agent
+    return session
+
+
+def sec_get(session, url, *, stream=False, params=None):
+    for attempt in range(3):
+        rate_limiter.wait()
+        try:
+            response = session.get(url, params=params, timeout=(10, 90), stream=stream)
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+            continue
+        if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
+            try:
+                response.raise_for_status()
+            except requests.HTTPError:
+                response.close()
+                raise
+            return response
+        retry_after = response.headers.get("Retry-After", "")
+        response.close()
+        time.sleep(int(retry_after) if retry_after.isdigit() else 2 ** attempt)
+
+
+def canonical_cik(value):
+    if not re.fullmatch(r"[0-9]{1,10}", str(value)) or int(value) == 0:
+        raise ValueError(f"Некорректный CIK: {value}")
+    return str(value).zfill(10)
+
+
+def archive_directory(cik, accession):
+    if not re.fullmatch(r"\d{10}-\d{2}-\d{6}", accession):
+        raise ValueError(f"Некорректный accession number: {accession}")
+    return f"https://www.sec.gov/Archives/edgar/data/{int(canonical_cik(cik))}/{accession.replace('-', '')}"
+
+
+def archive_file(directory, name):
+    parts = name.split("/")
+    if any(part in {"", ".", ".."} or not re.fullmatch(r"[a-zA-Z0-9._-]+", part) for part in parts):
+        raise ValueError(f"Некорректное имя файла SEC: {name!r}")
+    return f"{directory}/" + "/".join(quote(part, safe="") for part in parts)
+
+
+def original_document_name(name):
+    """SEC uses virtual XSL directories for rendered views of raw XML forms."""
+    rendered = re.fullmatch(r"xsl[a-zA-Z0-9]+/([a-zA-Z0-9._-]+\.xml)", name or "", re.I)
+    return rendered[1] if rendered else name
+
+# ── DATASETS (можно добавлять новые CIK) ─────────────────────────────────────
 DATASETS = {
-    "sec_mstr_filings":      {"description": "MicroStrategy (BTC)",                     "cik": "0001050446"},
-    "sec_coinbase_filings":  {"description": "Coinbase Global",                        "cik": "0001679788"},
-    "sec_ibit_filings":      {"description": "iShares Bitcoin Trust (BlackRock)",      "cik": "0001980994"},
-    "sec_arkb_filings":      {"description": "ARK 21Shares Bitcoin ETF",               "cik": "0001869699"},
-    "sec_grayscale_eth_filings": {"description": "Grayscale Ethereum Trust",           "cik": "0001725210"},
+    "sasha_sec_mstr_filings":      {"description": "MicroStrategy (BTC)",                     "cik": "0001050446"},
+    "sasha_sec_coinbase_filings":  {"description": "Coinbase Global",                        "cik": "0001679788"},
+    "sasha_sec_ibit_filings":      {"description": "iShares Bitcoin Trust (BlackRock)",      "cik": "0001980994"},
+    "sasha_sec_arkb_filings":      {"description": "ARK 21Shares Bitcoin ETF",               "cik": "0001869699"},
+    "sasha_sec_grayscale_eth_filings": {"description": "Grayscale Ethereum Trust",           "cik": "0001725210"},
 }
 
-#  СОЗДАНИЕ ТАБЛИЦЫ (с полным текстом и ключами) 
-def ensure_table(table_name: str):
-    conn = mysql.connector.connect(**DB_CONFIG)
-    c = conn.cursor()
+# ── СОЗДАНИЕ ТАБЛИЦЫ (с полным текстом и ключами) ────────────────────────────
+def ensure_table(c, table_name: str):
+    unique = "cik, accession_number" if table_name == "sasha_sec_company_filings" else "accession_number"
     c.execute(f"""
         CREATE TABLE IF NOT EXISTS `{table_name}` (
             id                INT AUTO_INCREMENT PRIMARY KEY,
@@ -119,14 +176,14 @@ def ensure_table(table_name: str):
             event_severity    SMALLINT DEFAULT 0,
             crypto_relevance_score SMALLINT DEFAULT 0,
             loaded_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE KEY uq_accession (accession_number),
+            UNIQUE KEY uq_accession ({unique}),
             INDEX idx_filing_date (filing_date),
             INDEX idx_acceptance_datetime (acceptance_datetime),
             INDEX idx_event_type (event_type),
             INDEX idx_bitcoin (has_bitcoin),
             INDEX idx_ethereum (has_ethereum)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        COMMENT='{DATASETS[table_name]["description"]} — с парсингом содержимого';
+        COMMENT='Public SEC EDGAR filings';
     """)
 
     # Миграция для уже существующих таблиц.
@@ -158,79 +215,57 @@ def ensure_table(table_name: str):
         if c.fetchone() is None:
             c.execute(f"ALTER TABLE `{table_name}` ADD INDEX `{idx_name}` {idx_cols}")
 
-    conn.commit()
-    c.close()
-    conn.close()
-
-#  ВОДОРАЗДЕЛ ИНКРЕМЕНТА 
-def get_latest_watermark(table_name: str):
-    try:
-        conn = mysql.connector.connect(**DB_CONFIG)
-        c = conn.cursor()
-        c.execute(f"SELECT MAX(acceptance_datetime), MAX(filing_date) FROM `{table_name}`")
-        row = c.fetchone()
-        c.close()
-        conn.close()
-        if not row:
-            return None, None
-        return row[0], row[1]
-    except:
-        return None, None
-
-
 def parse_acceptance_datetime(value: str):
     if not value:
         return None
-    text = str(value).strip()
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.strptime(text, fmt).strftime("%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            continue
-    return None
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
 
-#  СКАЧИВАНИЕ ДОКУМЕНТА 
-def download_document(cik_clean: str, accession: str, primary_doc: str) -> str:
-    if not primary_doc:
-        return ""
-
-    # cik без ведущих нулей
-    url = f"https://www.sec.gov/Archives/edgar/data/{cik_clean}/{accession.replace('-', '')}/{primary_doc}"
-    headers = {"User-Agent": f"EDGARTradingParser/1.0 ({EMAIL})"}
-
-    rate_limiter.wait()
-
-    try:
-        resp = requests.get(url, headers=headers, timeout=60)
-        if resp.status_code != 200:
-            print(f"    Не удалось скачать документ: HTTP {resp.status_code}")
-            return ""
-
-        # Парсим HTML или TXT
-        if primary_doc.lower().endswith(('.htm', '.html')):
-            if BeautifulSoup is not None:
-                soup = BeautifulSoup(resp.text, 'html.parser')
-                for tag in soup(["script", "style", "header", "footer", "nav"]):
-                    tag.decompose()
-                text = soup.get_text(separator=" ", strip=True)
-            else:
-                # Fallback без bs4: грубое удаление HTML тегов.
-                text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", resp.text)
-                text = re.sub(r"(?s)<[^>]+>", " ", text)
+# ── СКАЧИВАНИЕ ДОКУМЕНТА ─────────────────────────────────────────────────────
+def clean_document(text, name):
+    if name.lower().endswith((".htm", ".html")):
+        if BeautifulSoup is not None:
+            soup = BeautifulSoup(text, "html.parser")
+            for tag in soup(["script", "style", "header", "footer", "nav"]):
+                tag.decompose()
+            text = soup.get_text(separator=" ", strip=True)
         else:
-            text = resp.text
+            text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", text)
+            text = re.sub(r"(?s)<[^>]+>", " ", text)
 
-        # Очистка
-        text = re.sub(r'\s+', ' ', text).strip()
-        return text[:500000]  # ограничиваем размер для БД (при необходимости увеличь)
+    return re.sub(r"\s+", " ", text).strip()[:500000]
 
-    except Exception as e:
-        print(f"    Ошибка скачивания: {e}")
-        return ""
 
-#  ПАРСИНГ КЛЮЧЕВОЙ ИНФОРМАЦИИ 
+def write_document(response_chunks, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            for chunk in response_chunks:
+                output.write(chunk)
+                digest.update(chunk)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return digest.hexdigest()
+
+
+def document_payload(session, url, name, local_path):
+    with sec_get(session, url) as response:
+        body = response.content
+        if local_path:
+            write_document([body], local_path)
+        return clean_document(response.text, name), hashlib.sha256(body).hexdigest()
+
+
+# ── ПАРСИНГ КЛЮЧЕВОЙ ИНФОРМАЦИИ ─────────────────────────────────────────────
 def classify_event(form: str, text_lower: str) -> tuple[str, int]:
-    form_u = (form or "").upper()
+    form_u = (form or "").upper().removesuffix("/A")
     if form_u == "8-K":
         if re.search(r"private placement|public offering|convertible|notes?", text_lower):
             return "financing", 4
@@ -241,7 +276,7 @@ def classify_event(form: str, text_lower: str) -> tuple[str, int]:
         return "periodic_report", 2
     if form_u.startswith("S-") or form_u.startswith("424"):
         return "securities_offering", 4
-    if form_u.startswith("SC 13") or form_u == "FORM 4":
+    if form_u.startswith("SC 13") or form_u in ("3", "4", "5", "FORM 4"):
         return "ownership_change", 3
     return "other", 1
 
@@ -263,14 +298,15 @@ def parse_content(text: str, form: str) -> dict:
     has_eth = 1 if eth_count > 0 else 0
 
     item_8k = None
-    if form == "8-K":
+    is_8k = form.removesuffix("/A") == "8-K"
+    if is_8k:
         items = re.findall(r'Item\s+\d+\.\d+', text, re.IGNORECASE)
         if items:
             item_8k = ", ".join(sorted(set(items)))[:255]
 
     event_type, event_severity = classify_event(form, text_lower)
     words = len(text.split())
-    crypto_relevance_score = min(100, btc_count * 4 + eth_count * 4 + (15 if form == "8-K" else 0))
+    crypto_relevance_score = min(100, btc_count * 4 + eth_count * 4 + (15 if is_8k else 0))
 
     return {
         "has_bitcoin": has_btc,
@@ -284,171 +320,181 @@ def parse_content(text: str, form: str) -> dict:
         "crypto_relevance_score": crypto_relevance_score,
     }
 
-#  FETCH METADATA 
-def fetch_data(config: dict) -> list:
-    cik = config.get("cik")
-    if not cik:
-        return []
+SEC_SUBMISSIONS = "https://data.sec.gov/submissions"
 
-    url = f"https://data.sec.gov/submissions/CIK{cik}.json"
-    headers = {"User-Agent": f"EDGARTradingParser/1.0 ({EMAIL})"}
 
-    rate_limiter.wait()
+def filing_rows(payload, cik, company, ticker, since):
+    def column(name, index):
+        values = payload.get(name) or []
+        return (values[index] or None) if index < len(values) else None
 
+    for index, accession in enumerate(payload["accessionNumber"]):
+        form, filed = column("form", index), column("filingDate", index)
+        if not (accession and form and filed):
+            raise ValueError(f"{cik}: неполные метаданные подачи в строке {index}")
+        filed = date.fromisoformat(filed)
+        if since and filed < since:
+            continue
+        reported = column("reportDate", index)
+        yield {
+            "cik": cik, "company_name": company, "ticker": ticker, "filing_date": filed,
+            "report_date": date.fromisoformat(reported) if reported else None,
+            "acceptance_datetime": parse_acceptance_datetime(column("acceptanceDateTime", index)),
+            "form": form, "is_amendment": int(form.endswith("/A")), "accession_number": accession,
+            "primary_document": column("primaryDocument", index),
+        }
+
+
+def fetch_data(session, cik, since=None, recent_only=False):
+    with sec_get(session, f"{SEC_SUBMISSIONS}/CIK{cik}.json") as response:
+        payload = response.json()
+    filings = payload["filings"]
+    ticker = next(iter(payload.get("tickers") or []), None)
+    company = payload.get("name")
+    seen = set()
+    pages = [filings["recent"]]
+
+    def history_pages():
+        for page in filings.get("files", []):
+            if since and page.get("filingTo") and date.fromisoformat(page["filingTo"]) < since:
+                continue
+            name = archive_file(SEC_SUBMISSIONS, page["name"])
+            with sec_get(session, name) as response:
+                yield response.json()
+
+    for page in chain(pages, () if recent_only else history_pages()):
+        for row in filing_rows(page, cik, company, ticker, since):
+            if row["accession_number"] not in seen:
+                seen.add(row["accession_number"])
+                yield row
+
+
+def primary_payload(session, item, directory, local_dir):
+    accession = item["accession_number"]
+    complete = f"{accession}.txt"
+    name = original_document_name(item["primary_document"]) or complete
+    url = archive_file(directory, name)
     try:
-        response = requests.get(url, headers=headers, timeout=30)
-        if response.status_code != 200:
-            print(f" HTTP {response.status_code} для CIK {cik}")
-            return []
+        text, digest = document_payload(session, url, name, local_dir / name if local_dir else None)
+    except requests.HTTPError as error:
+        if error.response.status_code != 404 or name == complete:
+            raise
+        name = complete
+        url = archive_file(directory, name)
+        text, digest = document_payload(session, url, name, local_dir / name if local_dir else None)
+    return url, digest, text
 
-        data = response.json()
-        recent = data.get("filings", {}).get("recent", {})
-        company_name = data.get("name", "")
-        tickers = data.get("tickers", []) or []
-        ticker = tickers[0] if tickers else ""
 
-        forms = recent.get("form", [])
-        dates = recent.get("filingDate", [])
-        accs = recent.get("accessionNumber", [])
-        docs = recent.get("primaryDocument", [])
-        report_dates = recent.get("reportDate", [])
-        acceptance_times = recent.get("acceptanceDateTime", [])
-
-        rows = []
-        for i in range(len(forms)):
-            form = forms[i] if i < len(forms) else ""
-            rows.append({
-                "filing_date": dates[i] if i < len(dates) else None,
-                "report_date": report_dates[i] if i < len(report_dates) else None,
-                "acceptance_datetime": parse_acceptance_datetime(acceptance_times[i] if i < len(acceptance_times) else None),
-                "form": form,
-                "is_amendment": 1 if str(form).endswith("/A") else 0,
-                "accession_number": accs[i],
-                "primary_document": docs[i] if i < len(docs) else "",
-                "cik_clean": cik.lstrip("0"),
-                "cik": cik,
-                "company_name": company_name,
-                "ticker": ticker,
-            })
-        return rows
-    except Exception as e:
-        print(f" Ошибка metadata: {e}")
-        return []
-
-#  ЗАПИСЬ В БД 
-def save_rows(table_name: str, rows: list):
-    if not rows:
-        print(" Нет данных для записи")
-        return
-
-    conn = mysql.connector.connect(**DB_CONFIG)
-    c = conn.cursor()
-
-    sql = f"""
-        INSERT IGNORE INTO `{table_name}` 
-        (
-            cik, company_name, ticker,
-            filing_date, report_date, acceptance_datetime, form, is_amendment,
-            accession_number, primary_document, doc_url, doc_hash, content, content_word_count,
-            has_bitcoin, has_ethereum, bitcoin_mentions, ethereum_mentions,
-            item_8k, event_type, event_severity, crypto_relevance_score
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-    """
-    c.executemany(sql, rows)
-    conn.commit()
-    print(f" Записано {c.rowcount} новых записей")
-    c.close()
-    conn.close()
-
-#  ОСНОВНАЯ ЛОГИКА 
-def process(table_name: str):
-    config = DATASETS[table_name]
-    ensure_table(table_name)
-    latest_acceptance, latest_date = get_latest_watermark(table_name)
-    print(f" Последняя дата в БД: {latest_date or 'пуста'}")
-    print(f"⏱ Последний acceptance_datetime: {latest_acceptance or 'нет'}")
-
-    raw = fetch_data(config)
-    if not raw:
-        print(" Нет метаданных")
-        return
-
-    filtered = []
-    latest_str = latest_date.isoformat() if latest_date else None
-    latest_acceptance_str = str(latest_acceptance) if latest_acceptance else None
-
-    for item in raw:
-        date = item.get("filing_date")
-        acceptance_dt = item.get("acceptance_datetime")
-        if not date:
+def download_attachments(session, directory, local_dir, primary_url):
+    with sec_get(session, f"{directory}/index.json") as response:
+        index = response.json()["directory"]["item"]
+    for entry in index:
+        if entry.get("type") == "dir":
             continue
-        # Основной инкремент по acceptance_datetime, fallback по filing_date.
-        if latest_acceptance_str and acceptance_dt and acceptance_dt <= latest_acceptance_str:
-            continue
-        if (not latest_acceptance_str) and latest_str and date <= latest_str:
-            continue
+        name = entry["name"]
+        url = archive_file(directory, name)
+        if url != primary_url:
+            with sec_get(session, url, stream=True) as response:
+                write_document(response.iter_content(256 * 1024), local_dir / name)
 
-        print(f"   → Обрабатываем {item['form']} от {date} (accession: {item['accession_number']})")
 
-        content = download_document(item["cik_clean"], item["accession_number"], item["primary_document"])
-        parsed = parse_content(content, item["form"])
-        doc_url = (
-            f"https://www.sec.gov/Archives/edgar/data/"
-            f"{item['cik_clean']}/{item['accession_number'].replace('-', '')}/{item['primary_document']}"
-        ) if item["primary_document"] else None
-        doc_hash = hashlib.sha256(content.encode("utf-8", errors="ignore")).hexdigest() if content else None
+FILING_FIELDS = (
+    "cik", "company_name", "ticker", "filing_date", "report_date", "acceptance_datetime", "form",
+    "is_amendment", "accession_number", "primary_document", "doc_url", "doc_hash", "content",
+    "content_word_count", "has_bitcoin", "has_ethereum", "bitcoin_mentions", "ethereum_mentions",
+    "item_8k", "event_type", "event_severity", "crypto_relevance_score",
+)
 
-        filtered.append((
-            item.get("cik"),
-            item.get("company_name"),
-            item.get("ticker"),
-            date,
-            item.get("report_date"),
-            acceptance_dt,
-            item["form"],
-            item.get("is_amendment", 0),
-            item["accession_number"],
-            item["primary_document"],
-            doc_url,
-            doc_hash,
-            content,
-            parsed["content_word_count"],
-            parsed["has_bitcoin"],
-            parsed["has_ethereum"],
-            parsed["bitcoin_mentions"],
-            parsed["ethereum_mentions"],
-            parsed["item_8k"],
-            parsed["event_type"],
-            parsed["event_severity"],
-            parsed["crypto_relevance_score"],
-        ))
 
-    print(f" Новых обработанных filings: {len(filtered)}")
-    save_rows(table_name, filtered)
+def save_filing(cursor, table, item, url, digest, text):
+    parsed = parse_content(text, item["form"]) if digest is not None else {}
+    row = {**item, **parsed, "doc_url": url, "doc_hash": digest, "content": text}
+    metadata = ("cik", "company_name", "ticker", "report_date", "acceptance_datetime", "primary_document", "doc_url")
+    updates = [f"{name}=COALESCE(VALUES({name}), {name})" for name in metadata]
+    for name in ("content", *parse_content(None, "").keys()):
+        updates.append(f"{name}=IF(VALUES(doc_hash) IS NULL, {name}, VALUES({name}))")
+    updates.append("doc_hash=COALESCE(VALUES(doc_hash), doc_hash)")
+    cursor.execute(
+        f"INSERT INTO {table} ({', '.join(FILING_FIELDS)}) VALUES ({', '.join(['%s'] * len(FILING_FIELDS))}) "
+        f"ON DUPLICATE KEY UPDATE {', '.join(updates)}",
+        tuple(row.get(name) for name in FILING_FIELDS),
+    )
 
-#  MAIN 
-def main():
-    if args.table_name not in DATASETS:
-        print(" Неизвестная таблица. Доступные:")
-        for k, v in DATASETS.items():
-            print(f"   {k} — {v['description']}")
-        sys.exit(1)
 
-    print(" EDGAR Parser с парсингом содержимого (BTC/ETH keys)")
-    print(f"   Таблица: {args.table_name}")
-    print("=" * 80)
+def process(connection, session, args, ciks):
+    table = args.table_name
+    failures = 0
+    completed = 0
+    with closing(connection.cursor()) as cursor:
+        ensure_table(cursor, table)
+        for cik in ciks:
+            cursor.execute(f"SELECT accession_number, doc_hash FROM {table} WHERE cik=%s", (cik,))
+            existing = dict(cursor.fetchall())
+            for item in fetch_data(session, cik, args.since, args.recent_only):
+                accession = item["accession_number"]
+                previous = accession in existing
+                known_hash = existing.get(accession)
+                want_primary = not args.metadata_only and (not known_hash or args.documents_dir is not None)
+                if previous and not want_primary:
+                    continue
+                directory = archive_directory(cik, accession)
+                local_dir = args.documents_dir / cik / accession if args.documents_dir else None
+                try:
+                    url, digest, text = (None, None, None)
+                    if want_primary:
+                        url, digest, text = primary_payload(session, item, directory, local_dir)
+                    if url is None and not previous and item["primary_document"]:
+                        url = archive_file(directory, original_document_name(item["primary_document"]))
+                    if args.attachments:
+                        download_attachments(session, directory, local_dir, url)
+                except (requests.RequestException, OSError, ValueError, KeyError) as error:
+                    failures += 1
+                    print(f"{cik} / {accession}: {error}", file=sys.stderr)
+                    continue
+                save_filing(cursor, table, item, url, digest, text)
+                connection.commit()
+                completed += 1
+    print(f"{table}: обработано {completed} подач, ошибок документов {failures}")
+    if failures:
+        raise RuntimeError(f"Документы не загружены для {failures} подач. Повторный запуск их обработает.")
 
-    process(args.table_name)
 
-    print("=" * 80)
-    print(" ГОТОВО")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Публичные подачи SEC EDGAR → MySQL")
+    parser.add_argument("table_name", choices=(*DATASETS, "sasha_sec_company_filings"))
+    add_db_arguments(parser)
+    parser.add_argument("--cik", action="append", type=canonical_cik, help="CIK для sasha_sec_company_filings")
+    parser.add_argument("--since", type=date.fromisoformat)
+    parser.add_argument("--recent-only", action="store_true", help="Использовать только filings.recent")
+    parser.add_argument("--metadata-only", action="store_true")
+    parser.add_argument("--attachments", action="store_true", help="Скачать приложения на диск вместе с --documents-dir")
+    parser.add_argument("--documents-dir", type=Path, help="Сохранить оригинальные файлы, включая PDF и XML")
+    parser.add_argument("--dry-run", action="store_true", help="Проверить метаданные без записи в MySQL")
+    args = parser.parse_args(argv)
+    if (args.table_name == "sasha_sec_company_filings") != bool(args.cik):
+        parser.error("--cik обязателен для sasha_sec_company_filings и применяется только к этой таблице")
+    if args.metadata_only and (args.attachments or args.documents_dir):
+        parser.error("--metadata-only несовместим с получением файлов")
+    if args.attachments and args.documents_dir is None:
+        parser.error("--attachments требует --documents-dir")
+    ciks = list(dict.fromkeys(args.cik or [DATASETS[args.table_name]["cik"]]))
+    with sec_session() as session:
+        if args.dry_run:
+            for cik in ciks:
+                filings = list(fetch_data(session, cik, args.since, args.recent_only))
+                print(f"{cik}: {len(filings)} подач")
+                if filings:
+                    print(f"Пример: {filings[0]['filing_date']} {filings[0]['form']} {filings[0]['accession_number']}")
+            return
+        with closing(connect_db(args)) as connection:
+            process(connection, session, args, ciks)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception as e:
-        print(f" Критическая ошибка: {e}")
-        send_error_trace(e)
+    except Exception as error:
+        print(f"SEC_EDGAR: {error}", file=sys.stderr)
+        if "--dry-run" not in sys.argv:
+            send_error_trace(error)
         sys.exit(1)

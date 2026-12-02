@@ -1,18 +1,17 @@
-import os
-import sys
-import re
 import argparse
-import asyncio
-import traceback
+import csv
 import hashlib
-import tempfile
-import subprocess
-from datetime import datetime, timedelta, UTC
+import os
+import re
+import sys
+import time
+import traceback
+from datetime import UTC, datetime
+from urllib.parse import quote, urlsplit
 
-import requests
 import mysql.connector
+import requests
 from dotenv import load_dotenv
-from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
 load_dotenv()
 
@@ -20,7 +19,6 @@ _HANDLER = os.getenv("HANDLER", "https://server.brain-project.online").rstrip("/
 TRACE_URL = f"{_HANDLER}/trace.php"
 NODE_NAME = os.getenv("NODE_NAME", "whale_parser")
 EMAIL = os.getenv("ALERT_EMAIL", "твоя почта")
-HEADLESS = os.getenv("PLAYWRIGHT_HEADLESS", "true").lower() == "true"
 PROXY_SERVER = os.getenv("PLAYWRIGHT_PROXY_SERVER", "").strip()
 PROXY_USERNAME = os.getenv("PLAYWRIGHT_PROXY_USERNAME", "").strip()
 PROXY_PASSWORD = os.getenv("PLAYWRIGHT_PROXY_PASSWORD", "").strip()
@@ -28,94 +26,10 @@ HTTP_PROXY_HOST = os.getenv("HTTP_PROXY_HOST", "").strip()
 HTTP_PROXY_PORT = os.getenv("HTTP_PROXY_PORT", "3128").strip()
 HTTP_PROXY_USERNAME = os.getenv("HTTP_PROXY_USERNAME", "").strip()
 HTTP_PROXY_PASSWORD = os.getenv("HTTP_PROXY_PASSWORD", "").strip()
-NAV_TIMEOUT_MS = int(os.getenv("PLAYWRIGHT_NAV_TIMEOUT_MS", "150000"))
-PLAYWRIGHT_TMP_DIR = os.getenv("PLAYWRIGHT_TMP_DIR", "").strip()
-PLAYWRIGHT_BROWSERS_PATH = os.getenv("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+READ_TIMEOUT = int(os.getenv("PLAYWRIGHT_NAV_TIMEOUT_MS", "150000")) / 1000
 DISABLE_PROXY_ON_521 = os.getenv("WHALE_DISABLE_PROXY_ON_521", "true").lower() == "true"
-PLAYWRIGHT_TMP_EFFECTIVE_DIR = ""
-PLAYWRIGHT_BROWSERS_EFFECTIVE_DIR = ""
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-RUNTIME_DIR = os.path.join(SCRIPT_DIR, "ForWhaleAlert")
-DEFAULT_TMP_DIR = os.path.join(RUNTIME_DIR, "playwright-temp")
-DEFAULT_BROWSERS_DIR = os.path.join(RUNTIME_DIR, "ms-playwright")
-
-
-def _is_dir_writable(path: str) -> bool:
-    try:
-        os.makedirs(path, exist_ok=True)
-        with tempfile.NamedTemporaryFile(prefix="wa_tmp_", dir=path, delete=True):
-            pass
-        return True
-    except Exception:
-        return False
-
-
-def _prepare_runtime_dirs() -> tuple[str, str]:
-    """
-    Создаёт все рабочие директории парсера рядом со скриптом и
-    возвращает (tmp_dir, browsers_dir).
-    """
-    os.makedirs(RUNTIME_DIR, exist_ok=True)
-
-    tmp_dir = os.path.abspath(PLAYWRIGHT_TMP_DIR or DEFAULT_TMP_DIR)
-    browsers_dir = os.path.abspath(PLAYWRIGHT_BROWSERS_PATH or DEFAULT_BROWSERS_DIR)
-
-    os.makedirs(tmp_dir, exist_ok=True)
-    os.makedirs(browsers_dir, exist_ok=True)
-
-    if not _is_dir_writable(tmp_dir):
-        raise RuntimeError(f"TMP директория недоступна для записи: {tmp_dir}")
-    if not _is_dir_writable(browsers_dir):
-        raise RuntimeError(f"Директория браузеров недоступна для записи: {browsers_dir}")
-
-    return tmp_dir, browsers_dir
-
-
-def _prepare_playwright_tmp_dir() -> str:
-    """
-    Гарантирует существование рабочей temp-папки для Playwright.
-    Это защищает от ошибок вида mkdtemp '/tmp/playwright-artifacts-*' на Windows.
-    """
-    candidates = [DEFAULT_TMP_DIR]
-
-    # 1) Явно заданный путь в env.
-    if PLAYWRIGHT_TMP_DIR:
-        candidates.append(PLAYWRIGHT_TMP_DIR)
-
-    # 2) Текущие temp-пути окружения (если заданы).
-    for env_var in ("TMPDIR", "TEMP", "TMP"):
-        value = os.getenv(env_var, "").strip()
-        if value:
-            candidates.append(value)
-
-    # 3) Папки в профиле пользователя и в проекте.
-    home = os.path.expanduser("~")
-    candidates.extend(
-        [
-            os.path.join(home, ".cache", "playwright-temp"),
-            os.path.join(home, "playwright-temp"),
-            os.path.join(os.getcwd(), ".playwright-temp"),
-        ]
-    )
-
-    checked = []
-    for candidate in candidates:
-        abs_path = os.path.abspath(candidate)
-        checked.append(abs_path)
-        if _is_dir_writable(abs_path):
-            tmp_dir = abs_path
-            break
-    else:
-        raise RuntimeError(
-            "Не удалось подобрать writable temp-директорию для Playwright. "
-            f"Проверены пути: {checked}"
-        )
-
-    # Синхронизируем переменные окружения, которые использует Playwright/Node.
-    os.environ["TMPDIR"] = tmp_dir
-    os.environ["TEMP"] = tmp_dir
-    os.environ["TMP"] = tmp_dir
-    return tmp_dir
+ALERTS_URL = "https://whale-alert.io/data.json"
+ALERTS_LIMIT = 20
 
 
 def send_error_trace(exc: Exception, script_name: str = "whaleAlert_clean.py"):
@@ -162,95 +76,30 @@ DB_CONFIG = {
     "database": args.database,
 }
 
-DATASETS = {"sasha_whale_btc_eth_transactions": {"type": "transactions", "url": "https://whale-alert.io/"}}
+DATASETS = {"sasha_whale_btc_eth_transactions"}
 
 
-def _browser_launch_kwargs(use_proxy: bool = True) -> dict:
-    kwargs = {"headless": HEADLESS}
-    proxy = None
+def _configured_proxy() -> str | None:
+    # Сохраняем приоритет настроек старого парсера.
+    if PROXY_SERVER:
+        server, username, password = PROXY_SERVER, PROXY_USERNAME, PROXY_PASSWORD
+    elif HTTP_PROXY_HOST:
+        server = f"http://{HTTP_PROXY_HOST}:{HTTP_PROXY_PORT}"
+        username, password = HTTP_PROXY_USERNAME, HTTP_PROXY_PASSWORD
+    else:
+        return None
 
-    # Приоритет: явные PLAYWRIGHT_PROXY_* переменные.
-    if use_proxy and PROXY_SERVER:
-        proxy = {"server": PROXY_SERVER}
-        if PROXY_USERNAME:
-            proxy["username"] = PROXY_USERNAME
-        if PROXY_PASSWORD:
-            proxy["password"] = PROXY_PASSWORD
+    if "://" not in server:
+        server = f"http://{server}"
+    if server.startswith("socks5://"):
+        server = server.replace("socks5://", "socks5h://", 1)
+    if not username:
+        return server
 
-    # Fallback на тот же прокси, что используется в Bybit_Tg_Bot.py.
-    elif use_proxy and HTTP_PROXY_HOST:
-        proxy = {"server": f"http://{HTTP_PROXY_HOST}:{HTTP_PROXY_PORT}"}
-        if HTTP_PROXY_USERNAME:
-            proxy["username"] = HTTP_PROXY_USERNAME
-        if HTTP_PROXY_PASSWORD:
-            proxy["password"] = HTTP_PROXY_PASSWORD
-
-    if proxy:
-        kwargs["proxy"] = proxy
-
-    # Явно пробрасываем temp-путь в процесс браузера.
-    if PLAYWRIGHT_TMP_EFFECTIVE_DIR:
-        kwargs["env"] = {
-            **os.environ,
-            "TMPDIR": PLAYWRIGHT_TMP_EFFECTIVE_DIR,
-            "TEMP": PLAYWRIGHT_TMP_EFFECTIVE_DIR,
-            "TMP": PLAYWRIGHT_TMP_EFFECTIVE_DIR,
-        }
-    return kwargs
-
-
-def _is_missing_browser_error(exc: Exception) -> bool:
-    msg = str(exc)
-    return "BrowserType.launch: Executable doesn't exist" in msg
-
-
-def _install_playwright_chromium() -> None:
-    env = os.environ.copy()
-    if PLAYWRIGHT_BROWSERS_EFFECTIVE_DIR:
-        env["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_EFFECTIVE_DIR
-    if PLAYWRIGHT_TMP_EFFECTIVE_DIR:
-        env["TMPDIR"] = PLAYWRIGHT_TMP_EFFECTIVE_DIR
-        env["TEMP"] = PLAYWRIGHT_TMP_EFFECTIVE_DIR
-        env["TMP"] = PLAYWRIGHT_TMP_EFFECTIVE_DIR
-
-    print("[WARN] Браузер Playwright не найден. Пытаюсь установить chromium...")
-    result = subprocess.run(
-        [sys.executable, "-m", "playwright", "install", "chromium"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            "Автоустановка Playwright Chromium завершилась с ошибкой.\n"
-            f"STDOUT:\n{result.stdout}\n\nSTDERR:\n{result.stderr}"
-        )
-    print("[OK] Playwright Chromium установлен.")
-
-
-async def _goto_with_fallback(page, url: str):
-    """Пробуем несколько стратегий ожидания, чтобы переживать медленный прокси/сеть."""
-    strategies = ("domcontentloaded", "commit", "load")
-    last_exc = None
-
-    for wait_until in strategies:
-        try:
-            print(
-                f"[INFO] Переход на {url} (wait_until={wait_until}, timeout={NAV_TIMEOUT_MS}ms)"
-            )
-            return await page.goto(url, wait_until=wait_until, timeout=NAV_TIMEOUT_MS)
-        except PlaywrightTimeoutError as exc:
-            last_exc = exc
-            print(
-                f"[WARN] Таймаут навигации при wait_until={wait_until}. "
-                "Пробую следующий режим..."
-            )
-
-    raise RuntimeError(
-        f"Не удалось открыть {url}: таймаут после {len(strategies)} попыток "
-        f"(по {NAV_TIMEOUT_MS}ms)."
-    ) from last_exc
+    url = urlsplit(server)
+    host = url.netloc.rsplit("@", 1)[-1]
+    auth = f"{quote(username, safe='')}:{quote(password, safe='')}"
+    return url._replace(netloc=f"{auth}@{host}").geturl()
 
 
 def ensure_table(table_name: str):
@@ -318,137 +167,88 @@ def ensure_table(table_name: str):
     print(f"[OK] Таблица `{table_name}` готова")
 
 
-def _age_to_seconds(age_text: str):
-    m = re.search(
-        r"(?P<num>\d+)\s*(?P<unit>sec|secs|second|seconds|min|mins|minute|minutes|hour|hours|day|days)",
-        age_text.lower().strip(),
-    )
-    if not m:
-        return None
-    n = int(m.group("num"))
-    unit = m.group("unit")
-    if unit.startswith("sec"):
-        return n
-    if unit.startswith("min"):
-        return n * 60
-    if unit.startswith("hour"):
-        return n * 3600
-    if unit.startswith("day"):
-        return n * 86400
-    return None
-
-
 def _build_tx_hash(symbol: str, amount: int, usd_value: int, from_addr: str, to_addr: str) -> str:
     raw = f"{symbol}|{amount}|{usd_value}|{from_addr.strip().lower()}|{to_addr.strip().lower()}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-async def fetch_transactions() -> list:
-    global PLAYWRIGHT_TMP_EFFECTIVE_DIR, PLAYWRIGHT_BROWSERS_EFFECTIVE_DIR
-
-    prepared_tmp_dir, prepared_browsers_dir = _prepare_runtime_dirs()
-    PLAYWRIGHT_BROWSERS_EFFECTIVE_DIR = prepared_browsers_dir
-    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_EFFECTIVE_DIR
-
-    # Если в env уже задан PLAYWRIGHT_TMP_DIR и он валиден, используется он.
-    # Иначе fallback тоже будет сначала на директорию рядом со скриптом.
-    if PLAYWRIGHT_TMP_DIR:
-        PLAYWRIGHT_TMP_EFFECTIVE_DIR = prepared_tmp_dir
-        os.environ["TMPDIR"] = PLAYWRIGHT_TMP_EFFECTIVE_DIR
-        os.environ["TEMP"] = PLAYWRIGHT_TMP_EFFECTIVE_DIR
-        os.environ["TMP"] = PLAYWRIGHT_TMP_EFFECTIVE_DIR
-    else:
-        PLAYWRIGHT_TMP_EFFECTIVE_DIR = _prepare_playwright_tmp_dir()
-
-    tmp_dir = PLAYWRIGHT_TMP_EFFECTIVE_DIR
-    print(f"[INFO] Playwright temp dir: {tmp_dir}")
-    print(f"[INFO] Playwright browsers dir: {PLAYWRIGHT_BROWSERS_EFFECTIVE_DIR}")
-    print("[INFO] Загружаем whale-alert.io через браузер...")
-    max_attempts = 3
-    browser_install_attempted = False
-    use_proxy = bool(PROXY_SERVER or HTTP_PROXY_HOST)
-    body_text = ""
-    async with async_playwright() as pw:
-        for attempt in range(1, max_attempts + 1):
-            browser = None
-            try:
-                try:
-                    browser = await pw.chromium.launch(**_browser_launch_kwargs(use_proxy=use_proxy))
-                except Exception as launch_exc:
-                    if _is_missing_browser_error(launch_exc) and not browser_install_attempted:
-                        browser_install_attempted = True
-                        _install_playwright_chromium()
-                        browser = await pw.chromium.launch(**_browser_launch_kwargs(use_proxy=use_proxy))
-                    else:
-                        raise
-                context = await browser.new_context(
-                    user_agent=(
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/134.0.0.0 Safari/537.36"
-                    )
-                )
-                page = await context.new_page()
-                response = await _goto_with_fallback(page, "https://whale-alert.io/")
-                if response and response.status >= 400:
-                    if response.status == 521 and use_proxy and DISABLE_PROXY_ON_521:
-                        raise RuntimeError("HTTP_521_PROXY_BLOCK")
-                    raise RuntimeError(f"whale-alert.io вернул HTTP {response.status}")
-
-                await page.wait_for_selector("body", state="attached", timeout=20000)
-                await page.wait_for_timeout(4000)
-                body_text = await page.inner_text("body")
-                if len(" ".join(body_text.split())) < 300:
-                    raise RuntimeError("Пустой/слишком короткий ответ от whale-alert.io")
-
-                await browser.close()
-                break
-            except Exception as e:
-                if browser:
-                    try:
-                        await browser.close()
-                    except Exception:
-                        pass
-                if str(e) == "HTTP_521_PROXY_BLOCK":
-                    print(
-                        "[WARN] whale-alert.io вернул HTTP 521 через прокси. "
-                        "Переключаюсь на прямое подключение и повторяю..."
-                    )
-                    use_proxy = False
-                    continue
-                if attempt == max_attempts:
-                    raise
-                delay_seconds = attempt * 3
-                print(
-                    f"[WARN] Попытка {attempt}/{max_attempts} неудачна, "
-                    f"повтор через {delay_seconds} сек... Причина: {e!r}"
-                )
-                await asyncio.sleep(delay_seconds)
-
-    normalized = " ".join(body_text.split())
-    pattern = re.compile(
-        r"(?P<time>\d+\s*(?:sec|secs?|second|seconds|min|mins?|minute|minutes|hour|hours?|day|days?)\s*ago)\s*"
-        r"(?P<amount>[\d,]+)\s*#(?P<symbol>[A-Z0-9]+)\s*\(\s*(?P<usd>[\d,]+)\s*USD\)\s*"
-        r"transferred\s+from\s+(?P<from>.*?)\s+to\s+(?P<to>.*?)(?="
-        r"\d+\s*(?:sec|secs?|second|seconds|min|mins?|minute|minutes|hour|hours?|day|days?)\s*ago|$)",
-        re.IGNORECASE,
-    )
+def _parse_alerts(payload: object) -> list:
+    if not isinstance(payload, dict) or not isinstance(payload.get("alerts"), list):
+        raise ValueError("Ответ Whale Alert не содержит список alerts")
 
     rows = []
-    for m in pattern.finditer(normalized):
-        age_seconds = _age_to_seconds(m.group("time").strip())
-        if age_seconds is None:
+    malformed = 0
+    number_pattern = r"[0-9]+(?:,[0-9]{3})*"
+    for alert in payload["alerts"]:
+        if not isinstance(alert, str):
+            malformed += 1
             continue
-        symbol = m.group("symbol").upper()
-        amount = int(m.group("amount").replace(",", ""))
-        usd_value = int(m.group("usd").replace(",", ""))
-        from_addr = m.group("from").strip()[:500]
-        to_addr = m.group("to").strip()[:500]
-        tx_hash = _build_tx_hash(symbol, amount, usd_value, from_addr, to_addr)
-        rows.append((age_seconds, symbol, amount, usd_value, from_addr, to_addr, tx_hash))
+        try:
+            timestamp, _, asset, value, description, *_ = next(csv.reader([alert], strict=True))
+        except (csv.Error, ValueError):
+            malformed += 1
+            continue
 
-    print(f"[OK] Найдено {len(rows)} транзакций в ленте (все активы)")
+        description = description.strip()
+        if not re.match(r"transferred\b", description, re.IGNORECASE):
+            continue
+        transfer = re.fullmatch(r"transferred\s+from\s+(.+?)\s+to\s+(.+)", description, re.IGNORECASE)
+        asset_match = re.fullmatch(rf"({number_pattern})\s*[#$]([A-Z0-9]{{1,16}})", asset.strip(), re.IGNORECASE)
+        usd_match = re.fullmatch(rf"({number_pattern})\s*USD", value.strip(), re.IGNORECASE)
+        if not (transfer and asset_match and usd_match):
+            malformed += 1
+            continue
+
+        try:
+            event_time = datetime.fromtimestamp(int(timestamp), UTC)
+        except (OverflowError, OSError, ValueError):
+            malformed += 1
+            continue
+
+        symbol = asset_match[2].upper()
+        amount = int(asset_match[1].replace(",", ""))
+        usd_value = int(usd_match[1].replace(",", ""))
+        from_addr = transfer[1].strip()[:500]
+        to_addr = transfer[2].strip()[:500]
+        tx_hash = _build_tx_hash(symbol, amount, usd_value, from_addr, to_addr)
+        rows.append((event_time, symbol, amount, usd_value, from_addr, to_addr, tx_hash))
+
+    if malformed:
+        message = f"Записей Whale Alert неожиданного формата: {malformed}"
+        if not rows:
+            raise ValueError(message)
+        print(f"[WARN] {message}")
     return rows
+
+
+def fetch_transactions() -> list:
+    proxy = _configured_proxy()
+    print(f"[INFO] Загружаем последние {ALERTS_LIMIT} уведомлений Whale Alert...")
+    max_attempts = 3
+    with requests.Session() as session:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = session.get(
+                    ALERTS_URL,
+                    params={"alerts": ALERTS_LIMIT},
+                    proxies={"https": proxy} if proxy else None,
+                    timeout=(15, READ_TIMEOUT),
+                )
+                if response.status_code == 521 and proxy and DISABLE_PROXY_ON_521 and attempt < max_attempts:
+                    print("[WARN] Whale Alert вернул HTTP 521 через прокси. Повторяем напрямую.")
+                    proxy = None
+                    session.trust_env = False
+                    continue
+                response.raise_for_status()
+                rows = _parse_alerts(response.json())
+            except (requests.RequestException, ValueError) as exc:
+                if attempt == max_attempts:
+                    raise
+                print(f"[WARN] Попытка {attempt}/{max_attempts}: {exc}")
+                time.sleep(attempt * 3)
+            else:
+                print(f"[OK] Найдено {len(rows)} переводов в ленте (все активы)")
+                return rows
 
 
 def save_rows(table_name: str, rows: list):
@@ -456,12 +256,11 @@ def save_rows(table_name: str, rows: list):
         print("[WARN] Нет данных для сохранения")
         return
 
-    now_utc = datetime.now(UTC).replace(tzinfo=None)
-    parsed_at = now_utc.strftime("%Y-%m-%d %H:%M:%S")
-    prepared = []
-    for age_seconds, symbol, amount, usd_value, from_addr, to_addr, tx_hash in rows:
-        event_time = (now_utc - timedelta(seconds=int(age_seconds))).strftime("%Y-%m-%d %H:%M:%S")
-        prepared.append((event_time, symbol, amount, usd_value, from_addr, to_addr, tx_hash, parsed_at))
+    parsed_at = datetime.now(UTC).replace(tzinfo=None)
+    prepared = [
+        (event_time.replace(tzinfo=None), symbol, amount, usd_value, from_addr, to_addr, tx_hash, parsed_at)
+        for event_time, symbol, amount, usd_value, from_addr, to_addr, tx_hash in rows
+    ]
 
     conn = mysql.connector.connect(**DB_CONFIG)
     c = conn.cursor()
@@ -482,15 +281,15 @@ def save_rows(table_name: str, rows: list):
 def process(table_name: str):
     ensure_table(table_name)
     print("[INFO] Парсим ленту транзакций (все активы)...")
-    rows = asyncio.run(fetch_transactions())
+    rows = fetch_transactions()
     save_rows(table_name, rows)
 
 
 def main():
     if args.table_name not in DATASETS:
-        print(f"[ERROR] Неизвестная таблица. Доступны: {list(DATASETS.keys())}")
+        print(f"[ERROR] Неизвестная таблица. Доступны: {sorted(DATASETS)}")
         sys.exit(1)
-    print("Whale Alert Parser (чистый, без дублей кода)")
+    print("Whale Alert Parser")
     print(f"   Таблица: {args.table_name}")
     print("=" * 70)
     process(args.table_name)
