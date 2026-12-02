@@ -213,6 +213,25 @@ def fetch_data(config: dict, observation_start: str = None, *, strict=False) -> 
 H10_EUR_URL = "https://www.federalreserve.gov/releases/h10/hist/dat00_eu.htm"
 
 
+def dexuseu_fred_rows(raw):
+    rows = {}
+    for item in raw:
+        stamp = item['date']
+        if not isinstance(stamp, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', stamp):
+            raise ValueError('FRED_DEXUSEU_DATE')
+        day = date.fromisoformat(stamp)
+        if day > datetime.now(timezone.utc).date():
+            raise ValueError('FRED_DEXUSEU_DATE')
+        value = item.get('value')
+        if value in (None,'.','','NA'):
+            continue
+        value = float(value)
+        if isinstance(item['value'], bool) or not math.isfinite(value) or value <= 0 or day in rows:
+            raise ValueError('FRED_DEXUSEU_VALUE')
+        rows[day] = value
+    return rows
+
+
 def _h10_text(value):
     return " ".join(unescape(re.sub(r"<[^>]+>", "", value)).split())
 
@@ -272,17 +291,11 @@ def dexuseu_rows(raw):
         raise ValueError('FRB_H10_NO_SAVED_OVERLAP')
     anchor = max(saved)
     known = dict(saved)
-    fred = {}
-    for item in raw:
-        day = date.fromisoformat(item['date'])
-        value = item.get('value')
-        if value in (None,'.','','NA'):
-            continue
-        value = float(value)
-        if not math.isfinite(value) or value <= 0 or day in fred or (day in known and known[day] != value):
+    fred = dexuseu_fred_rows(raw)
+    for day,value in fred.items():
+        if day in known and known[day] != value:
             raise ValueError('FRED_DEXUSEU_VALUE')
         known[day] = value
-        fred[day] = value
     body, meta = download(H10_EUR_URL, timeout=30, cap=2_000_000)
     if meta['status'] != 200 or meta['url'] != H10_EUR_URL:
         raise ValueError('FRB_H10_HTTP_OR_ORIGIN')
@@ -358,7 +371,16 @@ def process(table_name: str):
 
     raw = fetch_data(config, observation_start, strict=table_name == 'sasha_fred_dexuseu')
     if table_name == 'sasha_fred_dexuseu':
-        rows, receipt = dexuseu_rows(raw)
+        fred = dexuseu_fred_rows(raw)
+        rows = sorted((day.isoformat(),value) for day,value in fred.items()
+                      if latest is None or day > latest)
+        if rows:
+            # A healthy primary response does not depend on FRB availability.
+            receipt = {'schema':'FRED_DEXUSEU_PRIMARY_V1','series_id':'DEXUSEU','units':'USD_PER_EUR',
+                       'provider':'FRED_API','url':'https://api.stlouisfed.org/fred/series/observations',
+                       'fred_observations':len(raw),'rows_submitted':rows}
+        else:
+            rows, receipt = dexuseu_rows(raw)
         print(f" Новых строк после фильтра: {len(rows)}")
         receipt['rows_added'] = save_rows(table_name, rows)
         receipt['save_success'] = True

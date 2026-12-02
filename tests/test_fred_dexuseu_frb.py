@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 def load_functions():
     path = Path(__file__).resolve().parents[1] / 'parser/FRED.py'
     tree = ast.parse(path.read_text(encoding='utf-8'))
-    names = {'fetch_data', '_h10_text', 'parse_h10_eur', 'dexuseu_rows', 'save_rows', 'process'}
+    names = {'fetch_data', 'dexuseu_fred_rows', '_h10_text', 'parse_h10_eur', 'dexuseu_rows', 'save_rows', 'process'}
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     nodes += [node for node in tree.body if isinstance(node, ast.Assign)
               and any(isinstance(t, ast.Name) and t.id in {'DATASETS', 'H10_EUR_URL'} for t in node.targets)]
@@ -206,6 +206,37 @@ class FredFrbTests(unittest.TestCase):
             self.ns['process']('sasha_fred_dexuseu')
         self.assertTrue(caught.exception.__suppress_context__)
         self.assertNotIn('private-fixture-key',self.output.getvalue())
+        self.primary.download.assert_not_called()
+
+    def test_healthy_fred_primary_is_saved_even_when_frb_is_unavailable(self):
+        self.response.json.return_value = {'observations': [{'date':'2026-11-27','value':'1.0939'}]}
+        self.primary.download.side_effect = TimeoutError('fixture FRB503')
+        self.ns['process']('sasha_fred_dexuseu')
+        self.primary.download.assert_not_called()
+        self.primary.preserve.assert_not_called()
+        self.assertEqual(self.events[0][2], [('2026-11-27',float('1.0939'))])
+        self.assertEqual(self.events[-1], ('commit',))
+        self.assertIn('"provider": "FRED_API"',self.output.getvalue())
+        self.assertNotIn('FRB_H10',self.output.getvalue())
+
+    def test_partial_new_primary_is_saved_without_claiming_full_release_coverage(self):
+        self.response.json.return_value = {'observations': [{'date':'2026-11-24','value':'1.0968'}]}
+        self.ns['process']('sasha_fred_dexuseu')
+        self.primary.download.assert_not_called()
+        self.assertEqual(self.events[0][2], [('2026-11-24',1.0968)])
+        receipt = json.loads(next(line.split(' ',1)[1] for line in self.output.getvalue().splitlines()
+                                 if line.startswith('FRED_DEXUSEU_RECEIPT ')))
+        self.assertEqual(receipt['provider'],'FRED_API')
+        self.assertNotIn('release_date',receipt)
+        self.assertNotIn('coverage_success',receipt)
+
+    def test_invalid_primary_dates_or_nonfinite_values_cannot_skip_to_direct_save(self):
+        for stamp,value in [('20261127','1.0939'),('2026-11-31','1.0939'),
+                            ('2999-01-01','1.0'),('2026-11-27','NaN'),('2026-11-27',True)]:
+            self.response.json.return_value = {'observations': [{'date':stamp,'value':value}]}
+            with self.subTest(stamp=stamp,value=value), self.assertRaises((ValueError,TypeError)):
+                self.ns['process']('sasha_fred_dexuseu')
+        self.assertEqual(self.events, [])
         self.primary.download.assert_not_called()
 
 
