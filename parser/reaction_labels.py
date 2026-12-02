@@ -410,14 +410,17 @@ def rates_ticks(db):
     return {'ticks':count,'latest_tick':str(latest),'inserted':added}
 
 def run(db):
-    out={'errors':[]}
+    out={'errors':[],'source_errors':[]}
     history_only=os.environ.get('BRAIN_REACTION_HISTORY_ONLY')=='1'
     max_archives=max(1,min(100,int(os.environ.get('BRAIN_REACTION_MAX_ARCHIVES','2'))))
     lanes=[] if history_only else [('MT5_RATES_V2',rates_ticks),('BINANCE_RECENT',recent_trades),('DUKASCOPY_HISTORY',dukascopy)]
     for lane,fn in lanes:
         try:out[lane]=fn(db)
         except Exception as e:
-            state(db,TABLE,lane,'ERROR',{'type':type(e).__name__,'message':str(e)[:180]});out['errors'].append(lane+':'+type(e).__name__)
+            message=str(e)[:180]
+            state(db,TABLE,lane,'ERROR',{'type':type(e).__name__,'message':message})
+            out['errors'].append(lane+':'+type(e).__name__)
+            out['source_errors'].append({'lane':lane,'type':type(e).__name__,'message':message})
     try:
         monthly=listing('data/spot/monthly/trades/EURUSDT/')
         # Daily archives cover the publication gap after the latest complete
@@ -440,7 +443,10 @@ def run(db):
               'daily_remaining':daily_remaining,'latest_month':latest_month})
         out['archives']=results;out['historical_pending']=remaining
     except Exception as e:
-        state(db,TABLE,'BINANCE:ARCHIVES','ERROR',{'type':type(e).__name__,'message':str(e)[:180]});out['errors'].append('BINANCE_ARCHIVES:'+type(e).__name__)
+        message=str(e)[:180]
+        state(db,TABLE,'BINANCE:ARCHIVES','ERROR',{'type':type(e).__name__,'message':message})
+        out['errors'].append('BINANCE_ARCHIVES:'+type(e).__name__)
+        out['source_errors'].append({'lane':'BINANCE_ARCHIVES','type':type(e).__name__,'message':message})
     return out
 
 if __name__=='__main__':cli(TABLE,run)
