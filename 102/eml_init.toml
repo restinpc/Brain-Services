@@ -1,0 +1,9 @@
+[eml]
+# Opt-in only. Enable in an isolated candidate after checking B1 resources.
+init_optimized = false
+init_workers = 32
+init_snapshot_mib = 128
+# Includes the 8 GiB original per-fit guard, snapshots and estimated overhead.
+init_per_worker_mib = 10240
+init_pool_memory_mib = 327680
+init_host_reserve_mib = 32768

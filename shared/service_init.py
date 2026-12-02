@@ -64,7 +64,7 @@ def retain_publication_progress(path,state):
  if any(current.get(k)!=state.get(k) for k in ('identity','plan_hash')):return
  if current.get('cache_role')=='reader-child':
   state.pop('publication_done',None);state.pop('publication_total',None)
- for key in ('publication_done','publication_total','cache_role'):
+ for key in ('publication_done','publication_total','cache_role','eml_prewarm'):
   if key in current:state[key]=current[key]
 
 def resume_empty_checkpoint(path,state,expected,*,isolated_namespace=False):
@@ -132,10 +132,15 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
      state.update(cache_role='writer-brain1',publication_done=index+1,publication_total=len(p['tasks']),updated_at=time.time());atomic(path,state)
    for task in selected[done:]:
     # Child verification is SELECT-only. Never calculate a cache MISS here.
-    stored=await cache_read(task);deadline=time.monotonic()+3600
+    stored=await cache_read(task);deadline=time.monotonic()+3600;last_progress=(0,0)
     while stored is None and cfg['node_index']!=0:
      remote=await peers(cfg)
      if any(n.get('stage')=='ERROR' for n in remote):raise RuntimeError('Init cache publisher failed')
+     # A slow publisher is alive only when actual work advances, never merely
+     # because its heartbeat timestamp changes (including exact EML prewarm).
+     publisher=remote[0].get('cache') or {}
+     progress=(int(publisher.get('publication_done',0)),int((publisher.get('eml_prewarm') or {}).get('checkpoints_done',0)))
+     if progress>last_progress:deadline=time.monotonic()+3600;last_progress=progress
      if time.monotonic()>deadline:raise RuntimeError('INIT_CANONICAL_CACHE_WAIT_TIMEOUT')
      await asyncio.sleep(5);stored=await cache_read(task)
     if not isinstance(stored,dict):raise RuntimeError('INIT_CACHE_READBACK_MISSING')
@@ -311,14 +316,21 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
    if s.fill_task and not s.fill_task.done():raise RuntimeError('INIT_CACHE_FILL_BUSY')
    tasks=p['tasks']
    scope=lambda key:list(dict.fromkeys(t[key] for t in tasks))
-   owned_fill=s.fill_task=asyncio.create_task(fill_worker(scope('pair'),scope('day'),
-    min(t['date'] for t in tasks),max(t['date'] for t in tasks),
-    scope('type'),scope('param'),s.FILL_BATCH_MODEL_SIZE))
+   async def fill_owned():
+    # Optional exact checkpoint prewarm; canonical publication remains the
+    # existing B1 filler. Children never enter this writer-only branch.
+    if getattr(model_module,'USE_EML_VALUES',False):
+     from brain_eml.init_batch import prewarm
+     await prewarm(model_module,s,tasks,rates_table,gate)
+    await fill_worker(scope('pair'),scope('day'),
+     min(t['date'] for t in tasks),max(t['date'] for t in tasks),
+     scope('type'),scope('param'),s.FILL_BATCH_MODEL_SIZE)
+   owned_fill=s.fill_task=asyncio.create_task(fill_owned())
    def report():
     current=s.fill_status or {}
     state=json.loads(path.read_text()) if path.exists() else {}
     state.update(cache_role='writer-brain1',publication_done=int(current.get('done',0))+int(current.get('skipped',0)),
-     publication_total=len(tasks),updated_at=time.time());atomic(path,state)
+     publication_total=len(tasks),eml_prewarm=current.get('eml_prewarm'),updated_at=time.time());atomic(path,state)
    try:
     while not owned_fill.done():
      report();await asyncio.sleep(5)

@@ -11,6 +11,7 @@ class Publication(unittest.IsolatedAsyncioTestCase):
   self.path.write_text(json.dumps(dict(state='running',done=0,total=4)))
   self.tasks=[dict(pair=1,day=0,type=0,var=3,param='P0',date='2026-01-01 %02d:00:00'%i) for i in range(16)]
   self.cache={};self.calls=[];self.fail=False
+  self.model=SimpleNamespace()
   self.state=SimpleNamespace(cache_writer=True,fill_task=None,fill_status={},SERVICE_ID=9101,FILL_BATCH_MODEL_SIZE=128)
   async def filler(*args):
    self.calls.append(args)
@@ -23,7 +24,7 @@ class Publication(unittest.IsolatedAsyncioTestCase):
   tree=ast.parse(Path(impl.__file__).read_text())
   outer=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='install_framework')
   node=next(n for n in outer.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='prepare_cache')
-  env=dict(s=self.state,ROOT=self.root,asyncio=asyncio,json=json,time=time,atomic=impl.atomic,fill_worker=filler)
+  env=dict(s=self.state,ROOT=self.root,asyncio=asyncio,json=json,time=time,atomic=impl.atomic,fill_worker=filler,model_module=self.model,rates_table=None,gate=None)
   exec(compile(ast.Module(body=[node],type_ignores=[]),'<publication>','exec'),env);self.prepare=env['prepare_cache']
  async def asyncTearDown(self):self.tmp.cleanup()
  async def run_prepare(self):await self.prepare(self.cfg,{'tasks':self.tasks},self.tasks[::4])
@@ -50,6 +51,15 @@ class Publication(unittest.IsolatedAsyncioTestCase):
  async def test_legacy_adapter_signature_remains_compatible(self):
   tree=ast.parse(Path(impl.__file__).read_text());fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='install_framework')
   self.assertEqual(fn.args.args[-1].arg,'fill_worker');self.assertIsNone(fn.args.defaults[-1].value)
+ async def test_eml_prewarm_precedes_existing_filler_on_b1_only(self):
+  import sys,types
+  from unittest.mock import patch,AsyncMock
+  self.model.USE_EML_VALUES=True
+  async def warm(*args):self.assertEqual(self.calls,[]);self.assertIs(args[0],self.model)
+  prewarm=AsyncMock(side_effect=warm)
+  with patch.dict(sys.modules,{'brain_eml.init_batch':types.SimpleNamespace(prewarm=prewarm)}):
+   await self.run_prepare();prewarm.assert_awaited_once();self.assertEqual(len(self.calls),1)
+   self.state.cache_writer=False;await self.run_prepare();self.assertEqual(prewarm.await_count,1)
  async def test_no_remote_values_fanout(self):
   tree=ast.parse(Path(impl.__file__).read_text());outer=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='install_framework')
   prepare=next(n for n in outer.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='prepare_cache')
