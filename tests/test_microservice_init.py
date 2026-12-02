@@ -47,6 +47,48 @@ class InitTests(unittest.TestCase):
    time.sleep(.01)
   self.fail(str(s))
  def start(self):return self.client.post(self.url,headers=self.headers)
+ def run_writer_checkpoint(self,checkpoint,run,expected_stage):
+  self.run=run;self.cfg.update(node_index=0,run=run)
+  self.dir=impl.ROOT/str(self.sid)/run;self.dir.mkdir(mode=0o700)
+  self.req=self.dir/'request.json';self.req.write_text(json.dumps(self.cfg));self.req.chmod(0o600)
+  impl.atomic(self.dir/'cache.json',checkpoint)
+  self.url='/brain_init/start?run='+run
+  calls=[]
+  async def prepare(cfg,p,selected):
+   calls.append(len(selected));path=self.dir/'cache.json';state=json.loads(path.read_text())
+   state.update(cache_role='writer-brain1',publication_done=len(p['tasks']),publication_total=len(p['tasks']));impl.atomic(path,state)
+  async def plan(cfg):return {'identity':self.identity,'tasks':[{'i':i} for i in range(16)],'summary':{}}
+  async def compute(task):return {'status':'ok','payLoad':{'x':task['i']}}
+  async def cache_read(task):return {'x':task['i']}
+  async def peers(cfg):
+   path=self.dir/'init.json';status=json.loads(path.read_text()) if path.exists() else {}
+   return [dict(status,node=i,transport_job_id=job) for i,job in enumerate(cfg['jobs'])]
+  app=FastAPI();impl.install(app,self.sid,plan,compute,cache_read,peers,prepare)
+  old_client=self.client
+  with TestClient(app) as client:
+   self.client=client
+   try:self.start();state=self.wait(expected_stage)
+   finally:self.client=old_client
+  return state,calls
+ def writer_checkpoint(self,**changes):
+  tasks=[{'i':i} for i in range(16)];selected_total=4;task_total=16
+  state={'state':'done','identity':impl.digest(self.identity),'plan_hash':impl.digest(tasks),'done':selected_total,'total':selected_total,'cache_role':'writer-brain1','publication_done':task_total,'publication_total':task_total}
+  state.update(changes);return state
+ def test_complete_writer_checkpoint_skips_cache_preparation(self):
+  state,calls=self.run_writer_checkpoint(self.writer_checkpoint(),'b'*32,'READY')
+  self.assertEqual(state['cache']['done'],4);self.assertEqual(calls,[])
+ def test_completed_writer_checkpoint_rejects_bad_scope_and_progress(self):
+  invalid=(self.writer_checkpoint(publication_done=15),self.writer_checkpoint(done='4'),self.writer_checkpoint(plan_hash='different'),self.writer_checkpoint(error='stale error'))
+  for index,checkpoint in enumerate(invalid):
+   with self.subTest(index=index):
+    state,calls=self.run_writer_checkpoint(checkpoint,'c'*31+format(index,'x'),'ERROR')
+    self.assertFalse(calls)
+    self.assertTrue(any(token in state['error'] for token in ('INIT_COMPLETED_WRITER_CHECKPOINT_INVALID','INIT_CHECKPOINT_IDENTITY_CONFLICT')))
+ def test_noncompleted_writer_checkpoints_use_standard_prepare_path(self):
+  for index,checkpoint_state in enumerate(('error','interrupted','running')):
+   with self.subTest(state=checkpoint_state):
+    state,calls=self.run_writer_checkpoint(self.writer_checkpoint(state=checkpoint_state,done=0,publication_done=0),'d'*31+format(index,'x'),'READY')
+    self.assertEqual(calls,[4]);self.assertEqual(state['cache']['done'],4)
  def test_child_only_reads_canonical_cache(self):
   self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
   self.cache.update({i:{'x':i} for i in range(16)})

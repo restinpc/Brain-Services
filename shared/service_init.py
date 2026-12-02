@@ -115,10 +115,21 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    if (await asyncio.to_thread(digest,p['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,p['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED')
    selected=[t for index,t in enumerate(p['tasks']) if index%4==cfg['node_index']]
    state=resume_empty_checkpoint(path,state,expected,isolated_namespace=bool(p.get('cache_namespace')),owned_lock=True)
+   reuse_completed_writer=False
+   if prepare_cache is not None and cfg['node_index']==0 and state.get('state')=='done':
+    task_total=len(p['tasks']);selected_total=len(selected)
+    reuse_completed_writer=(
+     state.get('error') is None and state.get('identity')==expected['identity'] and state.get('plan_hash')==expected['plan_hash'] and
+     type(state.get('done')) is int and type(state.get('total')) is int and
+     state['done']==state['total']==selected_total and state.get('cache_role')=='writer-brain1' and
+     type(state.get('publication_done')) is int and type(state.get('publication_total')) is int and
+     state['publication_done']==state['publication_total']==task_total
+    )
+    if not reuse_completed_writer:raise RuntimeError('INIT_COMPLETED_WRITER_CHECKPOINT_INVALID')
    done=int(state.get('done',0));assert 0<=done<=len(selected)
    state.update(state='running',identity=expected['identity'],plan_hash=expected['plan_hash'],total=len(selected),done=done,error=None,updated_at=time.time())
    atomic(path,state)
-   if prepare_cache is not None:
+   if prepare_cache is not None and not reuse_completed_writer:
     await prepare_cache(cfg,p,selected)
     retain_publication_progress(path,state)
    if prepare_cache is None and cfg['node_index']==0:
