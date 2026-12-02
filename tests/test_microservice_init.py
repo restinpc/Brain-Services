@@ -141,3 +141,17 @@ class InterruptedCheckpointTests(unittest.TestCase):
   state=dict(state='interrupted',done=1,publication_done=123,identity='old',plan_hash='p')
   with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
    impl.resume_empty_checkpoint(pathlib.Path('/unused'),state,dict(identity='new',plan_hash='p'),isolated_namespace=True)
+
+
+class FailedVerificationRecheckTests(unittest.TestCase):
+ def test_partial_failed_reads_are_archived_not_reused_under_new_identity(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=pathlib.Path(d)/'cache.json';state=dict(state='error',done=152,total=71220,identity='old',plan_hash='p',cache_role='reader-child');impl.atomic(p,state)
+   self.assertEqual(impl.resume_empty_checkpoint(p,state,dict(identity='new',plan_hash='p'),isolated_namespace=True,owned_lock=True),{})
+   self.assertEqual(json.loads(p.read_text()),state)
+   self.assertEqual(json.loads(next(pathlib.Path(d).glob('cache.json.failed-*.json')).read_text()),state)
+ def test_lock_namespace_failure_and_same_plan_are_all_required(self):
+  base=dict(state='error',done=150,identity='old',plan_hash='p')
+  for state,options,plan in [(base,dict(isolated_namespace=True),'p'),(base,dict(owned_lock=True),'p'),(dict(base,state='running'),dict(isolated_namespace=True,owned_lock=True),'p'),(dict(base,state='done'),dict(isolated_namespace=True,owned_lock=True),'p'),(base,dict(isolated_namespace=True,owned_lock=True),'other')]:
+   with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
+    impl.resume_empty_checkpoint(pathlib.Path('/unused'),state,dict(identity='new',plan_hash=plan),**options)

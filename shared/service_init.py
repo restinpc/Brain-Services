@@ -67,15 +67,19 @@ def retain_publication_progress(path,state):
  for key in ('publication_done','publication_total','cache_role','eml_prewarm'):
   if key in current:state[key]=current[key]
 
-def resume_empty_checkpoint(path,state,expected,*,isolated_namespace=False):
+def resume_empty_checkpoint(path,state,expected,*,isolated_namespace=False,owned_lock=False):
  """An explicitly resumed failed run may retry changed inputs before verification.
 
  Preserve the previous checkpoint and published cache rows as immutable receipts.
  A new input identity reuses only rows in the current values-cache namespace.
- Verified work and changed task plans retain their original protection.
+ Failed verification may restart only under the exclusive lock and an isolated
+ namespace; completed/running work and changed plans retain their protection.
  """
  if not state or all(state.get(k)==expected[k] for k in ('identity','plan_hash')):return state
- if state.get('state') not in ('error','interrupted') or state.get('done')!=0 or state.get('plan_hash')!=expected['plan_hash'] or (state.get('publication_done',0)!=0 and not isolated_namespace):
+ # A held exclusive cache lock proves the previous verifier cannot still run.
+ # Recheck completed reads against the new isolated namespace; never clear data.
+ reverify=owned_lock and isolated_namespace and type(state.get('done')) is int and state['done']>=0
+ if state.get('state') not in ('error','interrupted') or (state.get('done')!=0 and not reverify) or state.get('plan_hash')!=expected['plan_hash'] or (state.get('publication_done',0)!=0 and not isolated_namespace):
   raise RuntimeError('INIT_CHECKPOINT_IDENTITY_CONFLICT')
  receipt=path.with_name(path.name+'.failed-'+digest(state)+'.json')
  if receipt.exists():
@@ -110,7 +114,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    p=await plan(cfg)
    if (await asyncio.to_thread(digest,p['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,p['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED')
    selected=[t for index,t in enumerate(p['tasks']) if index%4==cfg['node_index']]
-   state=resume_empty_checkpoint(path,state,expected,isolated_namespace=bool(p.get('cache_namespace')))
+   state=resume_empty_checkpoint(path,state,expected,isolated_namespace=bool(p.get('cache_namespace')),owned_lock=True)
    done=int(state.get('done',0));assert 0<=done<=len(selected)
    state.update(state='running',identity=expected['identity'],plan_hash=expected['plan_hash'],total=len(selected),done=done,error=None,updated_at=time.time())
    atomic(path,state)
