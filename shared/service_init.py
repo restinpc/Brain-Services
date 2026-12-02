@@ -62,7 +62,9 @@ def retain_publication_progress(path,state):
  if not path.exists():return
  current=json.loads(path.read_text())
  if any(current.get(k)!=state.get(k) for k in ('identity','plan_hash')):return
- for key in ('publication_done','publication_total'):
+ if current.get('cache_role')=='reader-child':
+  state.pop('publication_done',None);state.pop('publication_total',None)
+ for key in ('publication_done','publication_total','cache_role'):
   if key in current:state[key]=current[key]
 
 def resume_empty_checkpoint(path,state,expected,*,isolated_namespace=False):
@@ -73,7 +75,7 @@ def resume_empty_checkpoint(path,state,expected,*,isolated_namespace=False):
  Verified work and changed task plans retain their original protection.
  """
  if not state or all(state.get(k)==expected[k] for k in ('identity','plan_hash')):return state
- if state.get('state')!='error' or state.get('done')!=0 or state.get('plan_hash')!=expected['plan_hash'] or (state.get('publication_done',0)!=0 and not isolated_namespace):
+ if state.get('state') not in ('error','interrupted') or state.get('done')!=0 or state.get('plan_hash')!=expected['plan_hash'] or (state.get('publication_done',0)!=0 and not isolated_namespace):
   raise RuntimeError('INIT_CHECKPOINT_IDENTITY_CONFLICT')
  receipt=path.with_name(path.name+'.failed-'+digest(state)+'.json')
  if receipt.exists():
@@ -85,7 +87,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
  """plan(cfg) -> {identity,tasks}; tasks contain exact existing /values kwargs.
 
  identity must prove loaded dataset completeness and include all semantic inputs.
- Each task is assigned to one registered node. cache_read verifies durable output.
+ Only B1 generates cache; registered nodes partition SELECT-only verification.
  """
  tasks=set()
  @app.get('/brain_init/manifest')
@@ -115,12 +117,29 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    if prepare_cache is not None:
     await prepare_cache(cfg,p,selected)
     retain_publication_progress(path,state)
+   if prepare_cache is None and cfg['node_index']==0:
+    # Composite services use their existing values/cache implementation, on B1 only.
+    for index,task in enumerate(p['tasks']):
+     stored=await cache_read(task)
+     if stored is not None:
+      digest(stored)
+      state.update(cache_role='writer-brain1',publication_done=index+1,publication_total=len(p['tasks']),updated_at=time.time());atomic(path,state)
+      continue
+     response=await compute(task)
+     if not isinstance(response,dict) or response.get('status')!='ok':raise RuntimeError('INIT_VALUES_FAILED: '+str(response.get('error','invalid response'))[:200])
+     stored=await cache_read(task)
+     if stored is None or digest(stored)!=digest(response.get('payLoad')):raise RuntimeError('INIT_CACHE_READBACK_MISMATCH')
+     state.update(cache_role='writer-brain1',publication_done=index+1,publication_total=len(p['tasks']),updated_at=time.time());atomic(path,state)
    for task in selected[done:]:
-    # Existing /values performs its normal singleflight, admission and cache lookup.
-    response=await compute(task)
-    if not isinstance(response,dict) or response.get('status')!='ok':raise RuntimeError('INIT_VALUES_FAILED: '+str(response.get('error','invalid response'))[:200])
-    stored=await cache_read(task)
-    if stored is None or digest(stored)!=digest(response.get('payLoad')):raise RuntimeError('INIT_CACHE_READBACK_MISMATCH')
+    # Child verification is SELECT-only. Never calculate a cache MISS here.
+    stored=await cache_read(task);deadline=time.monotonic()+3600
+    while stored is None and cfg['node_index']!=0:
+     remote=await peers(cfg)
+     if any(n.get('stage')=='ERROR' for n in remote):raise RuntimeError('Init cache publisher failed')
+     if time.monotonic()>deadline:raise RuntimeError('INIT_CANONICAL_CACHE_WAIT_TIMEOUT')
+     await asyncio.sleep(5);stored=await cache_read(task)
+    if not isinstance(stored,dict):raise RuntimeError('INIT_CACHE_READBACK_MISSING')
+    digest(stored)  # Reject invalid/nonfinite payloads on every verifier.
     state.update(done=state['done']+1,updated_at=time.time());atomic(path,state)
    # No READY against a dataset/config changed while cache was being computed.
    after=await plan(cfg)
@@ -221,14 +240,14 @@ async def peer_reports(engine,cfg):
   reports.append(state)
  return reports
 
-def install_framework(app,s,model_module,values,refresh_rates,rates_table,values_params,cutoff,gate,engine_for):
+def install_framework(app,s,model_module,values,refresh_rates,rates_table,values_params,cutoff,gate,engine_for,fill_worker=None):
  from sqlalchemy import text
  from cache_helper import _cache_get,cache_hash
  async def plan(cfg):
   if not s.last_reload:raise HTTPException(503,'Initial dataset preparation not completed')
   if s.WEIGHTS_TABLE and not s.weight_codes:raise HTTPException(503,'Model weight dictionary is not ready')
   if (s.CTX_TABLE or s.CTX_QUERY) and not s.ctx_index:raise HTTPException(503,'Model context dictionary is not ready')
-  if not s.compute_worker:raise HTTPException(503,'Init requires existing local compute-worker role')
+  if s.cache_writer is None:raise HTTPException(503,'Canonical cache role is not ready')
   if s.dynamic_cache_stale:raise HTTPException(503,'Historical cache is stale; existing dataset repair required')
   if s.dynamic_status.get('last_error') or s.dynamic_status.get('aux_last_error'):raise HTTPException(503,'Dataset synchronization is degraded')
   start=datetime.datetime.fromisoformat(cfg['date_from']);end=cache_end(cfg,cutoff(),s.CACHE_FRESH_LAG_DAYS)
@@ -280,79 +299,45 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
   params=values_params({k:task[k] for k in ['type','var','param']})
   return await _cache_get(s.engine_cache,s.service_url,task['pair'],task['day'],datetime.datetime.fromisoformat(task['date']),cache_hash(params),s.cache_table)
  async def prepare_cache(cfg,p,selected):
-  # Children deliberately have SELECT-only SUPER access. Keep publication on
-  # the existing B1 writer and reuse /values on registered compute nodes.
+  path=ROOT/str(s.SERVICE_ID)/cfg['run']/'cache.json'
   if s.cache_writer:
-   from cache_helper import _cache_set
-   import httpx,ipaddress,urllib.parse
-   reports=await peer_reports(s.engine_super,cfg)
-   addresses={cfg['nodes'][i]:str(ipaddress.ip_address(r['worker_host'])) for i,r in enumerate(reports)}
-   port=urllib.parse.urlsplit(s.service_url).port
-   slot_params={}
-   for slot_index,task in enumerate(p['tasks']):
-    if slot_index%512==0:await asyncio.sleep(0)
-    key=tuple(task[k] for k in ('type','var','param'))
-    if key not in slot_params:
-     params=values_params(dict(zip(('type','var','param'),key)))
-     slot_params[key]=(params,cache_hash(params))
-   async with s.engine_cache.connect() as conn:
-    existing=(await conn.execute(text('SELECT pair,day_flag,params_hash,date_val FROM `'+s.cache_table+'` WHERE service_url=:url AND date_val>=:start AND date_val<=:end'),{'url':s.service_url,'start':datetime.datetime.fromisoformat(cfg['date_from']),'end':datetime.datetime.fromisoformat(cfg['date_to'])})).fetchall()
-   present=set(existing);queues=[[] for _ in cfg['nodes']]
-   for index,task in enumerate(p['tasks']):
-    params,ph=slot_params[tuple(task[k] for k in ('type','var','param'))]
-    key=(task['pair'],task['day'],ph,datetime.datetime.fromisoformat(task['date']))
-    if key not in present:queues[index%4].append(task)
-    if index%512==0:await asyncio.sleep(0)
-   progress={'publication_total':len(p['tasks']),'publication_done':len(p['tasks'])-sum(map(len,queues))}
-   path=ROOT/str(s.SERVICE_ID)/cfg['run']/'cache.json';last_report=0.
-   def report_publication(force=False):
-    nonlocal last_report
-    if not force and time.monotonic()-last_report<5:return
+   # Reuse the normal B1-only, batched, resumable cache filler. No child /values.
+   if s.fill_task and not s.fill_task.done():raise RuntimeError('INIT_CACHE_FILL_BUSY')
+   tasks=p['tasks']
+   scope=lambda key:list(dict.fromkeys(t[key] for t in tasks))
+   owned_fill=s.fill_task=asyncio.create_task(fill_worker(scope('pair'),scope('day'),
+    min(t['date'] for t in tasks),max(t['date'] for t in tasks),
+    scope('type'),scope('param'),s.FILL_BATCH_MODEL_SIZE))
+   def report():
+    current=s.fill_status or {}
     state=json.loads(path.read_text()) if path.exists() else {}
-    state.update(progress,updated_at=time.time());atomic(path,state);last_report=time.monotonic()
-   report_publication(True)
-   from cache_helper import _rj_encode,_rj_decode
-   timeout=httpx.Timeout(300,read=compute_read_timeout(getattr(model_module,'CFG',{})))
-   async with httpx.AsyncClient(timeout=timeout,trust_env=False) as client:
-    async def publish_node(node_index):
-     host=addresses[cfg['nodes'][node_index]]
-     if ':' in host:host='['+host+']'
-     for task in queues[node_index]:
-      args={k:task[k] for k in ['pair','day','type','var','param']}
-      response=await client.get('http://'+host+':'+str(port)+'/values',params={**args,'date':task['date']})
-      response.raise_for_status();payload=response.json()
-      if payload.get('status')!='ok' or not isinstance(payload.get('payLoad'),dict):raise RuntimeError('INIT_COMPUTE_VALUES_FAILED: '+str(payload.get('error','invalid payload'))[:200])
-      params,ph=slot_params[tuple(task[k] for k in ('type','var','param'))]
-      await _cache_set(s.engine_cache,s.service_url,task['pair'],task['day'],datetime.datetime.fromisoformat(task['date']),params,ph,payload['payLoad'],table_name=s.cache_table)
-      stored=await cache_read(task)
-      if stored is None or digest(stored)!=digest(_rj_decode(_rj_encode(payload['payLoad']))):raise RuntimeError('INIT_CANONICAL_CACHE_PUBLICATION_FAILED')
-      progress['publication_done']+=1;report_publication()
-    workers=[asyncio.create_task(publish_node(i)) for i in range(len(queues))]
-    try:await asyncio.gather(*workers)
-    except BaseException:
-     for worker in workers:worker.cancel()
-     await asyncio.gather(*workers,return_exceptions=True)
-     raise
-   report_publication(True)
+    state.update(cache_role='writer-brain1',publication_done=int(current.get('done',0))+int(current.get('skipped',0)),
+     publication_total=len(tasks),updated_at=time.time());atomic(path,state)
+   try:
+    while not owned_fill.done():
+     report();await asyncio.sleep(5)
+    await owned_fill
+    report()
+    status=s.fill_status or {}
+    if status.get('state')!='done' or status.get('errors',0) or status.get('total')!=len(tasks):raise RuntimeError('INIT_CACHE_FILL_FAILED: '+str(status.get('error',status.get('state'))))
+   except BaseException:
+    # Only the fill task owned by this Init; never another model or training job.
+    if not owned_fill.done():owned_fill.cancel()
+    await asyncio.gather(owned_fill,return_exceptions=True)
+    raise
   else:
-   deadline=time.monotonic()+3600
-   path=ROOT/str(s.SERVICE_ID)/cfg['run']/'cache.json'
-   for index,task in enumerate(selected):
-    while await cache_read(task) is None:
-     if time.monotonic()>deadline:raise RuntimeError('INIT_CANONICAL_CACHE_WAIT_TIMEOUT')
-     remote=await peer_reports(s.engine_super,cfg)
-     if any(n.get('stage')=='ERROR' for n in remote):raise RuntimeError('Init cache publisher failed')
-     await asyncio.sleep(5)
-    deadline=time.monotonic()+3600
-    if index%64==0 or index+1==len(selected):
-     state=json.loads(path.read_text()) if path.exists() else {}
-     state.update(publication_done=index+1,publication_total=len(selected),updated_at=time.time());atomic(path,state)
- install(app,s.SERVICE_ID,plan,compute,cache_read,lambda cfg:peer_reports(s.engine_super,cfg),prepare_cache)
+   state=json.loads(path.read_text()) if path.exists() else {}
+   state.pop('publication_done',None);state.pop('publication_total',None)
+   state.update(cache_role='reader-child',updated_at=time.time());atomic(path,state)
+ install(app,s.SERVICE_ID,plan,compute,cache_read,lambda cfg:peer_reports(s.engine_super,cfg),prepare_cache if fill_worker is not None else None)
 
 def install_complex(app,namespace):
  from sqlalchemy import text
  from cache_helper import _cache_get,cache_hash
- sid=namespace['SERVICE_ID'];engine=namespace['engine_super'];local=namespace['engine_vlad']
+ sid=namespace['SERVICE_ID'];engine=namespace['engine_super']
+ from common import build_cache_engine
+ local=namespace.get('engine_cache') or build_cache_engine()
+ if 'engine_cache' not in namespace:app.add_event_handler('shutdown',local.dispose)
  async def plan(cfg):
   state=app.state
   if not hasattr(state,'child_backends'):raise HTTPException(503,'Composite startup is incomplete')

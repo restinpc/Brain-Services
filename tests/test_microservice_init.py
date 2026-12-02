@@ -45,6 +45,13 @@ class InitTests(unittest.TestCase):
    time.sleep(.01)
   self.failTest(str(s))
  def start(self):return self.client.post(self.url,headers=self.headers)
+ def test_child_only_reads_canonical_cache(self):
+  self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
+  self.cache.update({i:{'x':i} for i in range(16)})
+  self.start();s=self.wait('READY');self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[])
+ def test_partial_canonical_cache_is_reused_by_owner(self):
+  self.cache.update({i:{'x':i} for i in range(8)})
+  self.start();self.wait('READY');self.assertEqual(self.calls,list(range(8,16)))
  def test_unauthorized(self):self.assertEqual(self.client.post(self.url).status_code,403)
  def test_wrong_actor(self):
   self.cfg['actor']=1;self.req.write_text(json.dumps(self.cfg));self.assertEqual(self.start().status_code,403)
@@ -53,12 +60,12 @@ class InitTests(unittest.TestCase):
   target=self.dir/'other.json';self.req.rename(target);self.req.symlink_to(target);self.assertEqual(self.start().status_code,403)
  def test_invalid_run(self):self.assertEqual(self.client.get('/brain_init/status?run=../a',headers=self.headers).status_code,400)
  def test_full_cycle_and_partition(self):
-  self.start();s=self.wait('READY');self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[0,4,8,12])
+  self.start();s=self.wait('READY');self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,list(range(16)))
  def test_duplicate_and_ready_noop(self):
-  self.start();self.start();self.wait('READY');self.start();self.assertEqual(self.calls,[0,4,8,12])
+  self.start();self.start();self.wait('READY');self.start();self.assertEqual(self.calls,list(range(16)))
  def test_resume_only_unfinished(self):
-  self.inject_failure=4;self.start();s=self.wait('ERROR');self.assertEqual(s['cache']['done'],1)
-  self.inject_failure=None;self.start();self.wait('READY');self.assertEqual(self.calls,[0,4,8,12])
+  self.inject_failure=4;self.start();s=self.wait('ERROR');self.assertEqual(s['cache']['done'],0)
+  self.inject_failure=None;self.start();self.wait('READY');self.assertEqual(self.calls,list(range(16)))
  def test_data_mismatch_blocks_cache(self):
   self.bad_peers=True;self.start();self.wait('ERROR');self.assertEqual(self.calls,[])
  def test_readback_required(self):
@@ -112,3 +119,15 @@ class ChangedTaskPlanProtectionTests(unittest.TestCase):
   state={'state':'error','done':0,'publication_done':17,'identity':'old','plan_hash':'old-plan'}
   with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
    impl.resume_empty_checkpoint(pathlib.Path('/unused'),state,{'identity':'new','plan_hash':'new-plan'})
+
+class InterruptedCheckpointTests(unittest.TestCase):
+ def test_unverified_interrupted_namespace_is_archived(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=pathlib.Path(d)/'cache.json';state=dict(state='interrupted',done=0,publication_done=123,identity='old',plan_hash='p');impl.atomic(p,state)
+   self.assertEqual(impl.resume_empty_checkpoint(p,state,dict(identity='new',plan_hash='p'),isolated_namespace=True),{})
+   self.assertEqual(json.loads(p.read_text()),state)
+   self.assertEqual(len(list(pathlib.Path(d).glob('cache.json.failed-*.json'))),1)
+ def test_verified_interrupted_work_stays_protected(self):
+  state=dict(state='interrupted',done=1,publication_done=123,identity='old',plan_hash='p')
+  with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
+   impl.resume_empty_checkpoint(pathlib.Path('/unused'),state,dict(identity='new',plan_hash='p'),isolated_namespace=True)

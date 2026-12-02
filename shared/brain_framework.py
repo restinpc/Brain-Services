@@ -8378,6 +8378,6 @@ def build_app(model_module) -> FastAPI:
     # Init is owned by the microservice; legacy Models Init is independent.
     from service_init import install_framework
     install_framework(app, s, model_module, ep_values, _refresh_rates, _rates_table,
-                      _values_params, _cache_cutoff_dt, _model_state_gate, _engine_for)
+                      _values_params, _cache_cutoff_dt, _model_state_gate, _engine_for, _fill_worker)
     return app
 
