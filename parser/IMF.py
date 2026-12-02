@@ -1,434 +1,394 @@
-"""
-Описание: IMF Data Parser
-Запуск:   python IMF.py sasha_imf_international_reserves [host] [port] [user] [password] [database]
-"""
+"""IMF SDMX 3.0 and local IMF exports → MySQL."""
 
-#  1. ИМПОРТЫ 
-import os
-import sys
 import argparse
-import traceback
-import requests
-import mysql.connector
-from dotenv import load_dotenv
-from datetime import datetime, date
-import pandas as pd
-import io
-import time
+import csv
+import json
+import math
+import os
 import re
+import sys
+import traceback
+from contextlib import closing
+from datetime import date, timedelta
+from itertools import chain, islice
+from pathlib import Path
 
-#  2. КОНФИГ 
-load_dotenv()
+import mysql.connector
+import requests
+from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
-# включаем UTF-8, чтобы не падать на emoji.
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
-_HANDLER   = os.getenv("HANDLER", "https://server.brain-project.online").rstrip("/")
-TRACE_URL  = f"{_HANDLER}/trace.php"
-NODE_NAME  = os.getenv("NODE_NAME", "IMF")
-EMAIL      = os.getenv("ALERT_EMAIL", "samuray150305@gmail.com")
+API = "https://api.imf.org/external/sdmx/3.0/data/dataflow"
+DATAMAPPER = "https://www.imf.org/external/datamapper/api/v1"
+SDMX_CSV = "application/vnd.sdmx.data+csv;version=2.0.0"
+IRFCL_TABLE = "sasha_imf_international_reserves"
+IRFCL_DEFAULT_KEY = "USA.*.*.*"
+IRFCL_USD_EUR_ONLY = False
 
-#  3. ТРАССИРОВКА ОШИБОК 
-def send_error_trace(exc: Exception, script_name: str = "IMF.py"):
-    import threading
-    logs = f"Node: {NODE_NAME}\nScript: {script_name}\nException: {repr(exc)}\n\nTraceback:\n{traceback.format_exc()}"
-
-    def _send():
-        try:
-            requests.post(TRACE_URL, data={"url": "cli_script", "node": NODE_NAME, "email": EMAIL, "logs": logs}, timeout=10)
-        except:
-            pass
-
-    threading.Thread(target=_send, daemon=True).start()
-
-#  4. АРГУМЕНТЫ 
-parser = argparse.ArgumentParser(description="IMF Data Parser → MySQL (SDMX 2.1 API)")
-parser.add_argument("table_name",  help="Имя целевой таблицы в БД")
-parser.add_argument("host",        nargs="?", default=os.getenv("DB_HOST"))
-parser.add_argument("port",        nargs="?", default=os.getenv("DB_PORT", "3306"))
-parser.add_argument("user",        nargs="?", default=os.getenv("DB_USER"))
-parser.add_argument("password",    nargs="?", default=os.getenv("DB_PASSWORD"))
-parser.add_argument("database",    nargs="?", default=os.getenv("DB_NAME"))
-args = parser.parse_args()
-
-if not all([args.host, args.user, args.password, args.database]):
-    print(" Ошибка: не указаны параметры подключения к БД")
-    sys.exit(1)
-
-DB_CONFIG = {
-    "host":     args.host,
-    "port":     int(args.port),
-    "user":     args.user,
-    "password": args.password,
-    "database": args.database,
-}
-
-#  5. ТАБЛИЦЫ (table_name → конфиг запроса к IMF SDMX API) 
-# Ключ = имя таблицы в БД
+# Key order follows each dataflow's published DSD, not the CSV column order.
 DATASETS = {
-    "sasha_imf_international_reserves": {
-        "description": "IRFCL - Международные резервы и ликвидность иностранной валюты",
-        "dataflow": "IMF.STA,IRFCL",
-        "key": "...D",
-        "require_daily_frequency": True,
-        "usd_eur_filter_columns": ["CURRENCY", "INDICATOR", "FULL_DESCRIPTION", "SERIES_NAME"],
-        "default_start_date": "2015-01-01",
-    },
+    IRFCL_TABLE: ("IMF.STA", "IRFCL", "COUNTRY INDICATOR SECTOR FREQUENCY", IRFCL_DEFAULT_KEY, 180),
+    "sasha_imf_weo": ("IMF.RES", "WEO", "COUNTRY INDICATOR FREQUENCY", "USA.*.A", None),
+    "sasha_imf_cpi": ("IMF.STA", "CPI", "COUNTRY INDEX_TYPE COICOP_1999 TYPE_OF_TRANSFORMATION FREQUENCY",
+                "USA.*.*.*.M", 180),
+    "sasha_imf_bop": ("IMF.STA", "BOP", "COUNTRY BOP_ACCOUNTING_ENTRY INDICATOR UNIT FREQUENCY",
+                "USA.*.*.*.Q", 370),
+    "sasha_imf_er": ("IMF.STA", "ER", "COUNTRY INDICATOR TYPE_OF_TRANSFORMATION FREQUENCY", "USA.*.*.M", 180),
+    "sasha_imf_cofer": ("IMF.STA", "COFER", "COUNTRY INDICATOR FXR_CURRENCY TYPE_OF_TRANSFORMATION FREQUENCY",
+                  "G001.*.*.*.Q", 550),
+    "sasha_imf_datamapper": ("IMF", "DATAMAPPER", "COUNTRY INDICATOR FREQUENCY", "USA.NGDP_RPCH.A", None),
 }
 
-#  6. СОЗДАНИЕ ТАБЛИЦЫ (универсальная под несколько серий) 
-def ensure_table(table_name: str):
-    conn = mysql.connector.connect(**DB_CONFIG)
-    c = conn.cursor()
-    c.execute(f"""
-        CREATE TABLE IF NOT EXISTS `{table_name}` (
-            id          INT AUTO_INCREMENT PRIMARY KEY,
-            date_iso    DATE        NOT NULL,
-            series_key  VARCHAR(255) NOT NULL,
-            value       DOUBLE,
-            loaded_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE KEY uq_date_series (date_iso, series_key),
-            INDEX idx_date (date_iso),
-            INDEX idx_series (series_key)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        COMMENT='{DATASETS[table_name]["description"]}';
-    """)
-    conn.commit()
-    c.close()
-    conn.close()
 
-#  7. ПОСЛЕДНЯЯ ДАТА В БД (для инкрементальной загрузки) 
-def get_latest_date(table_name: str):
-    try:
-        conn = mysql.connector.connect(**DB_CONFIG)
-        c = conn.cursor()
-        c.execute(f"SELECT MAX(date_iso) FROM `{table_name}`")
-        row = c.fetchone()
-        c.close()
-        conn.close()
-        return row[0] if row and row[0] else None
-    except:
-        return None
-
-#  8. ПОЛУЧЕНИЕ ДАННЫХ 
-def _parse_time_period(raw_value) -> date | None:
-    """
-    IMF может отдавать TIME_PERIOD в форматах:
-      - 2024-03-31
-      - 2024-M01
-      - 2024-Q1
-      - 2024
-    """
-    if pd.isna(raw_value):
-        return None
-
-    value = str(raw_value).strip()
-    if not value:
-        return None
-
-    monthly = re.match(r"^(\d{4})-M(\d{2})$", value)
-    if monthly:
-        y, m = monthly.groups()
-        return date(int(y), int(m), 1)
-
-    quarterly = re.match(r"^(\d{4})-Q([1-4])$", value)
-    if quarterly:
-        y, q = quarterly.groups()
-        month = (int(q) - 1) * 3 + 1
-        return date(int(y), month, 1)
-
-    yearly = re.match(r"^(\d{4})$", value)
-    if yearly:
-        return date(int(value), 1, 1)
-
-    parsed = pd.to_datetime(value, errors="coerce")
-    return None if pd.isna(parsed) else parsed.date()
+def parse_period(period):
+    period = str(period).strip()
+    if re.fullmatch(r"\d{4}", period):
+        return date(int(period), 1, 1)
+    if match := re.fullmatch(r"(\d{4})-M?(\d{2})", period):
+        return date(int(match[1]), int(match[2]), 1)
+    if match := re.fullmatch(r"(\d{4})-Q([1-4])", period):
+        return date(int(match[1]), (int(match[2]) - 1) * 3 + 1, 1)
+    return date.fromisoformat(period)
 
 
-def _contains_usd_eur(value) -> bool:
-    if pd.isna(value):
-        return False
-    text = str(value).upper()
-    return re.search(r"(^|[^A-Z0-9])(USD|EUR)([^A-Z0-9]|$)|US[_\s-]*DOLLAR|EURO", text) is not None
-
-
-def fetch_data(config: dict, start_date: str = None) -> list:
-    """
-    Возвращает список кортежей: (date_iso, series_key, value)
-    """
-    try:
-        base_url = "https://api.imf.org/external/sdmx/2.1/data"
-        dataflow_candidates = [config["dataflow"], *config.get("fallback_dataflows", [])]
-
-        params = {}
-        if start_date:
-            params["startPeriod"] = start_date
-
-        headers = {"Accept": "text/csv"}
-        response = None
-
-        for dataflow in dataflow_candidates:
-            url = f"{base_url}/{dataflow}/{config.get('key', '...')}/all/"
-            print(f" Запрос: {url} | params={params}")
-
-            # IMF API иногда отдает chunked-ошибки; ретраим с небольшим backoff
-            for attempt in range(1, 4):
-                try:
-                    response = requests.get(url, params=params, headers=headers, timeout=90)
-                    break
-                except requests.exceptions.RequestException as req_exc:
-                    if attempt == 3:
-                        print(f" Ошибка запроса ({dataflow}) после {attempt} попыток: {req_exc}")
-                    else:
-                        wait_s = attempt * 2
-                        print(f" Сбой сети ({dataflow}), попытка {attempt}/3, повтор через {wait_s}с...")
-                        time.sleep(wait_s)
-
-            if response is None:
-                continue
-
-            print(f" IMF HTTP {response.status_code}")
-
-            if response.status_code == 204:
-                print(" Получено строк: 0 (HTTP 204)")
-                return []
-
-            if response.status_code == 403:
-                print(f" HTTP 403 для dataflow={dataflow}, пробуем следующий candidate...")
-                continue
-
-            if response.status_code != 200:
-                print(f" HTTP {response.status_code} ({dataflow}): {response.text[:500]}")
-                continue
-
-            break
-
-        if response is None or response.status_code != 200:
-            status = response.status_code if response is not None else "NETWORK"
-            raise RuntimeError(f"IMF_SOURCE_FETCH_FAILED:HTTP_{status}")
-
-        # Читаем CSV прямо в pandas
-        df = pd.read_csv(io.StringIO(response.text), low_memory=False)
-
-        if 'TIME_PERIOD' not in df.columns or 'OBS_VALUE' not in df.columns:
-            raise ValueError("IMF_RESPONSE_SCHEMA_MISSING_TIME_OR_VALUE")
-        if df.empty:
-            print(" Получено строк: 0")
-            return []
-
-        # Приводим данные
-        df['date_iso'] = df['TIME_PERIOD'].apply(_parse_time_period)
-        df['value'] = pd.to_numeric(df['OBS_VALUE'], errors='coerce')
-        df = df.dropna(subset=['date_iso', 'value'])
-
-        # Оставляем только данные с частотой до 24 часов (daily)
-        if config.get("require_daily_frequency", False):
-            if "FREQUENCY" not in df.columns:
-                raise ValueError("IMF_RESPONSE_SCHEMA_MISSING_FREQUENCY")
-            before_daily = len(df)
-            df = df[df["FREQUENCY"].astype(str).str.upper() == "D"]
-            print(f"⏱ Фильтр daily (FREQUENCY=D): {before_daily} → {len(df)}")
-
-        # Оставляем только ряды, относящиеся к USD/EUR
-        filter_cols = config.get("usd_eur_filter_columns", [])
-        existing_filter_cols = [c for c in filter_cols if c in df.columns]
-        if not existing_filter_cols:
-            raise ValueError("IMF_RESPONSE_SCHEMA_MISSING_CURRENCY_FILTER")
-
-        usd_eur_mask = pd.Series(False, index=df.index)
-        for col in existing_filter_cols:
-            usd_eur_mask = usd_eur_mask | df[col].apply(_contains_usd_eur)
-
-        before_fx = len(df)
-        df = df[usd_eur_mask]
-        print(f" Фильтр USD/EUR: {before_fx} → {len(df)}")
-        if df.empty:
-            print(" Получено строк: 0")
-            return []
-
-        # Формируем series_key из ключевых измерений; не включаем справочные текстовые поля
-        ignored_cols = {
-            'TIME_PERIOD', 'OBS_VALUE', 'date_iso', 'value',
-            'FULL_DESCRIPTION', 'PUBLISHER', 'DEPARTMENT', 'CONTACT_POINT',
-            'TOPIC', 'TOPIC_DATASET', 'KEYWORDS', 'KEYWORDS_DATASET',
-            'LANGUAGE', 'PUBLICATION_DATE', 'UPDATE_DATE', 'METHODOLOGY',
-            'METHODOLOGY_NOTES', 'ACCESS_SHARING_LEVEL', 'ACCESS_SHARING_NOTES',
-            'SECURITY_CLASSIFICATION', 'SOURCE', 'SHORT_SOURCE_CITATION',
-            'FULL_SOURCE_CITATION', 'LICENSE', 'SUGGESTED_CITATION',
-            'KEY_INDICATOR', 'SERIES_NAME'
-        }
-        dim_cols = [c for c in df.columns if c not in ignored_cols]
-        if dim_cols:
-            def _mk_series_key(row):
-                parts = []
-                for v in row:
-                    if pd.isna(v):
-                        continue
-                    s = str(v).strip()
-                    if s:
-                        parts.append(s)
-                return ".".join(parts) if parts else config['dataflow']
-
-            df['series_key'] = df[dim_cols].apply(_mk_series_key, axis=1)
-        else:
-            df['series_key'] = config['dataflow']
-
-        # Опциональный фильтр по нужным сериям (например SDR/XDR)
-        series_regex = config.get("series_regex")
-        if series_regex:
-            before = len(df)
-            df = df[df['series_key'].str.contains(series_regex, case=False, na=False)]
-            print(f" Фильтр series_regex='{series_regex}': {before} → {len(df)}")
-
-        # Оставляем только нужное
-        result = df[['date_iso', 'series_key', 'value']].dropna(subset=['date_iso', 'value']).values.tolist()
-        print(f" Получено строк: {len(result)}")
-        return result
-
-    except Exception as e:
-        print(f" Ошибка запроса: {type(e).__name__}")
-        raise
-
-#  9. ЗАПИСЬ В БД 
-def preserve_registered_series_keys(table_name: str, rows: list) -> list:
-    # IMF now leaves optional display attributes empty. Keep the existing key
-    # for the same dataflow version, four SDMX dimensions and native scale.
-    def identity(key):
-        match = re.match(r"^(.+\.D\.-?\d+)(?:\.|$)", str(key))
-        if not match:
-            raise ValueError("IMF_SERIES_IDENTITY_UNRECOGNIZED")
-        return match.group(1)
-
-    if table_name not in DATASETS:
-        raise ValueError("IMF_TABLE_NOT_REGISTERED")
-    with mysql.connector.connect(**DB_CONFIG) as conn:
-        cur = conn.cursor()
+def observations(records, dimensions, flow, source, vintage="", usd_eur_only=False):
+    for row in records:
+        if None in row:
+            raise ValueError(f"{flow}: строка источника содержит лишние столбцы")
+        period = str(row.get("TIME_PERIOD") or "").strip()
+        raw_value = row.get("OBS_VALUE")
+        if not period or raw_value is None or str(raw_value).strip().lower() in {"", "--", "...", "…", "n/a", "na", "no data"}:
+            continue
         try:
-            cur.execute(f"SELECT DISTINCT series_key FROM `{table_name}` ORDER BY series_key LIMIT 2001")
-            keys = cur.fetchall()
-        finally:
-            cur.close()
-    if len(keys) > 2000:
-        raise RuntimeError("IMF_SERIES_IDENTITY_BOUND_EXCEEDED")
-    aliases = {}
-    for (key,) in keys:
-        sig = identity(key)
-        if sig in aliases and aliases[sig] != key:
-            raise RuntimeError("IMF_SERIES_IDENTITY_AMBIGUOUS")
-        aliases[sig] = key
-    return [(day, aliases.get(identity(key), key), value) for day, key, value in rows]
+            value = float(str(raw_value).replace(",", ""))
+        except ValueError as exc:
+            raise ValueError(f"{flow}: неверное OBS_VALUE за {period}: {raw_value!r}") from exc
+        if not math.isfinite(value):
+            continue
+        codes = [str(row.get(name) or "").strip() for name in dimensions]
+        if not all(codes):
+            raise ValueError(f"{flow}: неполный ключ SDMX за {period}: {codes}")
+        if usd_eur_only:
+            currency_text = " ".join(str(row.get(name) or "") for name in
+                                     ("CURRENCY", "INDICATOR", "FULL_DESCRIPTION", "SERIES_NAME"))
+            if not re.search(r"(?<![A-Z0-9])(?:USD|EUR)(?![A-Z0-9])|US[_\s-]*DOLLAR|EURO", currency_text, re.I):
+                continue
+        series_key = ".".join(codes)
+        if len(series_key) > 255:
+            raise ValueError(f"{flow}: ключ превышает 255 символов: {series_key}")
+        attributes = {name: str(cell) for name, cell in row.items()
+                      if name not in dimensions and name not in {
+                          "TIME_PERIOD", "OBS_VALUE", "STRUCTURE[;]", "STRUCTURE_NAME",
+                          "STRUCTURE", "STRUCTURE_ID", "DATAFLOW", "ACTION"
+                      } and cell is not None and str(cell).strip()}
+        structure_id = str(row.get("STRUCTURE_ID") or row.get("DATAFLOW") or "")
+        version = re.search(r"\(([^)]+)\)$", structure_id)
+        yield (
+            parse_period(period), series_key, value, period, vintage,
+            version[1] if version else None, row.get("UNIT") or None, row.get("SCALE") or None,
+            row.get("OBS_STATUS") or row.get("STATUS") or None,
+            json.dumps(attributes, ensure_ascii=False), source,
+        )
 
 
-def save_rows(table_name: str, rows: list):
-    if not rows:
-        print("  Нет данных для записи")
-        return
-
-    sql = f"""
-        INSERT IGNORE INTO `{table_name}` (date_iso, series_key, value)
-        VALUES (%s, %s, %s)
-    """
-    rows = preserve_registered_series_keys(table_name, rows)
-    chunk_size = 5000
-    total_inserted = 0
-    total_chunks = (len(rows) + chunk_size - 1) // chunk_size
-
-    for idx in range(0, len(rows), chunk_size):
-        chunk = rows[idx: idx + chunk_size]
-        chunk_no = idx // chunk_size + 1
-        saved = False
-
-        for attempt in range(1, 4):
-            conn = None
-            c = None
-            try:
-                conn = mysql.connector.connect(**DB_CONFIG)
-                c = conn.cursor()
-                c.executemany(sql, chunk)
-                conn.commit()
-                total_inserted += c.rowcount
-                saved = True
-                break
-            except mysql.connector.Error as db_exc:
-                if attempt == 3:
-                    print(f" Batch {chunk_no}/{total_chunks} не записан после 3 попыток: {db_exc}")
-                else:
-                    wait_s = attempt * 2
-                    print(f" Ошибка БД на batch {chunk_no}/{total_chunks}: {db_exc}. Повтор через {wait_s}с...")
-                    time.sleep(wait_s)
-            finally:
-                try:
-                    if c:
-                        c.close()
-                    if conn and conn.is_connected():
-                        conn.close()
-                except Exception:
-                    pass
-
-        if not saved:
-            raise RuntimeError(f"IMF_SAVE_FAILED:batch={chunk_no}")
-
-    print(f" Записано {total_inserted} новых строк из {len(rows)} total")
-
-#  10. ОСНОВНАЯ ЛОГИКА 
-def process(table_name: str):
-    config = DATASETS[table_name]
-
-    ensure_table(table_name)
-
-    latest = get_latest_date(table_name)
-    print(f" Последняя дата в БД: {latest or 'таблица пуста'}")
-
-    # Если есть последняя дата — качаем только новые
-    start_date = None
-    if latest:
-        start_date = (latest + pd.Timedelta(days=1)).strftime('%Y-%m-%d')
+def csv_records(lines, dimensions):
+    lines = iter(lines)
+    header = next(lines, "")
+    if not header:
+        raise ValueError("CSV/TSV пуст")
+    delimiter = "\t" if header.count("\t") > header.count(",") else ","
+    reader = csv.DictReader(chain([header.lstrip("\ufeff")], lines), delimiter=delimiter)
+    fields = reader.fieldnames or []
+    if {"TIME_PERIOD", "OBS_VALUE", *dimensions}.issubset(fields):
+        yield from reader
+    elif dimensions == ["COUNTRY", "INDICATOR", "FREQUENCY"]:
+        yield from weo_wide_records(fields, reader)
     else:
-        start_date = config.get("default_start_date")
-        if start_date:
-            print(f" Первичная загрузка ограничена: startPeriod={start_date}")
+        raise ValueError(f"Выгрузка должна содержать коды {', '.join(dimensions)} и TIME_PERIOD, OBS_VALUE")
 
-    raw = fetch_data(config, start_date)
-    if not raw:
-        print("  Данных нет")
+
+def weo_wide_records(fields, rows):
+    columns = {re.sub(r"[^a-z0-9]", "", str(field).lower()): field for field in fields if field is not None}
+    series = columns.get("seriescode") or columns.get("serieskey")
+    country = next((columns[name] for name in ("iso", "iso3", "countrycode", "countrygroupcode", "country", "weocountrycode", "weocountrygroupcode") if name in columns), None)
+    indicator = next((columns[name] for name in ("weosubjectcode", "indicatorcode", "indicator", "subjectcode") if name in columns), None)
+    years = [(field, str(field)) for field in fields if re.fullmatch(r"\d{4}", str(field))]
+    if not years or not (series or (country and indicator)):
+        raise ValueError("Лист WEO должен содержать коды страны и показателя (или SERIES_CODE) и столбцы лет")
+    optional_fields = {
+        "UNIT": columns.get("units") or columns.get("unit"),
+        "SCALE": columns.get("scale"),
+        "LATEST_ACTUAL_ANNUAL_DATA": columns.get("latestactualannualdata") or columns.get("estimatesstartafter"),
+    }
+    for row in rows:
+        if series:
+            key = str(row.get(series) or "").split(".")
+            if len(key) != 3:
+                continue
+            country_code, indicator_code, frequency = key
+        else:
+            country_code = row.get(country)
+            indicator_code = row.get(indicator)
+            frequency = "A"
+        if not country_code or not indicator_code:
+            continue
+        metadata = {code: row.get(column) for code, column in optional_fields.items() if column is not None}
+        for field, year in years:
+            value = row.get(field)
+            if value is not None and str(value).strip():
+                yield {
+                    "COUNTRY": country_code, "INDICATOR": indicator_code, "FREQUENCY": frequency,
+                    "TIME_PERIOD": year, "OBS_VALUE": value, **metadata,
+                }
+
+
+def file_records(path, flow, dimensions, sheet_name):
+    if path.suffix.lower() == ".xlsx":
+        if flow != "WEO":
+            raise ValueError("Для этого набора экспортируйте CSV с кодами измерений")
+        try:
+            from openpyxl import load_workbook
+        except ImportError as exc:
+            raise RuntimeError("Для локального .xlsx установите openpyxl") from exc
+        with closing(load_workbook(path, read_only=True, data_only=True)) as book:
+            sheet = book[sheet_name]
+            rows = sheet.values
+            for fields in islice(rows, 20):
+                if sum(bool(re.fullmatch(r"\d{4}", str(field))) for field in fields) >= 2:
+                    yield from weo_wide_records(fields, (dict(zip(fields, row)) for row in rows))
+                    return
+            raise ValueError(f"На листе {sheet_name!r} не найдены заголовки WEO")
+    else:
+        encoding = "utf-8-sig"
+        with path.open("rb") as handle:
+            bom = handle.read(2)
+            if bom in (b"\xff\xfe", b"\xfe\xff"):
+                encoding = "utf-16"
+        with path.open(encoding=encoding, newline="") as handle:
+            yield from csv_records(handle, dimensions)
+
+
+def api_records(session, url, dimensions):
+    with session.get(url, headers={"Accept": SDMX_CSV}, timeout=(10, 90), stream=True) as response:
+        response.raise_for_status()
+        if "csv" not in response.headers.get("Content-Type", "").lower():
+            raise ValueError(f"МВФ вернул неожиданный Content-Type для {response.url}")
+        lines = (line.decode("utf-8") + "\n" for line in response.iter_lines(chunk_size=64 * 1024))
+        yield from csv_records(lines, dimensions)
+
+
+def datamapper_records(session, url, country, indicator, start, end):
+    params = {}
+    if start or end:
+        first = start.year if start else 1980
+        last = end.year if end else date.today().year + 10
+        params["periods"] = ",".join(str(year) for year in range(first, last + 1))
+    with session.get(url, params=params, timeout=(10, 60)) as response:
+        response.raise_for_status()
+        values = response.json()["values"][indicator][country]
+    for period, value in values.items():
+        yield {"COUNTRY": country, "INDICATOR": indicator, "FREQUENCY": "A", "TIME_PERIOD": period,
+               "OBS_VALUE": value}
+
+
+def make_session():
+    session = requests.Session()
+    retry = Retry(total=3, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504),
+                  allowed_methods={"GET"})
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    return session
+
+
+METADATA_COLUMNS = {
+    "time_period": "VARCHAR(24)",
+    "vintage": "VARCHAR(16) NOT NULL DEFAULT ''",
+    "dataflow_version": "VARCHAR(32)",
+    "unit": "VARCHAR(255)",
+    "scale": "VARCHAR(64)",
+    "obs_status": "VARCHAR(32)",
+    "attributes": "JSON",
+    "source_url": "TEXT",
+}
+
+
+def ensure_table(cursor, table, historical=False):
+    metadata = ", ".join(f"{name} {definition}" for name, definition in METADATA_COLUMNS.items())
+    unique = "date_iso, series_key, vintage" if historical else "date_iso, series_key"
+    cursor.execute(f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            date_iso DATE NOT NULL, series_key VARCHAR(255) NOT NULL, value DOUBLE,
+            loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            {metadata},
+            UNIQUE KEY uq_date_series ({unique}),
+            INDEX idx_date (date_iso), INDEX idx_series (series_key)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """)
+    cursor.execute(f"SHOW COLUMNS FROM {table}")
+    existing = {row[0] for row in cursor.fetchall()}
+    for name in METADATA_COLUMNS.keys() - existing:
+        cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {METADATA_COLUMNS[name]}")
+
+
+LEGACY_IRFCL_KEY = re.compile(
+    r"^IMF\.STA:IRFCL\(([^)]+)\)\.([^.]+\.[^.]+\.[^.]+\.[DAMQSW])\.(-?\d+)(?:\.|$)"
+)
+
+
+def registered_irfcl_keys(cursor, table):
+    """Keep the SDMX 2.1 key for a registered series with the same version and native scale."""
+    cursor.execute(f"""
+        SELECT series_key, MAX(date_iso) AS last_seen FROM {table}
+        WHERE series_key LIKE 'IMF.STA:IRFCL(%'
+        GROUP BY series_key ORDER BY last_seen DESC, series_key
+    """)
+    compatible = {}
+    for stored_key, _ in cursor:
+        match = LEGACY_IRFCL_KEY.match(stored_key)
+        if match:
+            compatible.setdefault(match.groups(), stored_key)
+    return compatible
+
+
+def save_rows(connection, table, rows, historical=False):
+    fields = ("date_iso", "series_key", "value", *METADATA_COLUMNS)
+    update = ", ".join(f"{name}=VALUES({name})" for name in fields[2:])
+    sql = f"INSERT INTO {table} ({', '.join(fields)}) VALUES ({', '.join(['%s'] * len(fields))}) ON DUPLICATE KEY UPDATE {update}"
+    count = 0
+    with closing(connection.cursor()) as cursor:
+        ensure_table(cursor, table, historical)
+        aliases = registered_irfcl_keys(cursor, table) if table == IRFCL_TABLE else {}
+        for batch in iter(lambda: list(islice(rows, 2000)), []):
+            if aliases:
+                batch = [(row[0], aliases.get((row[5], row[1], str(row[7])), row[1]), *row[2:]) for row in batch]
+            cursor.executemany(sql, batch)
+            if not historical:
+                connection.commit()
+            count += len(batch)
+    if historical:
+        connection.commit()
+    return count
+
+
+def query_records(args, session):
+    agency, flow, dimension_names, default_key, lookback = DATASETS[args.table_name]
+    dimensions = dimension_names.split()
+    start = args.since
+    if args.from_file:
+        records = file_records(args.from_file, flow, dimensions, args.sheet)
+        yield from filtered_observations(records, dimensions, flow, args.from_file.name, args, start)
         return
+    if start is None and lookback and not args.latest:
+        start = (args.until or date.today()) - timedelta(days=lookback)
+    key = args.key or (os.getenv("IMF_IRFCL_KEY") if flow == "IRFCL" else None) or default_key
+    parts = key.split(".")
+    if len(parts) != len(dimensions) or not re.fullmatch(r"[A-Za-z0-9_.*+~-]+", key):
+        raise ValueError(f"{flow}: --key должен содержать {len(dimensions)} измерений: {dimension_names}")
+    keys = [".".join([country, *parts[1:]]) for country in args.country] if args.country else [key]
+    for key in dict.fromkeys(keys):
+        if flow == "DATAMAPPER":
+            country, indicator, frequency = key.split(".")
+            if frequency != "A" or "*" in key or "+" in key:
+                raise ValueError("DataMapper ожидает один ключ COUNTRY.INDICATOR.A на страну")
+            url = f"{DATAMAPPER}/{indicator}/{country}"
+            records = datamapper_records(session, url, country, indicator, start, args.until)
+        else:
+            url = f"{API}/{agency}/{flow}/{args.version or '+'}/{key}"
+            constraints = ([f"ge:{start.isoformat()}"] if start else [])
+            if args.until:
+                constraints.append(f"le:{args.until.isoformat()}")
+            params = {}
+            if constraints:
+                # The IMF's service expects ISO dates, including for annual and monthly series.
+                params["c[TIME_PERIOD]"] = "+".join(constraints)
+            if args.latest:
+                params["lastNObservations"] = args.latest
+            if params:
+                url += "?" + requests.compat.urlencode(params)
+            records = api_records(session, url, dimensions)
+        yield from filtered_observations(records, dimensions, flow, url, args, start)
 
-    # raw уже содержит (date_iso, series_key, value)
-    print(f" Новых строк: {len(raw)}")
-    save_rows(table_name, raw)
 
-#  11. ТОЧКА ВХОДА 
-def main():
-    if args.table_name not in DATASETS:
-        print(f" Неизвестная таблица '{args.table_name}'. Допустимые:")
-        for name in DATASETS:
-            print(f"  - {name}")
-        sys.exit(1)
+def filtered_observations(records, dimensions, flow, source, args, start):
+    if args.from_file and args.country:
+        records = (row for row in records if row.get("COUNTRY") in args.country)
+    currency_filter = flow == "IRFCL" and IRFCL_USD_EUR_ONLY and not args.all_currencies
+    for row in observations(records, dimensions, flow, source, args.vintage or "", currency_filter):
+        if (start is None or row[0] >= start) and (args.until is None or row[0] <= args.until):
+            yield row
 
-    print(f" IMF Parser")
-    print(f"   База: {args.host}:{args.port}/{args.database}")
-    print(f"   Таблица: {args.table_name} → {DATASETS[args.table_name]['description']}")
-    print("=" * 80)
 
-    process(args.table_name)
+def run(argv=None):
+    load_dotenv()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("table_name", choices=DATASETS)
+    for name, env in (("host", "DB_HOST"), ("port", "DB_PORT"), ("user", "DB_USER"),
+                      ("password", "DB_PASSWORD"), ("database", "DB_NAME")):
+        parser.add_argument(name, nargs="?", default=os.getenv(env, "3306" if name == "port" else None))
+    parser.add_argument("--country", action="append", default=[], type=str.upper, help="Код страны, можно повторять")
+    parser.add_argument("--key", help="Полный позиционный ключ SDMX")
+    parser.add_argument("--since", type=date.fromisoformat)
+    parser.add_argument("--until", type=date.fromisoformat)
+    parser.add_argument("--version", help="Версия SDMX dataflow")
+    parser.add_argument("--latest", type=int, help="Не более N наблюдений на ряд")
+    parser.add_argument("--from-file", type=Path, help="Локальный официальный CSV/TSV или WEO XLSX")
+    parser.add_argument("--sheet", default="Countries", help="Лист WEO XLSX")
+    parser.add_argument("--vintage", help="Метка выпуска WEO YYYY-MM для именных снимков")
+    parser.add_argument("--all-currencies", action="store_true", help="Отключить фильтр USD/EUR для IRFCL")
+    parser.add_argument("--dry-run", action="store_true", help="Проверить получение и парсинг без MySQL")
+    args = parser.parse_args(argv)
+    if args.since and args.until and args.since > args.until:
+        parser.error("--since позже --until")
+    if any(not re.fullmatch(r"[A-Z0-9_-]+", code) for code in args.country):
+        parser.error("Неверный код --country")
+    if args.version and not re.fullmatch(r"\d+(?:\.\d+){1,2}", args.version):
+        parser.error("Неверная версия dataflow")
+    if args.latest is not None and args.latest < 1:
+        parser.error("--latest должен быть положительным")
+    if args.from_file and (args.key or args.latest or args.version):
+        parser.error("--from-file несовместим с --key, --latest и --version")
+    if args.vintage and (args.table_name != "sasha_imf_weo" or not re.fullmatch(r"\d{4}-(?:04|10)", args.vintage)
+                         or not (args.from_file or args.version)):
+        parser.error("--vintage применяется к WEO в формате YYYY-04 или YYYY-10 с --from-file или --version")
+    if not args.dry_run and not all((args.host, args.user, args.database)):
+        parser.error("Укажите DB_HOST, DB_USER и DB_NAME или используйте --dry-run")
 
-    print("=" * 80)
-    print(" ГОТОВО")
+    with make_session() as session:
+        rows = query_records(args, session)
+        first = next(rows, None)
+        if first is None:
+            print("Данные источника не содержат наблюдений по выбранным параметрам.")
+            return
+        rows = chain([first], rows)
+        if args.dry_run:
+            print(f"Пример: {first[1]} | {first[3]} | {first[2]}")
+            print(f"Проверено наблюдений: {sum(1 for _ in rows)}")
+            return
+        table = "sasha_imf_weo_vintages" if args.vintage else args.table_name
+        with closing(mysql.connector.connect(host=args.host, port=int(args.port), user=args.user,
+                                             password=args.password, database=args.database)) as connection:
+            count = save_rows(connection, table, rows, bool(args.vintage))
+        print(f"{table}: обработано наблюдений {count}")
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     try:
-        main()
-    except SystemExit:
-        raise
-    except KeyboardInterrupt:
-        print("\n Прервано")
-        sys.exit(1)
-    except Exception as e:
-        print(f"\n Критическая ошибка: {e!r}")
-        send_error_trace(e)
+        run()
+    except Exception as exc:
+        traceback.print_exc()
+        handler = os.getenv("HANDLER", "https://server.brain-project.online").strip().rstrip("/")
+        if handler and "--dry-run" not in sys.argv:
+            try:
+                requests.post(f"{handler}/trace.php", data={
+                    "node": os.getenv("NODE_NAME", "IMF"),
+                    "script": "IMF.py",
+                    "logs": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                }, timeout=3).raise_for_status()
+            except requests.RequestException:
+                pass
         sys.exit(1)
