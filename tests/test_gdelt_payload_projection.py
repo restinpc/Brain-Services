@@ -128,6 +128,30 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
         self.assertNotIn(":cursor_time", sql)
         self.assertNotIn(":cursor_id", sql)
 
+    def test_provider_time_pages_keep_available_index_order(self):
+        for has_cursor in (False, True):
+            sql = gdelt._build_source_page_sql(
+                "sasha_gdelt_news", "provider='gdelt' AND available_at IS NOT NULL",
+                "available_at", has_cursor=has_cursor,
+            )
+            self.assertIn("FROM `sasha_gdelt_news` FORCE INDEX (idx_available)", sql)
+            # Only the access path changes; projection, snapshot bound and page
+            # ordering retain the existing causal dataset contract.
+            self.assertIn(gdelt.RAW_PAYLOAD_PROJECTION_SQL, sql)
+            self.assertIn("id <= :max_id", sql)
+            self.assertIn("ORDER BY _sort_at, id", sql)
+            self.assertIn("LIMIT :batch_size", sql)
+
+    def test_first_seen_expression_does_not_claim_available_index_order(self):
+        order = "GREATEST(TIMESTAMPADD(MICROSECOND, :lag_microseconds, available_at), loaded_at)"
+        sql = gdelt._build_source_page_sql(
+            "sasha_gdelt_news", "provider='gdelt' AND available_at IS NOT NULL AND loaded_at IS NOT NULL",
+            order, has_cursor=True,
+        )
+        self.assertNotIn("FORCE INDEX", sql)
+        self.assertIn(order + " AS _sort_at", sql)
+        self.assertIn(order + " > :cursor_time", sql)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -385,11 +385,14 @@ def _build_source_page_sql(source, conditions, order_expression, *, has_cursor):
             f"({order_expression} = :cursor_time AND id > :cursor_id))"
         )
     tick = chr(96)
+    # The parser maintains this index. Keep provider-time pages in index order:
+    # a PRIMARY range plan can otherwise filesort the selected JSON payloads.
+    index_hint = " FORCE INDEX (idx_available)" if order_expression == "available_at" else ""
     return f"""
         SELECT id, record_key, provider, record_type, publication_id, event_id,
                available_at, loaded_at, themes, v2_themes, v2_tone,
                {RAW_PAYLOAD_PROJECTION_SQL}, {order_expression} AS _sort_at
-        FROM {tick}{source}{tick}
+        FROM {tick}{source}{tick}{index_hint}
         WHERE {conditions} AND id <= :max_id{cursor}
         ORDER BY _sort_at, id
         LIMIT :batch_size
