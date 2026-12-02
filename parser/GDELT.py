@@ -153,12 +153,20 @@ EXTENDED_COLUMNS = {
 }
 GDELT_SOURCE_LOCK = "brain:sasha_gdelt_news:model100-snapshot-v1"
 GDELT_SOURCE_LOCK_TIMEOUT_SECONDS = 300
+RECENT_MAX_EXECUTION_TIME_MS = 1000
 
 DB_COLUMNS = ("record_key", "provider", "record_type", "publication_id", "event_id", "story_id",
            "headline", "full_text", "source", "source_url", "published_at", "observed_at",
            "updated_at", "event_date", "date_iso", "entities", "themes", "relationships", "raw_payload",
            *EXTENDED_COLUMNS)
 JSON_COLUMNS = {"entities", "themes", "relationships", "raw_payload", *GKG_FEATURE_COLUMNS}
+
+
+def db_phase_error(phase, started, exc):
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    errno = getattr(exc, "errno", None)
+    return RuntimeError(f"GDELT_DB_PHASE={phase} elapsed_ms={elapsed_ms} "
+                        f"cause={type(exc).__name__} mysql_errno={errno}")
 
 
 class NewsSink:
@@ -267,17 +275,43 @@ class NewsSink:
                         else row.get(c) for c in DB_COLUMNS)
                   for row in rows]
         acquired = False
+        lock_started = time.monotonic()
         with self.conn.cursor() as cur:
-            cur.execute("SELECT GET_LOCK(%s, %s)",
-                        (GDELT_SOURCE_LOCK, GDELT_SOURCE_LOCK_TIMEOUT_SECONDS))
-            result = cur.fetchone()
+            try:
+                if getattr(getattr(self, "args", None), "recent_hours", 0):
+                    # Preserve the 1s guard for normal SELECTs. The advisory
+                    # lock's existing bounded wait governs only GET_LOCK.
+                    cur.execute("SET SESSION MAX_EXECUTION_TIME=0")
+                    try:
+                        cur.execute("SELECT GET_LOCK(%s, %s)",
+                                    (GDELT_SOURCE_LOCK, GDELT_SOURCE_LOCK_TIMEOUT_SECONDS))
+                        result = cur.fetchone()
+                    finally:
+                        try:
+                            cur.execute(f"SET SESSION MAX_EXECUTION_TIME={RECENT_MAX_EXECUTION_TIME_MS}")
+                        except Exception:
+                            # Closing the connection also releases a GET_LOCK if
+                            # the reset failed after the lock had been acquired.
+                            self.conn.close()
+                            self.conn = None
+                            raise
+                else:
+                    cur.execute("SELECT GET_LOCK(%s, %s)",
+                                (GDELT_SOURCE_LOCK, GDELT_SOURCE_LOCK_TIMEOUT_SECONDS))
+                    result = cur.fetchone()
+            except Exception as exc:
+                raise db_phase_error("lock_acquire", lock_started, exc) from exc
             acquired = bool(result and result[0] == 1)
         if not acquired:
             raise RuntimeError("GDELT_SOURCE_SNAPSHOT_LOCK_TIMEOUT")
         try:
+            upsert_started = time.monotonic()
             with self.conn.cursor() as cur:
                 cur.executemany(sql, values)
             self.conn.commit()
+        except Exception as exc:
+            self.conn.rollback()
+            raise db_phase_error("upsert", upsert_started, exc) from exc
         except BaseException:
             self.conn.rollback()
             raise
@@ -628,6 +662,13 @@ def expand_registered_argument(argv):
     return argv
 
 
+def configure_recent_session(connection):
+    """Bound ordinary SELECTs and metadata waits for the recent lane."""
+    with connection.cursor() as cur:
+        cur.execute(f"SET SESSION MAX_EXECUTION_TIME={RECENT_MAX_EXECUTION_TIME_MS},"
+                    "lock_wait_timeout=2,innodb_lock_wait_timeout=2")
+
+
 def main():
     parser = argument_parser("GDELT 2.0 архив → MySQL")
     parser.add_argument("--streams", default="export,mentions,gkg", help="export,mentions,gkg или их подмножество")
@@ -679,8 +720,7 @@ def main():
     with NewsSink(args) as sink:
         print(f"GDELT: таблица {args.table_name}; период {args.start} — {args.end} UTC", flush=True)
         if args.recent_hours:
-            with sink.conn.cursor() as cur:
-                cur.execute("SET SESSION MAX_EXECUTION_TIME=1000,lock_wait_timeout=2,innodb_lock_wait_timeout=2")
+            configure_recent_session(sink.conn)
         process(args, sink)
 
 
