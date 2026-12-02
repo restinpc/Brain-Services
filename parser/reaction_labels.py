@@ -221,6 +221,25 @@ def cache_binance_archive(key,size):
     from shared.model100_h1_features import _atomic
     _atomic(pointer,canonical(meta).encode());return body,meta
 
+def select_binance_trade_csv(archive,key):
+    """Select the expected trade CSV, tolerating identical publisher duplicates."""
+    archive_name=key.rsplit('/',1)[-1]
+    if not archive_name.lower().endswith('.zip'):
+        raise ValueError('unexpected Binance archive key')
+    expected=archive_name[:-4]+'.csv'
+    csv_infos=[item for item in archive.infolist()
+               if not item.is_dir() and item.filename.lower().endswith('.csv')]
+    matches=[item for item in csv_infos if item.filename.rsplit('/',1)[-1]==expected]
+    if not matches or len(matches)!=len(csv_infos):
+        raise ValueError('archive must contain only the expected trade CSV')
+    identity={(item.file_size,item.CRC) for item in matches}
+    if len(identity)!=1:
+        raise ValueError('conflicting duplicate trade CSV entries')
+    # Prefer the publisher's root entry; otherwise accept one uniquely named
+    # nested copy. Stable ordering makes archives deterministic.
+    matches.sort(key=lambda item:(item.filename!=expected,item.filename))
+    return matches[0].filename
+
 def ingest_archive(db,key,size):
     source_key='BINANCE:'+key.rsplit('/',1)[-1]
     status,old=get_state(db,TABLE,source_key)
@@ -229,9 +248,8 @@ def ingest_archive(db,key,size):
     body,meta=cache_binance_archive(key,size);url=meta['url'];sha=meta['sha256'];path=meta['path']
     inserted=trades=0;buffer=[];previous_id=None;gaps=0;dates=[]
     with zipfile.ZipFile(io.BytesIO(body)) as z:
-        files=[n for n in z.namelist() if n.endswith('.csv')]
-        if len(files)!=1:raise ValueError('expected one trade CSV')
-        with z.open(files[0]) as stream:
+        trade_csv=select_binance_trade_csv(z,key)
+        with z.open(trade_csv) as stream:
             parsed=archive_trades(stream)
             for day,group in itertools.groupby(parsed,key=lambda r:r['t'].date()):
                 batch=list(group)

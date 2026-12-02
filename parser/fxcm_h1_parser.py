@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import shlex
+import socket
 import sys
 import time
 import urllib.error
@@ -78,6 +79,11 @@ def fetch_dukascopy_hour(hour_start: datetime):
             time.sleep(pause)
             last_error = exc
         except urllib.error.URLError as exc:
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+            last_error = exc
+        except (TimeoutError, socket.timeout) as exc:
             if attempt == 2:
                 raise
             time.sleep(2 ** attempt)
