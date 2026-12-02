@@ -65,14 +65,15 @@ def retain_publication_progress(path,state):
  for key in ('publication_done','publication_total'):
   if key in current:state[key]=current[key]
 
-def resume_empty_checkpoint(path,state,expected):
- """An explicitly resumed failed run may retry new inputs only before any result.
+def resume_empty_checkpoint(path,state,expected,*,isolated_namespace=False):
+ """An explicitly resumed failed run may retry changed inputs before verification.
 
- Preserve the previous zero-result checkpoint as an immutable receipt. Completed
- work always requires its original exact input/plan identity.
+ Preserve the previous checkpoint and published cache rows as immutable receipts.
+ A new input identity reuses only rows in the current values-cache namespace.
+ Verified work and changed task plans retain their original protection.
  """
  if not state or all(state.get(k)==expected[k] for k in ('identity','plan_hash')):return state
- if state.get('state')!='error' or state.get('done')!=0 or state.get('publication_done',0)!=0:
+ if state.get('state')!='error' or state.get('done')!=0 or state.get('plan_hash')!=expected['plan_hash'] or (state.get('publication_done',0)!=0 and not isolated_namespace):
   raise RuntimeError('INIT_CHECKPOINT_IDENTITY_CONFLICT')
  receipt=path.with_name(path.name+'.failed-'+digest(state)+'.json')
  if receipt.exists():
@@ -107,7 +108,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    p=await plan(cfg)
    if (await asyncio.to_thread(digest,p['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,p['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED')
    selected=[t for index,t in enumerate(p['tasks']) if index%4==cfg['node_index']]
-   state=resume_empty_checkpoint(path,state,expected)
+   state=resume_empty_checkpoint(path,state,expected,isolated_namespace=bool(p.get('cache_namespace')))
    done=int(state.get('done',0));assert 0<=done<=len(selected)
    state.update(state='running',identity=expected['identity'],plan_hash=expected['plan_hash'],total=len(selected),done=done,error=None,updated_at=time.time())
    atomic(path,state)
@@ -269,7 +270,7 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
    import socket
    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as route:
     route.connect((s.engine_super.url.host,int(s.engine_super.url.port or 3306)));worker_host=route.getsockname()[0]
-   return {'worker_host':worker_host,'identity':identity,'tasks':todo,'summary':{'loaded_rows':len(s.dataset),'source_rows':expected,'custom_dataset':extra,'weights':len(s.weight_codes),'date_from':str(start),'date_to':str(end),'tasks':len(todo)}}
+   return {'worker_host':worker_host,'identity':identity,'tasks':todo,'cache_namespace':s.snapshot_cache_revision if not s.CACHE_LEGACY_COMPATIBLE else None,'summary':{'loaded_rows':len(s.dataset),'source_rows':expected,'custom_dataset':extra,'weights':len(s.weight_codes),'date_from':str(start),'date_to':str(end),'tasks':len(todo)}}
  async def compute(task):
   from cache_helper import _rj_encode,_rj_decode
   response=await values(**task)

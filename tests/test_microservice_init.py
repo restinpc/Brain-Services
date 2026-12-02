@@ -96,10 +96,19 @@ class PublicationProgressTests(unittest.TestCase):
    impl.atomic(p,dict(state,publication_done=17,publication_total=100))
    impl.retain_publication_progress(p,state)
    self.assertEqual(state['publication_done'],17);self.assertEqual(state['publication_total'],100)
-   with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
-    impl.resume_empty_checkpoint(p,dict(state,state='error'),{'identity':'new','plan_hash':'p'})
+   self.assertEqual(impl.resume_empty_checkpoint(p,dict(state,state='error'),{'identity':'new','plan_hash':'p'},isolated_namespace=True),{})
+   receipt=list(pathlib.Path(d).glob('cache.json.failed-*.json'))
+   self.assertEqual(len(receipt),1)
+   self.assertEqual(json.loads(receipt[0].read_text())['publication_done'],17)
+   self.assertEqual(json.loads(p.read_text())['publication_done'],17)
  def test_other_identity_counters_are_not_adopted(self):
   with tempfile.TemporaryDirectory() as d:
    p=pathlib.Path(d)/'cache.json';state={'identity':'i','plan_hash':'p','done':0}
    impl.atomic(p,{'identity':'other','plan_hash':'p','publication_done':99})
    impl.retain_publication_progress(p,state);self.assertNotIn('publication_done',state)
+
+class ChangedTaskPlanProtectionTests(unittest.TestCase):
+ def test_partial_publication_cannot_change_task_plan(self):
+  state={'state':'error','done':0,'publication_done':17,'identity':'old','plan_hash':'old-plan'}
+  with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
+   impl.resume_empty_checkpoint(pathlib.Path('/unused'),state,{'identity':'new','plan_hash':'new-plan'})
