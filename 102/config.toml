@@ -65,10 +65,14 @@ enabled = false
 [runtime]
 model_compute_concurrency = 1
 
+[init]
+# Full-history sparse EML measured 270s on B1; allow cold JIT/slower compute nodes.
+compute_read_timeout_seconds = 900
+
 [eml]
 # true — обучать EML; false — выдавать исходные факторы MQL без обучения EML.
 enabled = true
-backend = "numba"
+backend = "sparse_numba"
 # Full history up to each causal checkpoint; 0 means no rolling window.
 training_bars = 0
 # Causal refit daily on H1 and at each D1 opening. Set H1 to 1 for per-bar research.
@@ -78,11 +82,14 @@ retrain_every_d1_bars = 1
 max_iterations = 4
 step = 0.125
 target_precision = 0.95
-max_active = 4096
+# Finite capacity above the observed full candidate universe (129349), no pruning.
+max_active = 262144
 # Resource ceiling only; unchanged solver, history and active-neuron guard.
 max_memory_mib = 8192
 state_cache_size = 6
 state_cache_mib = 128
+state_cache_directory = '/var/cache/brain-eml/{mode}/service-102'
+state_cache_min_free_mib = 8192
 
 [model]
 # Explicit research assumption, NOT evidence of actual point-in-time availability.

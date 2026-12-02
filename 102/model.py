@@ -11,6 +11,7 @@ except ImportError:
     import tomli as tomllib
 import numpy as np
 from brain_eml import train, transform, eml_enabled
+from brain_eml.checkpoints import CausalFingerprint, StateCheckpoints
 from mql_features import FeatureIndex
 
 SERVICE_ID=102
@@ -46,7 +47,7 @@ SETTINGS={**CFG['model'], **CFG.get('eml', {})}
 SHIFT_WINDOW=int(CFG['cache']['shift_window'])
 # Includes actual source code and configuration, not just a human release name.
 _shared=Path(__file__).parent.parent/'shared'/'brain_eml'
-_version_files=[CFG_PATH,Path(__file__),Path(__file__).with_name('mql_features.py'),_shared/'engine.py',_shared/'config.py',_shared/'__init__.py']
+_version_files=[CFG_PATH,Path(__file__),Path(__file__).with_name('mql_features.py'),_shared/'engine.py',_shared/'storage.py',_shared/'checkpoints.py',_shared/'config.py',_shared/'__init__.py']
 MODEL_CACHE_VERSION='mql-eml-102-rc2-'+hashlib.sha256(b''.join(p.read_bytes() for p in _version_files)).hexdigest()[:20]
 _LOCK=threading.RLock()
 _FEATURES=None
@@ -63,7 +64,9 @@ def _get_index(dataset):
     if _FEATURES is None or _FEATURES.source is not dataset:
         # Framework snapshot updates publish a new list under their write lease.
         _FEATURES=FeatureIndex(dataset,availability=SETTINGS['availability'],lag_seconds=int(SETTINGS['event_lag_seconds']),shift_window=SHIFT_WINDOW,min_repeats=int(SETTINGS['min_repeats']))
-        _STATES.clear()
+        _FEATURES.fingerprint=CausalFingerprint(_FEATURES.events)
+        # State keys include causal feature identity; future-only appends and
+        # identical source reloads may reuse the same completed checkpoint.
     return _FEATURES
 
 def _rate_arrays(di):
@@ -86,14 +89,18 @@ def _state_at(anchor,unit,ts,op,cl,features,mode,direction,p):
         raise ValueError('EML_BAD_OHLC: nonpositive/nonfinite historical price')
     # Never key a state by only its date: revisions of a training candle matter.
     digest=hashlib.sha256(dates.tobytes()+opens.tobytes()+closes.tobytes()).digest()
-    key=(anchor,unit,digest,mode,direction,p)
+    feature_revision=features.fingerprint.before(int(dates[-1]) if len(dates) else anchor-unit)
+    key=(MODEL_CACHE_VERSION,anchor,unit,digest.hex(),feature_revision,mode,direction,p)
     state=_STATES.get(key)
     if state is not None:
         _STATES.move_to_end(key); return state
-    raw=[features.features(int(t),unit) for t in dates]
-    # Percentage-point price movement, not PnL or count of correct candles.
-    y=(closes-opens)/opens*100.
-    state=train(raw,y,mode=mode,reverse=bool(direction),param=p,max_active=int(SETTINGS['max_active']),max_memory_mib=int(SETTINGS['max_memory_mib']),iterations=int(SETTINGS['max_iterations']),step=float(SETTINGS['step']),target=float(SETTINGS['target_precision']),backend=str(SETTINGS['backend']))
+    def build():
+        raw=[features.features(int(t),unit) for t in dates]
+        # Percentage-point price movement, not PnL or count of correct candles.
+        y=(closes-opens)/opens*100.
+        return train(raw,y,mode=mode,reverse=bool(direction),param=p,max_active=int(SETTINGS['max_active']),max_memory_mib=int(SETTINGS['max_memory_mib']),iterations=int(SETTINGS['max_iterations']),step=float(SETTINGS['step']),target=float(SETTINGS['target_precision']),backend=str(SETTINGS['backend']))
+    checkpoints=StateCheckpoints.from_settings(SETTINGS)
+    state=checkpoints.get_or_build(key,build) if checkpoints is not None else build()
     budget=int(SETTINGS.get('state_cache_mib',128))*1024**2
     if state.W.nbytes+state.M.nbytes<=budget:
         _STATES[key]=state

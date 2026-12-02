@@ -4,6 +4,15 @@ from fastapi.testclient import TestClient
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'shared'))
 import service_init as impl
 
+class ComputeReadTimeoutTests(unittest.TestCase):
+ def test_existing_default_and_opt_in(self):
+  self.assertEqual(impl.compute_read_timeout({}),300.)
+  self.assertEqual(impl.compute_read_timeout({'init':{'compute_read_timeout_seconds':900}}),900.)
+ def test_invalid_budget_rejected(self):
+  for value in (True,0,-1,3601,'900',float('inf'),float('nan')):
+   with self.subTest(value=value),self.assertRaises(ValueError):
+    impl.compute_read_timeout({'init':{'compute_read_timeout_seconds':value}})
+
 class InitTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();impl.ROOT=pathlib.Path(self.tmp.name);self.run='a'*32;self.sid=9101

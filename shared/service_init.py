@@ -7,6 +7,13 @@ import asyncio,datetime,decimal,hashlib,json,os,pathlib,re,fcntl,time
 from fastapi import HTTPException,Request
 
 ROOT=pathlib.Path('/var/lib/brain-service-init')
+def compute_read_timeout(config):
+ """Finite per-service read budget; other HTTP and existing service defaults stay intact."""
+ value=config.get('init',{}).get('compute_read_timeout_seconds',300)
+ if type(value) not in (int,float) or not 1<=value<=3600:
+  raise ValueError('INIT_CONFIG: compute_read_timeout_seconds must be between 1 and 3600')
+ return float(value)
+
 def canonical(value):
  def encode(v):
   if isinstance(v,(datetime.datetime,datetime.date,datetime.time)):return v.isoformat()
@@ -304,7 +311,8 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
     state.update(progress,updated_at=time.time());atomic(path,state);last_report=time.monotonic()
    report_publication(True)
    from cache_helper import _rj_encode,_rj_decode
-   async with httpx.AsyncClient(timeout=300,trust_env=False) as client:
+   timeout=httpx.Timeout(300,read=compute_read_timeout(getattr(model_module,'CFG',{})))
+   async with httpx.AsyncClient(timeout=timeout,trust_env=False) as client:
     async def publish_node(node_index):
      host=addresses[cfg['nodes'][node_index]]
      if ':' in host:host='['+host+']'

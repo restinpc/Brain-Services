@@ -68,7 +68,8 @@ class Publication(unittest.IsolatedAsyncioTestCase):
         env = dict(s=self.state, ROOT=self.root, peer_reports=peers, cache_read=cache_read,
                    values_params=lambda p: p, cache_hash=cache_helper.cache_hash,
                    asyncio=asyncio, datetime=datetime, time=time, json=json,
-                   atomic=impl.atomic, digest=impl.digest, text=text)
+                   atomic=impl.atomic, digest=impl.digest, text=text,
+                   compute_read_timeout=impl.compute_read_timeout, model_module=SimpleNamespace(CFG={}))
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<publication>', 'exec'), env)
         self.prepare = env['prepare_cache']
         self.client_patch = patch('httpx.AsyncClient', side_effect=lambda **kwargs: Client())
