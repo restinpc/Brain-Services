@@ -216,18 +216,23 @@ METADATA_COLUMNS = {
 def ensure_table(cursor, table, historical=False):
     metadata = ", ".join(f"{name} {definition}" for name, definition in METADATA_COLUMNS.items())
     unique = "date_iso, series_key, vintage" if historical else "date_iso, series_key"
-    cursor.execute(f"""
-        CREATE TABLE IF NOT EXISTS {table} (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            date_iso DATE NOT NULL, series_key VARCHAR(255) NOT NULL, value DOUBLE,
-            loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            {metadata},
-            UNIQUE KEY uq_date_series ({unique}),
-            INDEX idx_date (date_iso), INDEX idx_series (series_key)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    """)
+    cursor.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE='BASE TABLE' LIMIT 1", (table,))
+    if cursor.fetchone() is None:
+        cursor.execute("SET SESSION lock_wait_timeout=1")
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS {table} (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                date_iso DATE NOT NULL, series_key VARCHAR(255) NOT NULL, value DOUBLE,
+                loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                {metadata},
+                UNIQUE KEY uq_date_series ({unique}),
+                INDEX idx_date (date_iso), INDEX idx_series (series_key)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
     cursor.execute(f"SHOW COLUMNS FROM {table}")
     existing = {row[0] for row in cursor.fetchall()}
+    if METADATA_COLUMNS.keys() - existing:
+        cursor.execute("SET SESSION lock_wait_timeout=1")
     for name in METADATA_COLUMNS.keys() - existing:
         cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {METADATA_COLUMNS[name]}")
 
@@ -354,6 +359,16 @@ def run(argv=None):
         parser.error("--vintage применяется к WEO в формате YYYY-04 или YYYY-10 с --from-file или --version")
     if not args.dry_run and not all((args.host, args.user, args.database)):
         parser.error("Укажите DB_HOST, DB_USER и DB_NAME или используйте --dry-run")
+
+    # Prepare the registered target before contacting providers. A source outage
+    # must not leave the registration unable to bootstrap its own schema.
+    if not args.dry_run:
+        table = "sasha_imf_weo_vintages" if args.vintage else args.table_name
+        with closing(mysql.connector.connect(host=args.host, port=int(args.port), user=args.user,
+                                             password=args.password, database=args.database)) as connection:
+            with closing(connection.cursor()) as cursor:
+                ensure_table(cursor, table, bool(args.vintage))
+            connection.commit()
 
     with make_session() as session:
         rows = query_records(args, session)

@@ -295,6 +295,10 @@ def compact(value):
 
 
 def table_sql(cursor, table):
+    cursor.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE='BASE TABLE' LIMIT 1", (table,))
+    if cursor.fetchone() is not None:
+        return
+    cursor.execute("SET SESSION lock_wait_timeout=1")
     cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS {table} (
             archive_id CHAR(64) NOT NULL DEFAULT '',
@@ -353,6 +357,13 @@ def run(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="Разобрать источник без MySQL")
     args = parser.parse_args(argv)
     table = args.table_name
+    if not args.dry_run:
+        if not all((args.host, args.user, args.database)):
+            parser.error("Укажите DB_HOST, DB_USER и DB_NAME или используйте --dry-run")
+        with closing(connect_db(args)) as connection:
+            with closing(connection.cursor()) as cursor:
+                table_sql(cursor, table)
+            connection.commit()
     if table == "sasha_sec_companyfacts" and not args.cik:
         parser.error("Для sasha_sec_companyfacts укажите --cik")
     if any(not re.fullmatch(r"[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+", tag) for tag in args.tag):

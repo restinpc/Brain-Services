@@ -149,6 +149,10 @@ DATASETS = {
 
 # ── СОЗДАНИЕ ТАБЛИЦЫ (с полным текстом и ключами) ────────────────────────────
 def ensure_table(c, table_name: str):
+    c.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE='BASE TABLE' LIMIT 1", (table_name,))
+    if c.fetchone() is not None:
+        return
+    c.execute("SET SESSION lock_wait_timeout=1")
     unique = "cik, accession_number" if table_name == "sasha_sec_company_filings" else "accession_number"
     c.execute(f"""
         CREATE TABLE IF NOT EXISTS `{table_name}` (
@@ -471,6 +475,11 @@ def main(argv=None):
     parser.add_argument("--documents-dir", type=Path, help="Сохранить оригинальные файлы, включая PDF и XML")
     parser.add_argument("--dry-run", action="store_true", help="Проверить метаданные без записи в MySQL")
     args = parser.parse_args(argv)
+    if not args.dry_run:
+        with closing(connect_db(args)) as connection:
+            with closing(connection.cursor()) as cursor:
+                ensure_table(cursor, args.table_name)
+            connection.commit()
     if (args.table_name == "sasha_sec_company_filings") != bool(args.cik):
         parser.error("--cik обязателен для sasha_sec_company_filings и применяется только к этой таблице")
     if args.metadata_only and (args.attachments or args.documents_dir):
