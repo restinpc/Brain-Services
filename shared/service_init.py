@@ -1,9 +1,10 @@
 """Opt-in Init contract; uses the service's existing values/cache implementation.
 
-No training, clearing, DDL, service restarts or dataset mutation in this module.
+No model training, clearing, service restarts or source dataset mutation.
+Only the existing values-cache and canonical Init metadata need table creation.
 The root AdminShell worker authorizes a run through a private local request file.
 """
-import asyncio,datetime,decimal,hashlib,json,os,pathlib,re,fcntl,time
+import asyncio,datetime,decimal,hashlib,json,os,pathlib,re,fcntl,time,zlib
 from fastapi import HTTPException,Request
 
 ROOT=pathlib.Path('/var/lib/brain-service-init')
@@ -24,6 +25,107 @@ def canonical(value):
   raise TypeError(type(v).__name__)
  return json.dumps(value,default=encode,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False)
 def digest(value):return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+async def canonical_plan(engine,service_id,cfg,prepared=None,cached=None):
+ """B1 publishes one immutable, paged run manifest through the existing SUPER DB.
+
+ Children only SELECT this metadata; it contains task/cache keys, not source
+ datasets or credentials. The current header is committed after all pages.
+ Previous attempts remain immutable when an explicitly resumed run gets new jobs.
+ """
+ from sqlalchemy import text
+ writer=cfg['node_index']==0
+ if prepared is not None and not writer:raise PermissionError('INIT_PLAN_B1_ONLY')
+ scope={'service_id':service_id,'run':cfg['run']}
+ table='brain_service_init_manifest'
+ if prepared is not None:
+  async with engine.begin() as conn:
+   budget=(await conn.execute(text('SELECT @@session.lock_wait_timeout'))).scalar_one()
+   try:
+    await conn.execute(text('SET SESSION lock_wait_timeout=1'))
+    await conn.execute(text('CREATE TABLE IF NOT EXISTS '+table+' ('
+     'service_id INT NOT NULL,run CHAR(32) CHARACTER SET ascii NOT NULL,'
+     'manifest CHAR(64) CHARACTER SET ascii NOT NULL,part INT NOT NULL,'
+     'sha256 CHAR(64) CHARACTER SET ascii NOT NULL,payload MEDIUMBLOB NOT NULL,'
+     'PRIMARY KEY(service_id,run,manifest,part)) ENGINE=InnoDB'))
+   finally:await conn.execute(text('SET SESSION lock_wait_timeout='+str(int(budget))))
+ async def read(conn,manifest,part,current=False):
+  row=(await conn.execute(text('SELECT sha256,payload FROM '+table+
+   ' WHERE service_id=:service_id AND run=:run AND manifest=:manifest AND part=:part'+(' FOR UPDATE' if current else '')),
+   dict(scope,manifest=manifest,part=part))).fetchone()
+  if row is None:return None
+  decoder=zlib.decompressobj();raw=decoder.decompress(bytes(row[1]),1024*1024+1)
+  if not decoder.eof or decoder.unused_data:raise RuntimeError('INIT_MANIFEST_ENCODING_INVALID')
+  if len(raw)>1024*1024 or hashlib.sha256(raw).hexdigest()!=row[0]:raise RuntimeError('INIT_MANIFEST_CHECKSUM_INVALID')
+  return json.loads(raw)
+ try:
+  async with engine.connect() as conn:header=await read(conn,'0'*64,-1)
+ except Exception as exc:
+  if prepared is None and getattr(getattr(exc,'orig',None),'args',())[0:1]==(1146,):
+   raise HTTPException(503,'Waiting for B1 canonical Init plan') from exc
+  raise
+ binding={'service_id':service_id,'run':cfg['run'],'config_sha':cfg['config_sha'],'jobs':cfg['jobs']}
+ previous_header=header
+ if header is not None and any(header.get(k)!=v for k,v in binding.items()):
+  if prepared is None:raise HTTPException(503,'Waiting for B1 canonical Init plan')
+  header=None
+ if prepared is not None:
+  if len(prepared.get('cache_locators',[]))!=len(prepared['tasks']):raise RuntimeError('INIT_CACHE_LOCATORS_INCOMPLETE')
+  identity=digest(prepared['identity']);plan_hash=digest(prepared['tasks'])
+  if header is not None:
+   if header['identity_sha256']!=identity or header['plan_hash']!=plan_hash or header['locators_sha256']!=digest(prepared['cache_locators']):raise RuntimeError('INIT_CANONICAL_PLAN_CHANGED')
+   prepared['_manifest_id']=header['manifest']
+   return prepared
+  pages=[]
+  for index in range(0,len(prepared['tasks']),256):
+   raw=canonical({'tasks':prepared['tasks'][index:index+256],
+    'cache_locators':prepared['cache_locators'][index:index+256]}).encode()
+   if len(raw)>1024*1024:raise RuntimeError('INIT_MANIFEST_PAGE_TOO_LARGE')
+   pages.append((hashlib.sha256(raw).hexdigest(),zlib.compress(raw)))
+  header=dict(binding,version=2,identity=prepared['identity'],identity_sha256=identity,
+   plan_hash=plan_hash,total=len(prepared['tasks']),summary=prepared['summary'],
+   locators_sha256=digest(prepared['cache_locators']),
+   cache_namespace=prepared.get('cache_namespace'),worker_host=prepared.get('worker_host'),
+   page_hashes=[p[0] for p in pages])
+  manifest=digest(header);header['manifest']=manifest
+  raw_header=canonical(header).encode()
+  if len(raw_header)>1024*1024:raise RuntimeError('INIT_MANIFEST_HEADER_TOO_LARGE')
+  async with engine.begin() as conn:
+   for part,(checksum,payload) in enumerate(pages):
+    await conn.execute(text('INSERT IGNORE INTO '+table+' VALUES '
+     '(:service_id,:run,:manifest,:part,:sha256,:payload)'),
+     dict(scope,manifest=manifest,part=part,sha256=checksum,payload=payload))
+    page=await read(conn,manifest,part)
+    if page is None or digest(page)!=checksum:raise RuntimeError('INIT_MANIFEST_PAGE_WRITE_MISMATCH')
+   params=dict(scope,manifest='0'*64,sha256=hashlib.sha256(raw_header).hexdigest(),payload=zlib.compress(raw_header))
+   if previous_header is None:
+    await conn.execute(text('INSERT IGNORE INTO '+table+' VALUES '
+     '(:service_id,:run,:manifest,-1,:sha256,:payload)'),params)
+   else:
+    params['previous']=digest(previous_header)
+    await conn.execute(text('UPDATE '+table+' SET sha256=:sha256,payload=:payload '
+     'WHERE service_id=:service_id AND run=:run AND manifest=:manifest AND part=-1 AND sha256=:previous'),params)
+   # Claim/readback also protects independent HTTP workers, not just coroutines.
+   published=await read(conn,'0'*64,-1,current=True)
+   if published is None or digest(published)!=params['sha256']:raise RuntimeError('INIT_CANONICAL_PLAN_CHANGED')
+  prepared['_manifest_id']=manifest
+  return prepared
+ if header is None:raise HTTPException(503,'Waiting for B1 canonical Init plan')
+ if header.get('version')!=2:raise RuntimeError('INIT_MANIFEST_VERSION_INVALID')
+ manifest=header['manifest'];proof=dict(header);proof.pop('manifest')
+ if digest(proof)!=manifest:raise RuntimeError('INIT_MANIFEST_IDENTITY_INVALID')
+ if cached is not None and cached.get('_manifest_id')==manifest:return cached
+ tasks=[];locators=[]
+ async with engine.connect() as conn:
+  for part,checksum in enumerate(header['page_hashes']):
+   page=await read(conn,manifest,part)
+   if page is None or digest(page)!=checksum:raise RuntimeError('INIT_MANIFEST_PAGE_MISSING_OR_CHANGED')
+   if len(page['tasks'])!=len(page['cache_locators']):raise RuntimeError('INIT_CACHE_LOCATORS_INCOMPLETE')
+   tasks.extend(page['tasks']);locators.extend(page['cache_locators'])
+ if len(tasks)!=header['total'] or digest(tasks)!=header['plan_hash'] or digest(locators)!=header['locators_sha256'] or digest(header['identity'])!=header['identity_sha256']:
+  raise RuntimeError('INIT_MANIFEST_PLAN_INVALID')
+ return {'identity':header['identity'],'tasks':tasks,'cache_locators':locators,'_manifest_id':manifest,
+  'summary':header['summary'],'cache_namespace':header['cache_namespace'],'worker_host':header['worker_host']}
 def cache_end(cfg, live_cutoff, fresh_lag_days):
  """Freeze this Init's eligible calendar range; subsequent new days are separate work."""
  end=min(datetime.datetime.fromisoformat(cfg['date_to']),live_cutoff)
@@ -32,6 +134,23 @@ def cache_end(cfg, live_cutoff, fresh_lag_days):
   day=(requested-datetime.timedelta(days=fresh_lag_days)).date()
   end=min(end,datetime.datetime.combine(day,datetime.time.max))
  return end
+
+async def read_canonical_cache(task,central,local=None):
+ """Use B1's exact cache locator; copy and verify through the existing codec."""
+ from cache_helper import _cache_get,_cache_set,cache_hash
+ loc=task['_init_locator'];params=loc['params'];table=loc['table'];url=loc['service_url']
+ if not re.fullmatch('[A-Za-z0-9_]{1,64}',table) or cache_hash(params)!=loc['params_hash']:
+  raise RuntimeError('INIT_CACHE_LOCATOR_INVALID')
+ date=datetime.datetime.fromisoformat(task['date'])
+ args=(url,task['pair'],task['day'],date,loc['params_hash'])
+ result=await _cache_get(central,*args,table)
+ if result is None or local is None:return result
+ copied=await _cache_get(local,*args,table)
+ if copied is None:
+  await _cache_set(local,url,task['pair'],task['day'],date,params,loc['params_hash'],result,table)
+  copied=await _cache_get(local,*args,table)
+ if digest(copied)!=digest(result):raise RuntimeError('INIT_CHILD_CACHE_COPY_MISMATCH')
+ return copied
 def atomic(path,value):
  tmp=path.with_name(path.name+'.'+str(os.getpid())+'.tmp')
  try:
@@ -87,17 +206,31 @@ def resume_empty_checkpoint(path,state,expected,*,isolated_namespace=False,owned
  else:atomic(receipt,state)
  return {}
 
-def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
+def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None,*,plan_engine=None):
  """plan(cfg) -> {identity,tasks}; tasks contain exact existing /values kwargs.
 
  identity must prove loaded dataset completeness and include all semantic inputs.
  Only B1 generates cache; registered nodes partition SELECT-only verification.
  """
  tasks=set()
+ frozen={}
+ async def run_plan(cfg):
+  if plan_engine is None:
+   if cfg['node_index']!=0:raise RuntimeError('INIT_CANONICAL_STORAGE_REQUIRED')
+   return await plan(cfg) # Legacy writer adapters; children never build a local plan.
+  key=(cfg['run'],tuple(cfg['jobs']))
+  prepared=await plan(cfg) if cfg['node_index']==0 else None
+  p=await canonical_plan(plan_engine,service_id,cfg,prepared,cached=frozen.get(key))
+  frozen[key]=p
+  return p
+ async def read_task(p,index):
+  task=p['tasks'][index]
+  if 'cache_locators' in p:task=dict(task,_init_locator=p['cache_locators'][index])
+  return await cache_read(task)
  @app.get('/brain_init/manifest')
  async def manifest(run:str,request:Request):
   directory,cfg=authorize(service_id,run,request)
-  p=await plan(cfg)
+  p=await run_plan(cfg)
   identity=await asyncio.to_thread(digest,p['identity']);task_hash=await asyncio.to_thread(digest,p['tasks'])
   return {'status':'ok','contract':1,'service_id':service_id,'identity':identity,'plan_hash':task_hash,'total':len(p['tasks']),'dataset':p['summary']}
 
@@ -105,15 +238,16 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
  async def dependency(run:str,parent:int,request:Request):
   directory,cfg=authorize(parent,run,request)
   if service_id not in cfg.get('children',[]):raise HTTPException(403,'Not an authorized Init dependency')
-  p=await plan(cfg)
+  p=await run_plan(cfg)
   return {'status':'ok','service_id':service_id,'identity':(await asyncio.to_thread(digest,p['identity'])),'dataset':p['summary']}
 
  async def fill(directory,cfg,expected,lock):
   path=directory/'cache.json';state=json.loads(path.read_text()) if path.exists() else {}
   try:
-   p=await plan(cfg)
+   p=await run_plan(cfg)
    if (await asyncio.to_thread(digest,p['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,p['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED')
-   selected=[t for index,t in enumerate(p['tasks']) if index%4==cfg['node_index']]
+   selected_indices=[index for index in range(len(p['tasks'])) if index%4==cfg['node_index']]
+   selected=[p['tasks'][index] for index in selected_indices]
    state=resume_empty_checkpoint(path,state,expected,isolated_namespace=bool(p.get('cache_namespace')),owned_lock=True)
    reuse_completed_writer=False
    if prepare_cache is not None and cfg['node_index']==0 and state.get('state')=='done':
@@ -135,37 +269,34 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    if prepare_cache is None and cfg['node_index']==0:
     # Composite services use their existing values/cache implementation, on B1 only.
     for index,task in enumerate(p['tasks']):
-     stored=await cache_read(task)
+     stored=await read_task(p,index)
      if stored is not None:
       digest(stored)
       state.update(cache_role='writer-brain1',publication_done=index+1,publication_total=len(p['tasks']),updated_at=time.time());atomic(path,state)
       continue
      response=await compute(task)
      if not isinstance(response,dict) or response.get('status')!='ok':raise RuntimeError('INIT_VALUES_FAILED: '+str(response.get('error','invalid response'))[:200])
-     stored=await cache_read(task)
+     stored=await read_task(p,index)
      if stored is None or digest(stored)!=digest(response.get('payLoad')):raise RuntimeError('INIT_CACHE_READBACK_MISMATCH')
      state.update(cache_role='writer-brain1',publication_done=index+1,publication_total=len(p['tasks']),updated_at=time.time());atomic(path,state)
-   for task in selected[done:]:
-    # Child verification is SELECT-only. Never calculate a cache MISS here.
-    stored=await cache_read(task);deadline=time.monotonic()+3600;last_progress=(0,0)
+   for index in selected_indices[done:]:
+    # Read B1, save the exact payload locally, and verify; never calculate a MISS.
+    stored=await read_task(p,index)
     while stored is None and cfg['node_index']!=0:
      remote=await peers(cfg)
      writer=canonical_writer_report(remote,cfg)
      if writer.get('stage')=='ERROR':raise RuntimeError('Init cache publisher failed')
      # Sibling readers can fail independently. Their ERROR state must not
      # abort this verifier; only the configured B1 transport job owns writes.
-     # A slow writer is alive only when actual work advances, never merely
-     # because its heartbeat timestamp changes.
-     publisher=writer.get('cache') or {}
-     progress=(int(publisher.get('publication_done',0)),int((publisher.get('eml_prewarm') or {}).get('checkpoints_done',0)))
-     if progress>last_progress:deadline=time.monotonic()+3600;last_progress=progress
-     if time.monotonic()>deadline:raise RuntimeError('INIT_CANONICAL_CACHE_WAIT_TIMEOUT')
-     await asyncio.sleep(5);stored=await cache_read(task)
+     # Long native fits may publish no counters for hours. Waiting is not a
+     # failed calculation; the exact B1 transport still reports terminal errors.
+     state.update(state='waiting',wait_reason='B1_CACHE_PUBLICATION',updated_at=time.time());atomic(path,state)
+     await asyncio.sleep(5);stored=await read_task(p,index)
     if not isinstance(stored,dict):raise RuntimeError('INIT_CACHE_READBACK_MISSING')
     digest(stored)  # Reject invalid/nonfinite payloads on every verifier.
-    state.update(done=state['done']+1,updated_at=time.time());atomic(path,state)
+    state.update(state='running',done=state['done']+1,wait_reason=None,updated_at=time.time());atomic(path,state)
    # No READY against a dataset/config changed while cache was being computed.
-   after=await plan(cfg)
+   after=await run_plan(cfg)
    if (await asyncio.to_thread(digest,after['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,after['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED_DURING_CACHE')
    state.update(state='done',updated_at=time.time());atomic(path,state)
   except asyncio.CancelledError:
@@ -184,7 +315,6 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
   def report(stage,**fields):
    state.update(stage=stage,updated_at=time.time(),error=None,**fields);atomic(path,state)
   async def barrier(stage,expected,cache=False):
-   deadline=time.monotonic()+3600
    while True:
     remote=await peers(cfg);complete=0
     if len(remote)!=4:raise RuntimeError('INIT_EXPECTED_FOUR_NODES')
@@ -199,23 +329,27 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
      if node.get('identity') and node.get('stage') in ['DATASET_READY','CACHE','CACHE_VERIFIED','READY']:
       if not cache or node.get('stage') in ['CACHE_VERIFIED','READY']:complete+=1
     if complete==4:return
-    if time.monotonic()>deadline:raise RuntimeError('INIT_PEER_WAIT_TIMEOUT: '+stage)
+    report('CACHE_VERIFIED',**expected,wait_reason='CHILD_CACHE_VERIFY_PENDING' if cfg['node_index']==0 else 'PEER_CACHE_VERIFY_PENDING')
     await asyncio.sleep(5)
   try:
    report('DATASETS')
    deadline=time.monotonic()+3600
    while True:
     try:
-     p=await plan(cfg)
+     p=await run_plan(cfg)
      expected={'identity':(await asyncio.to_thread(digest,p['identity'])),'plan_hash':(await asyncio.to_thread(digest,p['tasks'])),'total':len(p['tasks'])}
      report('DATASET_READY',**expected,dataset=p['summary'],worker_host=p.get('worker_host'))
-     await barrier('DATASET_READY',expected)
+     # B1 may publish independently of unavailable children. Readers use this
+     # exact manifest rather than building competing local dataset identities.
      break
     except HTTPException as e:
-     if e.status_code!=503 or time.monotonic()>deadline:raise
+     if e.status_code!=503 or (cfg['node_index']==0 and time.monotonic()>deadline):raise
+     if cfg['node_index']!=0:
+      writer=canonical_writer_report(await peers(cfg),cfg)
+      if writer.get('stage')=='ERROR':raise RuntimeError('INIT_CANONICAL_CACHE_WRITER_FAILED: '+str(writer.get('error'))[:200])
      # No cache work has started. Let normal data synchronization converge,
      # then rebuild the manifest; cache-stage identity checks stay strict.
-     report('DATASETS',detail=str(e.detail));await asyncio.sleep(10)
+     report('DATASETS' if cfg['node_index']==0 else 'WAITING_CACHE',detail=str(e.detail));await asyncio.sleep(10)
    report('CACHE',**expected)
    cache_lock=open(directory/'cache.lock','a')
    fcntl.flock(cache_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -224,7 +358,7 @@ def install(app,service_id,plan,compute,cache_read,peers,prepare_cache=None):
    if saved.get('state')!='done' or saved.get('done')!=saved.get('total'):raise RuntimeError(saved.get('error') or 'INIT_CACHE_INCOMPLETE')
    report('CACHE_VERIFIED',**expected,cache=saved)
    await barrier('CACHE_VERIFIED',expected,True)
-   final=await plan(cfg)
+   final=await run_plan(cfg)
    if (await asyncio.to_thread(digest,final['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,final['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED_BEFORE_READY')
    report('READY',**expected,cache=saved)
   except asyncio.CancelledError:
@@ -369,13 +503,19 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
    import socket
    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as route:
     route.connect((s.engine_super.url.host,int(s.engine_super.url.port or 3306)));worker_host=route.getsockname()[0]
-   return {'worker_host':worker_host,'identity':identity,'tasks':todo,'cache_namespace':revision if not s.CACHE_LEGACY_COMPATIBLE else None,'summary':{'loaded_rows':len(s.dataset),'source_rows':expected,'custom_dataset':extra,'weights':len(s.weight_codes),'date_from':str(start),'date_to':str(end),'tasks':len(todo)}}
+   locators=[]
+   for task in todo:
+    slots={k:task[k] for k in ('type','var','param')}
+    params=(values_params(slots,asof=datetime.datetime.fromisoformat(task['date'])) if causal_prefix else values_params(slots))
+    locators.append({'params':params,'params_hash':cache_hash(params),'service_url':s.service_url,'table':s.cache_table})
+   return {'worker_host':worker_host,'identity':identity,'tasks':todo,'cache_locators':locators,'cache_namespace':revision if not s.CACHE_LEGACY_COMPATIBLE else None,'summary':{'loaded_rows':len(s.dataset),'source_rows':expected,'custom_dataset':extra,'weights':len(s.weight_codes),'date_from':str(start),'date_to':str(end),'tasks':len(todo)}}
  async def compute(task):
   from cache_helper import _rj_encode,_rj_decode
   response=await values(**task)
   if response.get('status')=='ok':response={**response,'payLoad':_rj_decode(_rj_encode(response['payLoad']))}
   return response
  async def cache_read(task):
+  if '_init_locator' in task:return await read_canonical_cache(task,s.engine_cache,None if s.cache_writer else s.engine_vlad)
   date=datetime.datetime.fromisoformat(task['date'])
   slots={k:task[k] for k in ['type','var','param']}
   params=(values_params(slots,asof=date) if getattr(s,'DATASET_SNAPSHOT_IDENTITY','strict')=='causal_prefix'
@@ -416,10 +556,12 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
     await asyncio.gather(owned_fill,return_exceptions=True)
     raise
   else:
+   from cache_helper import ensure_cache_table
+   await ensure_cache_table(s.engine_vlad,s.cache_table)
    state=json.loads(path.read_text()) if path.exists() else {}
    state.pop('publication_done',None);state.pop('publication_total',None)
    state.update(cache_role='reader-child',updated_at=time.time());atomic(path,state)
- install(app,s.SERVICE_ID,plan,compute,cache_read,lambda cfg:peer_reports(s.engine_super,cfg),prepare_cache if fill_worker is not None else None)
+ install(app,s.SERVICE_ID,plan,compute,cache_read,lambda cfg:peer_reports(s.engine_super,cfg),prepare_cache if fill_worker is not None else None,plan_engine=s.engine_cache)
 
 def install_complex(app,namespace):
  from sqlalchemy import text
@@ -467,14 +609,21 @@ def install_complex(app,namespace):
     history[str(pair)+'/'+str(day)]=rows
     for r in rows:
      for param in params:todo.append({'pair':pair,'day':day,'date':r['date'].strftime('%Y-%m-%d %H:%M:%S'),'params':canonical(param)})
-  return {'identity':{'service':sid,'config':cfg['config_sha'],'children':proofs,'parameters':combinations,'weights':dictionaries,'rates':digest(history)},'tasks':todo,'summary':{'children':proofs,'tasks':len(todo),'date_from':str(start),'date_to':str(end)}}
+  locators=[]
+  for task in todo:
+   params=json.loads(task['params'])
+   if 'monolith' in app.state.child_backends.values():params={**params,'__canonical_php_cache_v1':True}
+   locators.append({'params':params,'params_hash':cache_hash(params),'service_url':app.state.service_url,'table':'vlad_values_cache'})
+  return {'identity':{'service':sid,'config':cfg['config_sha'],'children':proofs,'parameters':combinations,'weights':dictionaries,'rates':digest(history)},'tasks':todo,'cache_locators':locators,'summary':{'children':proofs,'tasks':len(todo),'date_from':str(start),'date_to':str(end)}}
  async def compute(task):
   from cache_helper import _rj_encode,_rj_decode
   response=await namespace['get_values'](**task)
   if response.get('status')=='ok':response={**response,'payLoad':_rj_decode(_rj_encode(response['payLoad']))}
   return response
  async def cache_read(task):
+  if '_init_locator' in task:
+   return await read_canonical_cache(task,local,None if app.state.cache_writer else namespace['engine_vlad'])
   params=json.loads(task['params'])
   if 'monolith' in app.state.child_backends.values():params={**params,'__canonical_php_cache_v1':True}
   return await _cache_get(local,app.state.service_url,task['pair'],task['day'],datetime.datetime.fromisoformat(task['date']),cache_hash(params))
- install(app,sid,plan,compute,cache_read,lambda cfg:peer_reports(engine,cfg))
+ install(app,sid,plan,compute,cache_read,lambda cfg:peer_reports(engine,cfg),plan_engine=local)

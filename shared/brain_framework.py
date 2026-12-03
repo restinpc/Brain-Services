@@ -2495,6 +2495,7 @@ class _State:
         # switches a child back to the legacy proxy-only behaviour.
         self.compute_worker: bool | None = None
         self.compute_role: str = "unknown"
+        self.init_cache_client: bool = False
         self.cache_upstream_url: str = ""
         self.runtime_coordinator: _RuntimeCoordinator | None = None
         self.state_gate: _AsyncRWGate = _AsyncRWGate()
@@ -2704,6 +2705,10 @@ async def _detect_cache_role(s: _State) -> bool:
         compute_worker = bool(compute_override)
         compute_source = "COMPUTE_WORKER env"
 
+    s.init_cache_client = not is_writer and _env_bool_override("BRAIN_INIT_CACHE_CLIENT") is True
+    if s.init_cache_client:
+        compute_worker = False
+        compute_source = "B1-only Init cache client"
     s.compute_worker = compute_worker
     s.compute_role = "local-worker" if compute_worker else "proxy-only"
     s.cache_upstream_url = _build_cache_upstream_url(s.PORT)
@@ -2719,7 +2724,7 @@ async def _detect_cache_role(s: _State) -> bool:
 
 async def _proxy_values_to_brain1(
     s: _State, *, pair: int, day: int, date: str,
-    calc_type: int, calc_var: int, param: str,
+    calc_type: int, calc_var: int, param: str, include_response: bool = False,
 ) -> dict:
     """Получает cache MISS с Brain 1, не исполняя локальную model()."""
     if _requests is None:
@@ -2754,7 +2759,7 @@ async def _proxy_values_to_brain1(
         payload = data.get("payLoad")
         if payload is None:
             raise RuntimeError("Brain 1 response has no payLoad")
-        return payload
+        return data if include_response else payload
 
     coordinator = s.runtime_coordinator
     if coordinator is None:
@@ -4445,6 +4450,21 @@ def build_app(model_module) -> FastAPI:
     async def _preload():
         if s.cache_writer is None:
             await _detect_cache_role(s)
+        s.service_url = f"http://localhost:{s.PORT}"
+        s._cache_table = (
+            f"vlad_values_cache_svc{s.PORT}"
+            if s.CACHE_LEGACY_COMPATIBLE
+            else f"vlad_values_cache_svc{s.PORT}_fw216rc1"
+        )
+        if s.init_cache_client:
+            # Metadata for the public contracts is not a historical Init dataset.
+            # The canonical manifest and completed cache arrive from B1.
+            await _load_weight_codes(s)
+            await _load_ctx_index(s)
+            await _load_url_map(s)
+            log(" Init cache client ready; history and model preparation belong to B1",
+                s.NODE_NAME, force=True)
+            return
         log(" FULL DATA RELOAD", s.NODE_NAME, force=True)
         s.np_built = False
         s.weight_codes.clear()
@@ -4477,13 +4497,6 @@ def build_app(model_module) -> FastAPI:
         await _load_url_map(s)
         await _load_label_cache(s)
         _refresh_snapshot_cache_revision()
-
-        s.service_url  = f"http://localhost:{s.PORT}"
-        s._cache_table = (
-            f"vlad_values_cache_svc{s.PORT}"
-            if s.CACHE_LEGACY_COMPATIBLE
-            else f"vlad_values_cache_svc{s.PORT}_fw216rc1"
-        )
 
         if s.cache_writer:
             # Only the cache owner creates shared tables. Child workers are read/write
@@ -6575,15 +6588,16 @@ def build_app(model_module) -> FastAPI:
         except Exception as e:
             log(f" initial load: {e}", s.NODE_NAME, level="error", force=True)
         _write_capacity_file()
-        task = asyncio.create_task(_bg_reload())
+        task = None if s.init_cache_client else asyncio.create_task(_bg_reload())
         dynamic_task = (asyncio.create_task(_bg_dynamic_dataset())
-                        if s.dynamic_poller is not None or custom_snapshot is not None else None)
+                        if not s.init_cache_client and (s.dynamic_poller is not None or custom_snapshot is not None) else None)
         rate_task = (asyncio.create_task(_bg_dynamic_rates())
-                     if s.DYNAMIC_SYNC_ENABLED else None)
+                     if not s.init_cache_client and s.DYNAMIC_SYNC_ENABLED else None)
         aux_task = (asyncio.create_task(_bg_dynamic_aux())
-                    if s.DYNAMIC_SYNC_ENABLED else None)
+                    if not s.init_cache_client and s.DYNAMIC_SYNC_ENABLED else None)
         yield
-        task.cancel()
+        if task is not None:
+            task.cancel()
         if aux_task is not None:
             aux_task.cancel()
             try:
@@ -6655,8 +6669,10 @@ def build_app(model_module) -> FastAPI:
                 "np_built":           s.np_built,
                 "simple_rates":       len(s.simple_rates),
                 "cache_role":         s.cache_role,
+                "cache_writer":       s.cache_writer,
                 "compute_role":       s.compute_role,
                 "compute_worker":     bool(s.compute_worker),
+                "init_cache_client":  s.init_cache_client,
                 "cache_storage":      "SUPER_*",
                 "cache_table":        s.cache_table,
                 "cache_upstream":     s.cache_upstream_url if not s.compute_worker else None,
@@ -6890,6 +6906,14 @@ def build_app(model_module) -> FastAPI:
             if not s.compute_worker and _cache_hop:
                 return err_response(
                     "Central cache proxy loop detected: upstream service is not a compute worker"
+                )
+
+            if s.init_cache_client:
+                # No child snapshot revision, cutoff or model call is needed.
+                # Preserve B1's full response, including empty values and details.
+                return await _proxy_values_to_brain1(
+                    s, pair=pair, day=day, date=date, calc_type=type,
+                    calc_var=var, param=param, include_response=True,
                 )
 
             # Последние CACHE_FRESH_LAG_DAYS календарных дней намеренно живут

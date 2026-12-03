@@ -20,6 +20,7 @@ from common import (
     ok_response, err_response,
     resolve_workers,
     build_engines,
+    build_cache_engine,
 )
 from cache_helper import ensure_cache_table, cached_values
 
@@ -58,6 +59,7 @@ PAIR_POSTFIX = {
 }
 
 engine_vlad, engine_brain, engine_super = build_engines()
+engine_cache = build_cache_engine()
 
 log(f"MODE={MODE}", NODE_NAME, force=True)
 log(f"engines built via build_engines()", NODE_NAME)
@@ -478,6 +480,12 @@ async def _compute_composite(client: httpx.AsyncClient, pair, day, date, param_d
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.http_client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+    async with engine_vlad.connect() as conn:
+        local_id = (await conn.execute(text('SELECT @@server_id'))).scalar_one()
+    async with engine_cache.connect() as conn:
+        canonical_id = (await conn.execute(text('SELECT @@server_id'))).scalar_one()
+    app.state.cache_writer = local_id == canonical_id
+    app.state.init_cache_client = not app.state.cache_writer and os.getenv('BRAIN_INIT_CACHE_CLIENT') == '1'
 
     # 1. URL-ы дочерних Python-сервисов из brain_service.
     # PHP children use canonical B1 through the existing neuronet_cache.php endpoint.
@@ -544,7 +552,7 @@ async def lifespan(app: FastAPI):
         mid for mid in CHILD_MODEL_IDS
         if app.state.child_backends.get(mid) == "microservice" and not app.state.child_static[mid]
     ]
-    if nonstatic_ids:
+    if nonstatic_ids and not app.state.init_cache_client:
         results = await asyncio.gather(
             *[_fetch_weights_for_child(app.state.http_client, app.state, mid)
               for mid in nonstatic_ids],
@@ -566,6 +574,8 @@ async def lifespan(app: FastAPI):
         )).fetchone()
     app.state.service_url = row[0].rstrip("/") if row and row[0] else f"http://localhost:{PORT}"
     await ensure_cache_table(engine_vlad)
+    if app.state.cache_writer:
+        await ensure_cache_table(engine_cache)
     log(f"SERVICE_URL (self): {app.state.service_url}", NODE_NAME, force=True)
 
     yield
@@ -574,6 +584,7 @@ async def lifespan(app: FastAPI):
     await engine_vlad.dispose()
     await engine_brain.dispose()
     await engine_super.dispose()
+    await engine_cache.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -598,12 +609,17 @@ async def get_metadata():
         "child_backends": {str(mid): app.state.child_backends[mid] for mid in CHILD_MODEL_IDS},
         "static":         {str(mid): app.state.child_static[mid] for mid in CHILD_MODEL_IDS},
         "weights_cached": {str(mid): app.state.child_weights[mid] is not None for mid in CHILD_MODEL_IDS},
-        "metadata": {"child_models": CHILD_MODEL_IDS, "monolith_php_sh": MONOLITH_PHP_SH, "monolith_cache_script": MONOLITH_CACHE_SCRIPT},
+        "metadata": {"child_models": CHILD_MODEL_IDS, "monolith_php_sh": MONOLITH_PHP_SH, "monolith_cache_script": MONOLITH_CACHE_SCRIPT,
+                     "init_cache_client": app.state.init_cache_client, "cache_writer": app.state.cache_writer, "cache_storage": "SUPER_*"},
     }
 
 
 @app.get("/weights")
 async def get_weights(pair: int = Query(1), day: int = Query(1)):
+    if app.state.init_cache_client:
+        response = await app.state.http_client.get(f"http://{engine_super.url.host}:{PORT}/weights", params={'pair':pair,'day':day})
+        response.raise_for_status()
+        return response.json()
     client = app.state.http_client
     to_fetch = [
         mid for mid in CHILD_MODEL_IDS
@@ -636,6 +652,10 @@ async def get_weights(pair: int = Query(1), day: int = Query(1)):
 
 @app.get("/new_weights")
 async def new_weights(pair: int = Query(1), day: int = Query(1)):
+    if app.state.init_cache_client:
+        response = await app.state.http_client.get(f"http://{engine_super.url.host}:{PORT}/new_weights", params={'pair':pair,'day':day})
+        response.raise_for_status()
+        return response.json()
     try:
         results = await _fetch_all_weights(app.state.http_client, app.state, pair=pair, day=day)
         all_weights: list[str] = []
@@ -666,6 +686,11 @@ async def get_values(
     date:   str = Query(...),
     params: str = Query(...),
 ):
+    if app.state.init_cache_client:
+        response = await app.state.http_client.get(f"http://{engine_super.url.host}:{PORT}/values",
+            params={'pair':pair,'day':day,'date':date,'params':params})
+        response.raise_for_status()
+        return response.json()
     try:
         param_dict = json.loads(params)
     except Exception:
@@ -673,7 +698,7 @@ async def get_values(
 
     try:
         return await cached_values(
-            engine_vlad=engine_vlad,
+            engine_vlad=engine_cache,
             service_url  = app.state.service_url,
             pair         = pair,
             day          = day,
