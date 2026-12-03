@@ -82,16 +82,23 @@ async def canonical_plan(engine,service_id,cfg,prepared=None,cached=None):
     'cache_locators':prepared['cache_locators'][index:index+256]}).encode()
    if len(raw)>1024*1024:raise RuntimeError('INIT_MANIFEST_PAGE_TOO_LARGE')
    pages.append((hashlib.sha256(raw).hexdigest(),zlib.compress(raw)))
-  header=dict(binding,version=2,identity=prepared['identity'],identity_sha256=identity,
+  # Identity dictionaries (weights and canonical URL maps) can exceed one bounded
+  # metadata row too. Reuse the same immutable pages, preserving their exact JSON.
+  identity_text=canonical(prepared['identity']);identity_pages=[]
+  for index in range(0,len(identity_text),65536):
+   raw=canonical({'identity_fragment':identity_text[index:index+65536]}).encode()
+   if len(raw)>1024*1024:raise RuntimeError('INIT_MANIFEST_PAGE_TOO_LARGE')
+   identity_pages.append((hashlib.sha256(raw).hexdigest(),zlib.compress(raw)))
+  header=dict(binding,version=3,identity_sha256=identity,
    plan_hash=plan_hash,total=len(prepared['tasks']),summary=prepared['summary'],
    locators_sha256=digest(prepared['cache_locators']),
    cache_namespace=prepared.get('cache_namespace'),worker_host=prepared.get('worker_host'),
-   page_hashes=[p[0] for p in pages])
+   page_hashes=[p[0] for p in pages],identity_page_hashes=[p[0] for p in identity_pages])
   manifest=digest(header);header['manifest']=manifest
   raw_header=canonical(header).encode()
   if len(raw_header)>1024*1024:raise RuntimeError('INIT_MANIFEST_HEADER_TOO_LARGE')
   async with engine.begin() as conn:
-   for part,(checksum,payload) in enumerate(pages):
+   for part,(checksum,payload) in list(enumerate(pages))+[(-2-i,p) for i,p in enumerate(identity_pages)]:
     await conn.execute(text('INSERT IGNORE INTO '+table+' VALUES '
      '(:service_id,:run,:manifest,:part,:sha256,:payload)'),
      dict(scope,manifest=manifest,part=part,sha256=checksum,payload=payload))
@@ -111,20 +118,28 @@ async def canonical_plan(engine,service_id,cfg,prepared=None,cached=None):
   prepared['_manifest_id']=manifest
   return prepared
  if header is None:raise HTTPException(503,'Waiting for B1 canonical Init plan')
- if header.get('version')!=2:raise RuntimeError('INIT_MANIFEST_VERSION_INVALID')
+ if header.get('version') not in (2,3):raise RuntimeError('INIT_MANIFEST_VERSION_INVALID')
  manifest=header['manifest'];proof=dict(header);proof.pop('manifest')
  if digest(proof)!=manifest:raise RuntimeError('INIT_MANIFEST_IDENTITY_INVALID')
  if cached is not None and cached.get('_manifest_id')==manifest:return cached
- tasks=[];locators=[]
+ tasks=[];locators=[];identity_fragments=[]
  async with engine.connect() as conn:
+  if header['version']==3:
+   for index,checksum in enumerate(header['identity_page_hashes']):
+    page=await read(conn,manifest,-2-index)
+    if page is None or digest(page)!=checksum:raise RuntimeError('INIT_MANIFEST_IDENTITY_PAGE_MISSING_OR_CHANGED')
+    fragment=page.get('identity_fragment')
+    if set(page)!= {'identity_fragment'} or not isinstance(fragment,str) or len(fragment)>65536:raise RuntimeError('INIT_MANIFEST_IDENTITY_FRAGMENT_INVALID')
+    identity_fragments.append(fragment)
   for part,checksum in enumerate(header['page_hashes']):
    page=await read(conn,manifest,part)
    if page is None or digest(page)!=checksum:raise RuntimeError('INIT_MANIFEST_PAGE_MISSING_OR_CHANGED')
    if len(page['tasks'])!=len(page['cache_locators']):raise RuntimeError('INIT_CACHE_LOCATORS_INCOMPLETE')
    tasks.extend(page['tasks']);locators.extend(page['cache_locators'])
- if len(tasks)!=header['total'] or digest(tasks)!=header['plan_hash'] or digest(locators)!=header['locators_sha256'] or digest(header['identity'])!=header['identity_sha256']:
+ identity_value=json.loads(''.join(identity_fragments)) if header['version']==3 else header['identity']
+ if len(tasks)!=header['total'] or digest(tasks)!=header['plan_hash'] or digest(locators)!=header['locators_sha256'] or digest(identity_value)!=header['identity_sha256']:
   raise RuntimeError('INIT_MANIFEST_PLAN_INVALID')
- return {'identity':header['identity'],'tasks':tasks,'cache_locators':locators,'_manifest_id':manifest,
+ return {'identity':identity_value,'tasks':tasks,'cache_locators':locators,'_manifest_id':manifest,
   'summary':header['summary'],'cache_namespace':header['cache_namespace'],'worker_host':header['worker_host']}
 def cache_end(cfg, live_cutoff, fresh_lag_days):
  """Freeze this Init's eligible calendar range; subsequent new days are separate work."""
