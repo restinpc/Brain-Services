@@ -2,12 +2,15 @@
 import argparse
 import ast
 import io
+import hashlib
+import json
 import os
 import re
 import unittest
 from contextlib import closing, redirect_stderr
 from datetime import date
 from pathlib import Path
+from itertools import islice
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1] / 'parser'
@@ -79,6 +82,37 @@ def db_arguments(parser):
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_sec_existing_schema_read_ends_before_atomic_archive_transaction(self):
+        class TransactionCursor(Cursor):
+            def execute(self, query, params=None):
+                super().execute(query, params)
+                if query.startswith('SELECT '):
+                    connection.active = True
+
+            def executemany(self, query, rows):
+                self.queries.append(query)
+
+        class TransactionConnection(Connection):
+            active = False
+            def commit(self):
+                super().commit()
+                self.active = False
+
+            def start_transaction(self):
+                if self.active:
+                    raise RuntimeError('Transaction already in progress')
+                self.active = True
+
+        cursor = TransactionCursor(exists=True)
+        connection = TransactionConnection(cursor)
+        namespace = dict(closing=closing, hashlib=hashlib, json=json, islice=islice)
+        definitions('SEC_Data.py', ['table_sql', 'compact', 'store_rows'], namespace)
+        count = namespace['store_rows'](connection, 'fixture_table', iter([('key', None, 'fixture', {'value': 1})]), 'archive')
+        self.assertEqual(count, 1)
+        self.assertEqual(connection.commits, 2)
+        self.assertFalse(connection.active)
+        self.assertEqual(sum(q.startswith('DELETE FROM') for q in cursor.queries), 1)
+
     def namespace(self, cursor):
         connection = Connection(cursor)
         namespace = dict(argparse=argparse, os=os, re=re, date=date, Path=Path, closing=closing,
