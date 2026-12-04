@@ -21,6 +21,7 @@ import shlex
 import sys
 import tempfile
 import time
+import traceback
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -293,6 +294,10 @@ class NewsSink:
                 self.out.write(json_text(dict(row, loaded_at=utc_now())) + "\n")
             self.out.flush()
             return
+        if getattr(getattr(self, "args", None), "recent_hours", 0):
+            rows = self.append_recent_rows(rows)
+            if not rows:
+                return
         sql = (f"INSERT INTO `{self.table}` ({','.join('`'+c+'`' for c in DB_COLUMNS)}) "
                f"VALUES ({','.join(['%s'] * len(DB_COLUMNS))}) "
                "ON DUPLICATE KEY UPDATE " + ",".join(
@@ -353,6 +358,58 @@ class NewsSink:
                 self.conn = None
                 raise
 
+    def append_recent_rows(self, rows):
+        """Append new identities; only revisions need the reader's snapshot lock.
+
+        Model100 fixes MAX(id) before paging and excludes later IDs. New rows
+        cannot revise that snapshot. Existing identities must still be compared:
+        schema backfills and derived-field corrections use the locked upsert.
+        The ordinary per-table writer fence remains owned by parser.php.
+        """
+        rows = list({row["record_key"]: row for row in rows}.values())
+        if not rows:
+            return []
+        started = time.monotonic()
+        try:
+            with self.conn.cursor() as cur:
+                columns = tuple(c for c in DB_COLUMNS if c != "raw_payload")
+                cur.execute(
+                    f"SELECT {','.join('`'+c+'`' for c in columns)} FROM `{self.table}` "
+                    f"WHERE record_key IN ({','.join(['%s'] * len(rows))})",
+                    tuple(row["record_key"] for row in rows),
+                )
+                existing = {item[0]: dict(zip(columns, item)) for item in cur.fetchall()}
+                new, revisions = [], []
+                for row in rows:
+                    old = existing.get(row["record_key"])
+                    if old is None:
+                        new.append(row)
+                        continue
+                    for column in DB_COLUMNS:
+                        # The locked upsert also deliberately preserves raw_payload.
+                        if column in {"record_key", "raw_payload"}:
+                            continue
+                        value = old[column]
+                        if column in JSON_COLUMNS and isinstance(value, (str, bytes)):
+                            value = json.loads(value)
+                        if value != row.get(column):
+                            revisions.append(row)
+                            break
+                if new:
+                    sql = (f"INSERT INTO `{self.table}` ({','.join('`'+c+'`' for c in DB_COLUMNS)}) "
+                           f"VALUES ({','.join(['%s'] * len(DB_COLUMNS))})")
+                    values = [tuple(json_text(row[c]) if c in JSON_COLUMNS and row.get(c) is not None
+                                    else row.get(c) for c in DB_COLUMNS) for row in new]
+                    # Plain INSERT: duplicate races and invalid data fail visibly.
+                    cur.executemany(sql, values)
+            self.conn.commit()
+            return revisions
+        except BaseException as exc:
+            self.conn.rollback()
+            if isinstance(exc, Exception):
+                raise db_phase_error("append", started, exc) from exc
+            raise
+
     def consume(self, unit, rows):
         count, batch = 0, []
         for row in rows:
@@ -389,11 +446,11 @@ def run(main):
         print("Прервано. Незавершённый блок будет прочитан повторно.", file=sys.stderr)
         sys.exit(130)
     except Exception as exc:
-        message = str(exc)
+        message = traceback.format_exc()
         for name, value in os.environ.items():
             if value and any(part in name.upper() for part in ("PASSWORD", "SECRET", "TOKEN", "API_KEY")):
                 message = message.replace(value, "[REDACTED]")
-        print(f"Ошибка {type(exc).__name__}: {message}", file=sys.stderr)
+        print(message, file=sys.stderr, end="")
         sys.exit(1)
 
 MANIFEST = "https://data.gdeltproject.org/gdeltv2/masterfilelist.txt"
@@ -657,7 +714,11 @@ def process(args, sink):
                     recent_entries.append(entry)
                     if len(recent_entries) > 576:
                         raise ValueError("GDELT recent manifest exceeds bounded window")
-                entries = sorted(recent_entries, key=lambda item: item["stamp"], reverse=True)
+                # Reserve the newest hour for freshness, then repair the oldest
+                # missing archives before they age out of the rolling window.
+                # Newest-only processing can permanently lose an outage's tail.
+                ordered = sorted(recent_entries, key=lambda item: item["stamp"])
+                entries = ordered[-4:][::-1] + ordered[:-4]
             for entry in entries:
                 selected += 1
                 # Re-read v1 checkpoints once to backfill the new derived fields in place.
