@@ -242,7 +242,7 @@ class GDELTCollector:
                         loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         UNIQUE KEY uq_hash_hour (event_hash, snapshot_hour),
                         INDEX idx_snapshot (snapshot_at)
-                    ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+                    ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC COMPRESSION='lz4' DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
                     COMMENT='GDELT geo-located events compact storage';
                 """)
             conn.commit()
