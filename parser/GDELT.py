@@ -708,8 +708,11 @@ def verify_file(path, entry):
 
 
 def process(args, sink):
+    from requests.exceptions import HTTPError
     selected = 0
     processed = 0
+    attempted = 0
+    unavailable = []
     with http_session() as session, tempfile.TemporaryDirectory(prefix="brain_gdelt_") as temp:
         # Храним индекс на диске: HTTP-соединение не остаётся открытым во время долгого backfill.
         index = args.manifest_file
@@ -750,12 +753,26 @@ def process(args, sink):
                 unit = [CHECKPOINT_VERSION, entry["url"], entry["md5"]]
                 if sink.completed(unit):
                     continue
+                if args.max_units and attempted >= args.max_units:
+                    print("Достигнут --max-units; оставшиеся блоки доступны при следующем запуске")
+                    break
+                attempted += 1
                 print(f"GDELT {entry['stamp']} {entry['kind']}")
                 path = Path(temp) / "archive.zip"
                 if args.archive_dir:
                     path = args.archive_dir / entry["url"].rsplit("/", 1)[1]
                 else:
-                    download(session, entry["url"], path)
+                    try:
+                        download(session, entry["url"], path)
+                    except HTTPError as error:
+                        if error.response is None or error.response.status_code != 404:
+                            raise
+                        # A manifest entry is not proof the object is published.
+                        # Retain this gap, repair other archives, and fail visibly
+                        # after the bounded pass. Never checkpoint an absent file.
+                        unavailable.append(entry["url"])
+                        print(f"GDELT ARCHIVE_PENDING: {entry['url']}", flush=True)
+                        continue
                 verify_file(path, entry)
                 sink.consume(unit, archive_rows(path, entry["kind"]))
                 processed += 1
@@ -765,6 +782,8 @@ def process(args, sink):
     if not selected:
         raise ValueError("В манифесте нет архивов для выбранного периода")
     print(f"GDELT: обработано блоков {processed}")
+    if unavailable:
+        raise RuntimeError("GDELT_ARCHIVES_UNAVAILABLE:" + ",".join(unavailable))
 
 
 def expand_registered_argument(argv):
