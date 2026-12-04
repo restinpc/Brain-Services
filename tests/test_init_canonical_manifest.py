@@ -171,7 +171,7 @@ class CanonicalManifestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(json.loads(zlib.decompress(self.engine.rows[self.page_key(i)][1]))['tasks'])
                           for i in range(3)], [256, 256, 1])
         insertions = [params for sql, params in self.engine.calls if sql.startswith('INSERT')]
-        self.assertEqual([params.get('part', -1) for params in insertions], [0, 1, 2, -1])
+        self.assertEqual([params.get('part', -1) for params in insertions], [0, 1, 2, -2, -1])
         self.assertEqual(self.engine.lock_timeout, 63)
         result = await self.read_only()
         self.assertEqual(canonical(result['identity']), canonical(value['identity']))

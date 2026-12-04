@@ -1,11 +1,25 @@
 # GDELT payload storage
 
 `GDELT.record` hashes the complete input before projecting the payload. It keeps
-the nine type-specific fields consumed by Model100, including their original
-types, missing keys and numeric strings. All typed GKG columns and observation
-identities retain their existing contract. Malformed feature/encoding input
-raises bounded diagnostics instead of losing the source and storing a partial
-interpretation. Replays do not rewrite existing payloads.
+the type-specific fields consumed by Model100, including their original
+types, missing keys and numeric strings. Of the nine possible fields, GKG tone
+is omitted when typed tone already has precedence; raw theme fallbacks are
+omitted only when every exact uppercased theme name is already in the typed
+theme union. This is independent of configured theme families. Fully parsed
+GKG records therefore need no duplicate RAW feature fields. Missing/partial
+typed inputs retain their required fallbacks. Event and mention numeric inputs
+are unchanged. All typed GKG columns and observation
+identities retain their existing contract. Following canonical ingestion policy,
+incomplete auxiliary feature/encoding interpretation retains the full original
+source with explicit diagnostics; these records are never compacted by this
+rule. Replays do not rewrite existing payloads.
+
+Existing Model100 readers already implement these typed-field precedence/union
+rules. No training, Init, cached context, learned state, or reader code change
+is required. The source identity still hashes the entire original input before
+any omission. This writer change affects future records only; it does not
+compact or rebuild historical production rows. The migration below remains the
+conservative nine-field projection and does not apply the GKG omission rule.
 
 `gdelt_payload_compaction` is the separately invoked existing-row migration.
 It has no credentials, CLI, automatic startup or production configuration load.

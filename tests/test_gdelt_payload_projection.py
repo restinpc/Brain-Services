@@ -117,6 +117,35 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
         self.assertNotEqual(first["record_key"], second["record_key"])
         self.assertEqual(a["unused"], "first")
 
+    def test_materialized_gkg_fields_remove_raw_without_changing_features(self):
+        raw = {"V2Tone": "-2.0,1,2,3,4,5,6", "Themes": "ECON_INFLATION;custom",
+               "V2Themes": "WB_442,3;CUSTOM_DETAIL,9", "unread": "private"}
+        base = dict(provider="gdelt", record_type="article_metadata", publication_id="p",
+                    available_at="2025-02-06T15:30:00Z", loaded_at="2025-02-06T15:31:00Z",
+                    themes=["ECON_INFLATION", "custom"],
+                    v2_themes=[{"theme": "WB_442", "offset": 3}, {"theme": "CUSTOM_DETAIL", "offset": 9}],
+                    v2_tone={"tone": -2.0})
+        stored = writer.record("gdelt", "article_metadata", raw, **{
+            k: v for k, v in base.items() if k not in ("provider", "record_type")})
+        self.assertEqual(stored["raw_payload"], {})
+        original = dict(base, record_key=stored["record_key"], raw_payload=raw)
+        for mode in ("provider_time", "first_seen"):
+            cfg = gdelt._settings({"availability_mode": mode,
+                                   "theme_families": {"custom": ["CUSTOM"], **gdelt.DEFAULT_FAMILIES}})
+            before, after = Counter(), Counter()
+            self.assertEqual(gdelt._observation(original, cfg, before), gdelt._observation(stored, cfg, after))
+            self.assertEqual(before, after)
+        self.assertNotIn("unread", stored["raw_payload"])
+        self.assertEqual(stored["record_key"], writer.digest(["gdelt", "article_metadata", raw]))
+
+    def test_partial_typed_gkg_preserves_needed_raw_fallbacks(self):
+        raw = {"V2Tone": "0,0,0,0,0,0,1", "Themes": "known;MISSING", "V2Themes": "other,4"}
+        for row in ({}, {"themes": ["known"]}, {"themes": '"known;MISSING"', "v2_themes": {"theme": "other"}}):
+            self.assertEqual(writer.without_materialized_gkg_fields(raw, row), raw)
+        partial = writer.without_materialized_gkg_fields(raw, {"v2_tone": {"tone": 0.0}})
+        self.assertEqual(partial, {"Themes": "known;MISSING", "V2Themes": "other,4"})
+        self.assertEqual(raw["V2Tone"], "0,0,0,0,0,0,1")
+
     def test_invalid_payload_fails_with_bounded_diagnostics_without_raw_copy(self):
         raw = "private-source-" * 1000
         with self.assertRaisesRegex(ValueError, "GDELT_FEATURE_PAYLOAD_INVALID") as raised:
@@ -132,16 +161,33 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
         self.assertEqual(writer.feature_payload("event", raw),
                          {"GoldsteinScale": "0.10000000000000002", "AvgTone": "-0.0"})
 
-    def test_incomplete_parse_is_not_persisted_after_discarding_its_source(self):
+    def test_incomplete_parse_preserves_full_source_and_explicit_diagnostics(self):
         raw = {"V2Tone": "private-unparsed-value"}
         errors = [{"column": "V2Tone", "index": 0, "value": "private-unparsed-value", "error": "invalid"}]
-        with self.assertRaisesRegex(ValueError, "GDELT_SOURCE_INTERPRETATION_FAILED") as raised:
-            writer.record("gdelt", "article_metadata", raw, feature_parse_errors=errors)
-        self.assertIn("columns=V2Tone", str(raised.exception))
-        self.assertIn("record_key=", str(raised.exception))
-        self.assertNotIn("private-unparsed", str(raised.exception))
-        with self.assertRaisesRegex(ValueError, "encoding_fields=1"):
-            writer.record("gdelt", "event", {"_encoding_errors": {"1": "private-bytes"}})
+        row = writer.record("gdelt", "article_metadata", raw, feature_parse_errors=errors)
+        self.assertEqual(row['raw_payload'], raw)
+        self.assertEqual(row['feature_parse_errors'], errors)
+        damaged = {"_encoding_errors": {"1": "original-bytes"}, "unread_field": "retained"}
+        row = writer.record("gdelt", "event", damaged)
+        self.assertEqual(row['raw_payload'], damaged)
+
+    def test_materialized_fields_do_not_discard_damaged_auxiliary_source(self):
+        raw = {"V2Tone": "0,0,0,0,0,0,1", "Themes": "covered", "V2Themes": "covered,1",
+               "unparsed_auxiliary": "retained"}
+        fields = dict(themes=["covered"], v2_themes=[{"theme": "covered", "offset": 1}],
+                      v2_tone={"tone": 0.0}, feature_parse_errors=[{"column": "GCAM", "error": "invalid"}])
+        row = writer.record("gdelt", "article_metadata", raw, **fields)
+        self.assertEqual(row["raw_payload"], raw)
+        self.assertEqual(row["feature_parse_errors"], fields["feature_parse_errors"])
+
+    def test_real_malformed_location_is_retained_without_inventing_coordinates(self):
+        raw = dict.fromkeys(writer.GKG_COLUMNS, '')
+        raw.update(GKGRECORDID='20261204171500-1',
+                   V2Locations='0#Georgia, , Georgia#GG#GG##42#.5#1#GG#684')
+        row = writer.normalize('gkg', [raw[c] for c in writer.GKG_COLUMNS])
+        self.assertEqual(row['raw_payload'], raw)
+        self.assertEqual(row['v2_locations'], [])
+        self.assertEqual(row['feature_parse_errors'][0]['column'], 'V2Locations')
 
 
     def test_source_page_sql_is_bounded_and_has_stable_keyset_cursor(self):

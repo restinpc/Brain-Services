@@ -65,3 +65,9 @@ timeframe = 'H1'
 timezone = 'UTC'
 timestamp_semantics = 'bar_open'
 context_semantics = 'bar_close'
+
+[input_readiness]
+# The canonical reader verifies immutable row/schema hashes. Its published
+# frontier must include the exact closed context requested by Framework.
+required_tables = []
+snapshot_cutoff_path = ['dynamic_dataset', 'source_last_cutoff']

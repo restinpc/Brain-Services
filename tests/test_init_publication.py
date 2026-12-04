@@ -13,7 +13,7 @@ class Publication(unittest.IsolatedAsyncioTestCase):
   self.cache={};self.calls=[];self.fail=False
   self.model=SimpleNamespace()
   self.state=SimpleNamespace(cache_writer=True,fill_task=None,fill_status={},SERVICE_ID=9101,FILL_BATCH_MODEL_SIZE=128)
-  async def filler(*args):
+  async def filler(*args,**kwargs):
    self.calls.append(args)
    self.state.fill_status=dict(state='running',done=0,skipped=0,total=16)
    for task in self.tasks:
@@ -24,7 +24,7 @@ class Publication(unittest.IsolatedAsyncioTestCase):
   tree=ast.parse(Path(impl.__file__).read_text())
   outer=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='install_framework')
   node=next(n for n in outer.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='prepare_cache')
-  env=dict(s=self.state,ROOT=self.root,asyncio=asyncio,json=json,time=time,atomic=impl.atomic,fill_worker=filler,model_module=self.model,rates_table=None,gate=None)
+  env=dict(s=self.state,ROOT=self.root,asyncio=asyncio,json=json,time=time,atomic=lambda p,v:p.write_text(impl.canonical(v)),canonical=impl.canonical,fill_worker=filler,model_module=self.model,rates_table=None,gate=None)
   exec(compile(ast.Module(body=[node],type_ignores=[]),'<publication>','exec'),env);self.prepare=env['prepare_cache']
  async def asyncTearDown(self):self.tmp.cleanup()
  async def run_prepare(self):await self.prepare(self.cfg,{'tasks':self.tasks},self.tasks[::4])
@@ -36,8 +36,9 @@ class Publication(unittest.IsolatedAsyncioTestCase):
   self.cache[self.tasks[0]['date']]={'existing':7};await self.run_prepare();self.assertEqual(self.cache[self.tasks[0]['date']],{'existing':7})
   self.assertEqual(json.loads(self.path.read_text())['publication_done'],16)
  async def test_child_does_not_invoke_compute_or_fill(self):
-  self.state.cache_writer=False;await self.run_prepare();self.assertEqual(self.calls,[]);self.assertEqual(self.cache,{})
-  self.assertEqual(json.loads(self.path.read_text())['cache_role'],'reader-child')
+  self.state.cache_writer=False
+  with self.assertRaisesRegex(RuntimeError,'INIT_B1_CACHE_WRITER_REQUIRED'):await self.run_prepare()
+  self.assertEqual(self.calls,[]);self.assertEqual(self.cache,{})
  async def test_other_fill_is_not_cancelled_or_duplicated(self):
   existing=asyncio.create_task(asyncio.sleep(60));self.state.fill_task=existing
   try:
@@ -55,11 +56,16 @@ class Publication(unittest.IsolatedAsyncioTestCase):
   import sys,types
   from unittest.mock import patch,AsyncMock
   self.model.USE_EML_VALUES=True
-  async def warm(*args):self.assertEqual(self.calls,[]);self.assertIs(args[0],self.model)
+  async def warm(*args):
+   self.assertEqual(self.calls,[]);self.assertIs(args[0],self.model)
+   await args[-1](self.tasks)
+   return True
   prewarm=AsyncMock(side_effect=warm)
   with patch.dict(sys.modules,{'brain_eml.init_batch':types.SimpleNamespace(prewarm=prewarm)}):
    await self.run_prepare();prewarm.assert_awaited_once();self.assertEqual(len(self.calls),1)
-   self.state.cache_writer=False;await self.run_prepare();self.assertEqual(prewarm.await_count,1)
+   self.state.cache_writer=False
+   with self.assertRaisesRegex(RuntimeError,'INIT_B1_CACHE_WRITER_REQUIRED'):await self.run_prepare()
+   self.assertEqual(prewarm.await_count,1)
  async def test_no_remote_values_fanout(self):
   tree=ast.parse(Path(impl.__file__).read_text());outer=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='install_framework')
   prepare=next(n for n in outer.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='prepare_cache')
@@ -78,7 +84,7 @@ class CompositeCanonicalCache(unittest.IsolatedAsyncioTestCase):
    app=SimpleNamespace(state=SimpleNamespace(service_url='http://localhost:19101',child_backends={}),add_event_handler=lambda *a:hooks.append(a))
    ns=dict(SERVICE_ID=9101,engine_super=object(),engine_vlad=local,get_values=AsyncMock())
    if provided:ns['engine_cache']=central
-   def install(*args):captured['read']=args[4]
+   def install(*args,**kwargs):captured['read']=args[4]
    with patch.dict(sys.modules,{'common':types.SimpleNamespace(build_cache_engine=lambda:central)}),patch.object(impl,'install',side_effect=install),patch.object(cache_helper,'_cache_get',new=AsyncMock(return_value={'x':7})) as read:
     impl.install_complex(app,ns)
     self.assertEqual(await captured['read'](dict(pair=1,day=0,date='2026-01-01 00:00:00',params='{}')),{'x':7})

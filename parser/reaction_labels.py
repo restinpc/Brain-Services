@@ -348,16 +348,27 @@ def dukascopy(db):
     # live quote collector when MT5 is missing or late.
     if cursor>=cutoff-timedelta(days=7):return {'status':'HISTORICAL_BACKFILL_COMPLETE'}
     hours=[cursor+timedelta(hours=h) for h in range(48)]
-    samples=[];done=0
+    samples=[];done=0;reused=0;downloaded=0
     for hour in hours:
         archive_key='DUKASCOPY:'+hour.isoformat();status,detail=get_state(db,TABLE,archive_key)
         if status=='EMPTY_CONFIRMED':continue
-        if status=='OK':body=Path(detail['path']).read_bytes();sha=detail['sha256']
+        if status=='OK':
+            body=Path(detail['path']).read_bytes();sha=detail['sha256']
+            if __import__('hashlib').sha256(body).hexdigest()!=sha:
+                raise ValueError('DUKASCOPY cached archive SHA256 mismatch: '+hour.isoformat())
+            reused+=1
         else:
             if _dukascopy_expected_closed(hour.replace(tzinfo=timezone.utc)):
                 state(db,TABLE,archive_key,'EMPTY_CONFIRMED',{'reason':'EXPECTED_WEEKEND_CLOSURE'});continue
             # Reuse existing bounded adapter. Do not retry around provider bans.
-            body,url,_=fetch_dukascopy_hour(hour.replace(tzinfo=timezone.utc));sha,path=save_original('DUKASCOPY_TICKS',body)
+            try:body,url,_=fetch_dukascopy_hour(hour.replace(tzinfo=timezone.utc))
+            except Exception as e:
+                state(db,TABLE,archive_key,'ERROR',{
+                    'period_start_utc':hour.isoformat(),'period_end_utc':(hour+timedelta(hours=1)).isoformat(),
+                    'type':type(e).__name__,'message':str(e)[:180],
+                    'reused_hours':reused,'downloaded_hours':downloaded})
+                raise
+            sha,path=save_original('DUKASCOPY_TICKS',body);downloaded+=1
             state(db,TABLE,archive_key,'OK',{'path':path,'sha256':sha,'url':url})
         ticks=decode_dukascopy_bi5(body,hour.replace(tzinfo=timezone.utc),period='hour')
         samples.extend(dict(t=t.event_at.replace(tzinfo=None),p=(t.bid+t.ask)/2,bid=t.bid,ask=t.ask,q=None,side=None,n=1) for t in ticks)
@@ -366,7 +377,7 @@ def dukascopy(db):
     if samples:
         inserted+=build_labels(db,samples,'DUKASCOPY','EURUSD','QUOTE',cursor,cursor+timedelta(days=1),__import__('hashlib').sha256(canonical([h.isoformat() for h in hours]).encode()).hexdigest())
     state(db,TABLE,key,'OK',{'cursor':str(cursor+timedelta(days=1)),'hours':done,'inserted':inserted})
-    return {'hours':done,'inserted':inserted}
+    return {'hours':done,'inserted':inserted,'reused_hours':reused,'downloaded_hours':downloaded}
 
 def rates_ticks(db):
     root=Path('/home/model100-data/rates-v2-ticks');receipts=sorted(root.glob('*/*/complete.json'))

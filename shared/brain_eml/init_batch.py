@@ -1,13 +1,14 @@
 """Opt-in B1 prewarm for Model102's current causal checkpoint contract.
 
-The existing /values implementation and canonical SQL publisher still compute
-and verify the actual results. This hook only materializes exact fit checkpoints.
+Exact fit checkpoints are retained. The existing SQL filler can consume each
+ready group immediately, without a second publication pass over the whole plan.
 """
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import threading
+from queue import Queue
 from pathlib import Path
 import tomllib
 import numpy as np
@@ -162,12 +163,14 @@ def batches(model,snapshot,progress=None):
             jobs.append(('forward',tuple(group)))
         for group in backwards.values():jobs.append(('reverse',tuple(group)))
         save_lock=threading.Lock()
+        ready_groups=Queue()
         def save(spec,state):
             # Original checkpoint class checks identity, checksum, disk reserve,
             # atomic write, readback; existing files are never overwritten.
             with save_lock:
                 checkpoint.get_or_build(keys[spec],lambda:state)
                 if progress is not None:progress['checkpoints_done']+=1
+            ready_groups.put(by_key[spec])
         def work(job):
             kind,specs=job; mode=specs[0][0]; prep=prepared[mode]
             if kind=='forward':
@@ -182,13 +185,14 @@ def batches(model,snapshot,progress=None):
                 # Identical ordered reverse CSR/CSC shared across the three Param slots.
                 pp=prepare_reverse(prep,stops[specs[0][3]])
                 for spec in specs:save(spec,train_prepared(pp,param=spec[2],**opts))
-            return [task for spec in specs for task in by_key[spec]]
+            return None
         pool=B1Pool(cache_writer=True,max_workers=max_workers,per_fit_mib=per_fit,memory_budget_mib=int(cfg.get('init_pool_memory_mib',327680)),reserve_mib=int(cfg.get('init_host_reserve_mib',32768)))
         if progress is not None:progress['workers']=pool.workers;progress['jobs']=len(jobs)
-        for _,ready in pool.run(jobs,work):yield ready
+        for _,ready in pool.run(jobs,work,events=ready_groups):
+            if ready is not None:yield ready
 
 
-async def prewarm(model, state, tasks, rates_table, gate):
+async def prewarm(model, state, tasks, rates_table, gate, publish=None):
     """Optional B1-only checkpoint preparation before the existing SQL filler.
 
     Disabled services keep their existing behavior. Own no training state or
@@ -196,7 +200,7 @@ async def prewarm(model, state, tasks, rates_table, gate):
     """
     import asyncio
     runtime=runtime_settings(model)
-    if not runtime.get('init_optimized',False):return
+    if not runtime.get('init_optimized',False):return False
     async with gate.read():snapshot=capture(model,state,tasks,rates_table,runtime)
     progress={'state':'running','done':0,'total':len(tasks),'max_workers':runtime.get('init_workers',32),'checkpoints_done':0,'workers':0,'jobs':0}
     state.fill_status={'state':'prewarm','done':0,'skipped':0,'total':len(tasks),'eml_prewarm':progress}
@@ -211,9 +215,24 @@ async def prewarm(model, state, tasks, rates_table, gate):
             if not still_current(snapshot,state):
                 raise RuntimeError('EML_INIT_SNAPSHOT_CHANGED: resume against fresh source')
             if ready is None:break
+            if publish is not None:
+                for scope in {(t['pair'],t['day']) for t in ready}:
+                    live=model._rate_arrays({'np_rates':state.np_rates.get(rates_table(*scope))})
+                    cutoff=max(datetime.fromisoformat(t['date']).timestamp() for t in ready if (t['pair'],t['day'])==scope)
+                    unit=86400 if scope[1] else 3600
+                    stop=int(np.searchsorted(snapshot.rates[scope][0],cutoff-unit,side='right'))
+                    if any(not np.array_equal(old[:stop],now[:stop],equal_nan=True) for old,now in zip(snapshot.rates[scope],live)):
+                        raise RuntimeError('EML_INIT_RATES_CHANGED: retained checkpoints require fresh source')
+                # The filler loads these exact checkpoints, predicts and commits
+                # the ready tasks. It never has to fit an unfinished group.
+                await publish(ready)
+                if not still_current(snapshot,state):
+                    raise RuntimeError('EML_INIT_SNAPSHOT_CHANGED: resume against fresh source')
             progress['done']+=len(ready)
+            state.fill_status.update(eml_prewarm=progress)
         if progress['done']!=len(tasks):raise RuntimeError('EML_INIT_PREWARM_INCOMPLETE')
         progress['state']='done'
+        return True
     except BaseException:
         progress['state']='interrupted'
         raise

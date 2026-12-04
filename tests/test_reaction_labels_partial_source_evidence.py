@@ -3,6 +3,11 @@ import pathlib
 import sys
 import unittest
 import urllib.error
+import hashlib
+import lzma
+import struct
+import tempfile
+from datetime import datetime
 from unittest.mock import patch
 
 PARSER = pathlib.Path(__file__).resolve().parents[1] / 'parser' / 'reaction_labels.py'
@@ -17,6 +22,45 @@ class DummyDb:
 
 
 class ReactionLabelsPartialEvidenceTest(unittest.TestCase):
+    def test_cached_hours_are_verified_and_missing_hour_is_recorded_without_cursor_advance(self):
+        import fxcm_h1_parser
+        start = datetime(2008, 1, 2, 9)
+        body = lzma.compress(struct.pack('>IIIff', 1000, 110001, 110000, 1.0, 1.0))
+        sha = hashlib.sha256(body).hexdigest()
+        class Cursor:
+            def execute(self, *_): pass
+            def fetchone(self): return (start,)
+            def close(self): pass
+        class Db:
+            def cursor(self): return Cursor()
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / 'cached.bi5'
+            path.write_bytes(body)
+            missing = datetime(2008, 1, 4, 7)
+            def receipt(db, table, key):
+                if key == 'DUKASCOPY:CURSOR': return 'OK', {'cursor': start.isoformat()}
+                hour = datetime.fromisoformat(key.split(':', 1)[1])
+                return ('OK', {'path': str(path), 'sha256': sha}) if hour < missing else (None, {})
+            with patch.object(module, 'get_state', side_effect=receipt), \
+                 patch.object(module, 'state') as state, \
+                 patch.object(module, 'build_labels') as labels, \
+                 patch.object(fxcm_h1_parser, 'fetch_dukascopy_hour', side_effect=urllib.error.URLError('timed out')) as fetch:
+                with self.assertRaises(urllib.error.URLError): module.dukascopy(Db())
+            self.assertEqual(fetch.call_count, 1, '46 cached hours must not be downloaded')
+            self.assertEqual(fetch.call_args.args[0].replace(tzinfo=None), missing)
+            labels.assert_not_called()
+            state.assert_called_once()
+            args = state.call_args.args
+            self.assertEqual(args[2:4], ('DUKASCOPY:2008-01-04T07:00:00', 'ERROR'))
+            self.assertEqual(args[4]['reused_hours'], 46)
+            self.assertEqual(args[4]['period_end_utc'], '2008-01-04T08:00:00')
+
+            path.write_bytes(b'corrupted')
+            with patch.object(module, 'get_state', side_effect=receipt), \
+                 patch.object(fxcm_h1_parser, 'fetch_dukascopy_hour') as fetch:
+                with self.assertRaisesRegex(ValueError, 'SHA256 mismatch'): module.dukascopy(Db())
+            fetch.assert_not_called()
+
     def test_optional_dukascopy_failure_is_preserved_with_successful_primary_lanes(self):
         def dukascopy_503(db):
             raise urllib.error.HTTPError('https://datafeed.dukascopy.com/history', 503, 'Service Unavailable', {}, None)

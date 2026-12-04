@@ -485,7 +485,7 @@ async def lifespan(app: FastAPI):
     async with engine_cache.connect() as conn:
         canonical_id = (await conn.execute(text('SELECT @@server_id'))).scalar_one()
     app.state.cache_writer = local_id == canonical_id
-    app.state.init_cache_client = not app.state.cache_writer and os.getenv('BRAIN_INIT_CACHE_CLIENT') == '1'
+    app.state.init_cache_client = not app.state.cache_writer
 
     # 1. URL-ы дочерних Python-сервисов из brain_service.
     # PHP children use canonical B1 through the existing neuronet_cache.php endpoint.
@@ -610,6 +610,7 @@ async def get_metadata():
         "static":         {str(mid): app.state.child_static[mid] for mid in CHILD_MODEL_IDS},
         "weights_cached": {str(mid): app.state.child_weights[mid] is not None for mid in CHILD_MODEL_IDS},
         "metadata": {"child_models": CHILD_MODEL_IDS, "monolith_php_sh": MONOLITH_PHP_SH, "monolith_cache_script": MONOLITH_CACHE_SCRIPT,
+                     "init_contract": getattr(app.state, 'init_contract', None),
                      "init_cache_client": app.state.init_cache_client, "cache_writer": app.state.cache_writer, "cache_storage": "SUPER_*"},
     }
 

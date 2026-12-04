@@ -111,11 +111,11 @@ class CompositeAuthorityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([x.args[0] for x in s['ensure_cache_table'].await_args_list],
                              [s['engine_vlad'], s['engine_cache']])
 
-    async def test_ordinary_existing_child_without_init_flag_retains_its_contract(self):
+    async def test_ordinary_child_without_init_flag_reads_canonical_owner(self):
         s = fixture(flag=False)
         async with asynccontextmanager(s['lifespan'])(s['app']):
-            self.assertFalse(s['app'].state.init_cache_client)
-            s['_fetch_weights_for_child'].assert_awaited_once()
+            self.assertTrue(s['app'].state.init_cache_client)
+            s['_fetch_weights_for_child'].assert_not_awaited()
 
     async def test_client_values_and_weight_routes_proxy_full_canonical_response(self):
         s = fixture()

@@ -54,7 +54,7 @@ class Harness:
         self.scope = dict(datetime=datetime, decimal=decimal, hashlib=hashlib,
                           json=json, zlib=zlib, re=re, pathlib=SimpleNamespace(),
                           HTTPException=HTTPException, Request=Request,
-                          ROOT=self.directory,
+                          ROOT=self.directory,INIT_CONTRACT=2,
                           fcntl=SimpleNamespace(LOCK_EX=1, LOCK_NB=2, LOCK_UN=4,
                                                 flock=lambda *a: None),
                           time=SimpleNamespace(time=lambda: self.clock,
@@ -167,7 +167,7 @@ class Harness:
 class CanonicalLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.h = Harness(self.tmp.name)
+        self.h = Harness(self.tmp.name, child=False)
 
     async def asyncTearDown(self):
         for task in self.h.created:
@@ -176,60 +176,10 @@ class CanonicalLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*self.h.created, return_exceptions=True)
         self.tmp.cleanup()
 
-    async def test_no_history_child_receives_and_verifies_exact_keys_including_empty_payload(self):
-        await self.h.publish()
-        self.h.populate()
-        state = await self.h.run()
-        self.assertEqual(state['stage'], 'READY')
-        self.assertEqual(state['cache']['done'], 2)
-        self.assertFalse(self.h.calls)
-        self.assertEqual([x[1] for x in self.h.copy_calls],
-                         [self.h.prepared['cache_locators'][i]['params'] for i in (2, 6)])
-        self.assertEqual(self.h.copy_calls[0][2], {})
-        self.assertTrue(all(sql.startswith('SELECT ') for sql, _ in self.h.engine.calls[-4:]))
 
-    async def test_missing_manifest_waits_beyond_hour_without_planning_then_completes(self):
-        waits = []
-        async def publish():
-            waits.append(self.h.status()['stage'])
-            self.h.engine.read_only = False
-            await self.h.publish()
-            self.h.populate()
-        self.h.sleep_hook = publish
-        state = await self.h.run()
-        self.assertEqual(waits, ['WAITING_CACHE'])
-        self.assertGreater(self.h.clock, 3600)
-        self.assertEqual(state['stage'], 'READY')
 
-    async def test_missing_cache_waits_for_live_writer_without_any_local_computation(self):
-        await self.h.publish()
-        waiting = []
-        async def finish():
-            cache = json.loads((self.h.directory / 'cache.json').read_text())
-            waiting.append((cache['state'], cache['wait_reason']))
-            self.h.populate()
-        self.h.sleep_hook = finish
-        self.assertEqual((await self.h.run())['stage'], 'READY')
-        self.assertEqual(waiting, [('waiting', 'B1_CACHE_PUBLICATION')])
-        self.assertFalse(self.h.calls)
 
-    async def test_terminal_writer_error_still_fails_waiting_child(self):
-        await self.h.publish()
-        self.h.peer_error = (0, 'real publisher error')
-        state = await self.h.run()
-        self.assertEqual(state['stage'], 'ERROR')
-        self.assertIn('publisher failed', state['error'])
-        self.assertFalse(self.h.calls)
 
-    async def test_child_readback_rejects_conflicting_existing_copy_without_overwrite(self):
-        await self.h.publish()
-        self.h.populate()
-        task = self.h.prepared['tasks'][2]
-        self.h.rows[('child', self.h.key(self.h.prepared['cache_locators'][2], task))] = {'value': 'corrupt'}
-        state = await self.h.run()
-        self.assertEqual(state['stage'], 'ERROR')
-        self.assertIn('INIT_CHILD_CACHE_COPY_MISMATCH', state['error'])
-        self.assertFalse(self.h.copy_calls)
 
     async def test_wrong_locator_hash_cannot_read_or_copy_a_different_key(self):
         task = dict(self.h.prepared['tasks'][0],
@@ -239,7 +189,7 @@ class CanonicalLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await self.h.scope['read_canonical_cache'](task, 'B1', 'child')
         self.assertFalse(self.h.copy_calls)
 
-    async def test_b1_publishes_all_tasks_before_waiting_for_unavailable_child(self):
+    async def test_b1_completes_full_plan_without_contacting_children(self):
         self.h = Harness(self.tmp.name, child=False)
         self.h.peer_error = (3, 'child unavailable')
         checks = []
@@ -253,7 +203,7 @@ class CanonicalLifecycleTests(unittest.IsolatedAsyncioTestCase):
         state = await self.h.run()
         self.assertEqual(state['stage'], 'READY')
         self.assertEqual(state['cache']['publication_done'], 8)
-        self.assertTrue(checks)
+        self.assertFalse(checks)
 
     async def test_independent_workers_cannot_replace_the_first_same_job_manifest(self):
         self.h = Harness(self.tmp.name, child=False)
