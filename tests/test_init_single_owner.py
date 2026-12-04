@@ -232,3 +232,22 @@ class SingleOwnerSQL(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['cache']['verified_done'],32)
         self.assertEqual(len(self.f.computed),32)
         self.assertFalse(self.f.prepared)
+
+
+class OrphanedCheckpoint(unittest.TestCase):
+    def test_running_attempt_requires_lock_same_plan_and_isolated_cache(self):
+        state=dict(state='running',done=0,total=71220,publication_done=123,
+                   identity='old',plan_hash='same')
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'cache.json'
+            with patch.object(impl,'atomic',Fixture.atomic):
+                impl.atomic(path,state)
+                for options in ({},dict(owned_lock=True),dict(isolated_namespace=True)):
+                    with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
+                        impl.resume_empty_checkpoint(path,state,dict(identity='new',plan_hash='same'),**options)
+                with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
+                    impl.resume_empty_checkpoint(path,state,dict(identity='new',plan_hash='changed'),owned_lock=True,isolated_namespace=True)
+                self.assertEqual(impl.resume_empty_checkpoint(path,state,dict(identity='new',plan_hash='same'),owned_lock=True,isolated_namespace=True),{})
+                self.assertEqual(json.loads(path.read_text()),state)
+                receipt=next(Path(directory).glob('cache.json.failed-*.json'))
+                self.assertEqual(json.loads(receipt.read_text()),state)

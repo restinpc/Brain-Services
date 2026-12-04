@@ -197,6 +197,6 @@ class FailedVerificationRecheckTests(unittest.TestCase):
    self.assertEqual(json.loads(next(pathlib.Path(d).glob('cache.json.failed-*.json')).read_text()),state)
  def test_lock_namespace_failure_and_same_plan_are_all_required(self):
   base=dict(state='error',done=150,identity='old',plan_hash='p')
-  for state,options,plan in [(base,dict(isolated_namespace=True),'p'),(base,dict(owned_lock=True),'p'),(dict(base,state='running'),dict(isolated_namespace=True,owned_lock=True),'p'),(dict(base,state='done'),dict(isolated_namespace=True,owned_lock=True),'p'),(base,dict(isolated_namespace=True,owned_lock=True),'other')]:
+  for state,options,plan in [(base,dict(isolated_namespace=True),'p'),(base,dict(owned_lock=True),'p'),(dict(base,state='running'),dict(isolated_namespace=True),'p'),(dict(base,state='done'),dict(isolated_namespace=True,owned_lock=True),'p'),(base,dict(isolated_namespace=True,owned_lock=True),'other')]:
    with self.assertRaisesRegex(RuntimeError,'INIT_CHECKPOINT_IDENTITY_CONFLICT'):
     impl.resume_empty_checkpoint(pathlib.Path('/unused'),state,dict(identity='new',plan_hash=plan),**options)
