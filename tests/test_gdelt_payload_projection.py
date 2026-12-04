@@ -1,4 +1,5 @@
 from collections import Counter
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -15,6 +16,10 @@ history.history_for = lambda *args, **kwargs: None
 history.invalidate = lambda *args, **kwargs: None
 sys.modules["news_history"] = history
 import model as gdelt
+
+writer_spec = importlib.util.spec_from_file_location("gdelt_projection_writer", ROOT / "parser" / "GDELT.py")
+writer = importlib.util.module_from_spec(writer_spec)
+writer_spec.loader.exec_module(writer)
 
 
 class FakeLockResult:
@@ -93,11 +98,50 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
             }
             original = {**base, "raw_payload": json.dumps(raw)}
             projected = {**base, "raw_payload": json.dumps({k: raw[k] for k in fields[record_type]})}
+            stored = writer.record("gdelt", record_type, raw)
+            self.assertEqual(stored["record_key"], writer.digest(["gdelt", record_type, raw]))
+            self.assertEqual(stored["raw_payload"], {k: raw[k] for k in fields[record_type]})
+            self.assertNotIn("unread_blob", stored["raw_payload"])
             original_stats, projected_stats = Counter(), Counter()
             original_result = gdelt._observation(original, gdelt._settings(), original_stats)
             projected_result = gdelt._observation(projected, gdelt._settings(), projected_stats)
             self.assertEqual(projected_result, original_result, record_type)
             self.assertEqual(projected_stats, original_stats, record_type)
+
+    def test_projection_preserves_identity_for_distinct_source_observations(self):
+        a = {"Confidence": "75", "unused": "first"}
+        b = {"Confidence": "75", "unused": "second"}
+        first = writer.record("gdelt", "mention", a)
+        second = writer.record("gdelt", "mention", b)
+        self.assertEqual(first["raw_payload"], second["raw_payload"])
+        self.assertNotEqual(first["record_key"], second["record_key"])
+        self.assertEqual(a["unused"], "first")
+
+    def test_invalid_payload_fails_with_bounded_diagnostics_without_raw_copy(self):
+        raw = "private-source-" * 1000
+        with self.assertRaisesRegex(ValueError, "GDELT_FEATURE_PAYLOAD_INVALID") as raised:
+            writer.feature_payload("event", raw)
+        self.assertIn("source_sha256=", str(raised.exception))
+        self.assertNotIn("private-source", str(raised.exception))
+        self.assertLess(len(str(raised.exception)), 256)
+        with self.assertRaisesRegex(ValueError, "GDELT_FEATURE_PAYLOAD_INVALID"):
+            writer.feature_payload("new-unreviewed-stream", {})
+
+    def test_payload_projection_preserves_raw_numeric_precision_and_missing_fields(self):
+        raw = {"GoldsteinScale": "0.10000000000000002", "AvgTone": "-0.0", "ignored": 1}
+        self.assertEqual(writer.feature_payload("event", raw),
+                         {"GoldsteinScale": "0.10000000000000002", "AvgTone": "-0.0"})
+
+    def test_incomplete_parse_is_not_persisted_after_discarding_its_source(self):
+        raw = {"V2Tone": "private-unparsed-value"}
+        errors = [{"column": "V2Tone", "index": 0, "value": "private-unparsed-value", "error": "invalid"}]
+        with self.assertRaisesRegex(ValueError, "GDELT_SOURCE_INTERPRETATION_FAILED") as raised:
+            writer.record("gdelt", "article_metadata", raw, feature_parse_errors=errors)
+        self.assertIn("columns=V2Tone", str(raised.exception))
+        self.assertIn("record_key=", str(raised.exception))
+        self.assertNotIn("private-unparsed", str(raised.exception))
+        with self.assertRaisesRegex(ValueError, "encoding_fields=1"):
+            writer.record("gdelt", "event", {"_encoding_errors": {"1": "private-bytes"}})
 
 
     def test_source_page_sql_is_bounded_and_has_stable_keyset_cursor(self):
@@ -113,7 +157,7 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
         self.assertNotIn("OFFSET", sql.upper())
 
     def test_reader_and_gdelt_writer_share_snapshot_lock_name(self):
-        parser_source = (ROOT / "parser" / "GDELT.py").read_text()
+        parser_source = (ROOT / "parser" / "GDELT.py").read_text(encoding="utf-8")
         self.assertIn(
             f'GDELT_SOURCE_LOCK = "{gdelt.GDELT_SOURCE_LOCK}"',
             parser_source,

@@ -58,6 +58,23 @@ def digest(value):
     return hashlib.sha256(json_text(value).encode("utf-8")).hexdigest()
 
 
+FEATURE_PAYLOAD_FIELDS = {
+    "event": ("EventRootCode", "GoldsteinScale", "QuadClass", "AvgTone"),
+    "mention": ("Confidence", "MentionDocTone"),
+    "article_metadata": ("V2Tone", "Themes", "V2Themes"),
+}
+
+
+def feature_payload(kind, raw):
+    """Keep the source fields consumed after parsing; identity uses full input."""
+    if not isinstance(kind, str) or kind not in FEATURE_PAYLOAD_FIELDS or not isinstance(raw, dict):
+        raise ValueError(
+            f"GDELT_FEATURE_PAYLOAD_INVALID kind={str(kind)[:32]} "
+            f"payload_type={type(raw).__name__} source_sha256={digest(raw)}"
+        )
+    return {key: raw[key] for key in FEATURE_PAYLOAD_FIELDS[kind] if key in raw}
+
+
 def record(provider, kind, raw, **fields):
     row = dict.fromkeys(DB_COLUMNS)
     row.update(provider=provider, record_type=kind, raw_payload=raw,
@@ -65,6 +82,16 @@ def record(provider, kind, raw, **fields):
     row.update(fields)
     # Сохраняем разные версии/аналитические строки, удаляем только точные повторы.
     row["record_key"] = digest([provider, kind, raw])
+    errors = row.get("feature_parse_errors") or []
+    encoding_errors = raw.get("_encoding_errors") if isinstance(raw, dict) else None
+    if errors or encoding_errors:
+        columns = sorted({str(item.get("column", "unknown"))[:32] for item in errors[:8]})
+        raise ValueError(
+            f"GDELT_SOURCE_INTERPRETATION_FAILED record_key={row['record_key']} "
+            f"feature_errors={len(errors)} columns={','.join(columns)} "
+            f"encoding_fields={len(encoding_errors or {})}"
+        )
+    row["raw_payload"] = feature_payload(kind, raw)
     return row
 
 
