@@ -85,14 +85,12 @@ def record(provider, kind, raw, **fields):
     row["record_key"] = digest([provider, kind, raw])
     errors = row.get("feature_parse_errors") or []
     encoding_errors = raw.get("_encoding_errors") if isinstance(raw, dict) else None
-    if errors or encoding_errors:
-        columns = sorted({str(item.get("column", "unknown"))[:32] for item in errors[:8]})
-        raise ValueError(
-            f"GDELT_SOURCE_INTERPRETATION_FAILED record_key={row['record_key']} "
-            f"feature_errors={len(errors)} columns={','.join(columns)} "
-            f"encoding_fields={len(encoding_errors or {})}"
-        )
-    row["raw_payload"] = feature_payload(kind, raw)
+    projected = feature_payload(kind, raw)
+    # Match the existing compactor's eligibility rule: an incomplete typed
+    # interpretation must retain its full original source and diagnostics.
+    # Do not invent missing fields or discard the record. The archive reader
+    # reports these source-quality errors; its typed feature logic is unchanged.
+    row["raw_payload"] = raw if errors or encoding_errors else projected
     return row
 
 
