@@ -53,7 +53,7 @@ refresh_cooldown_minutes = 30
 # База с таблицей ключей: vlad = DB_*, brain = MASTER_*.
 # На сервере оставьте vlad, если парсеры пишут в DB_*; brain — если
 # sasha_rates_keys лежит в той же схеме, что и brain_rates_*.
-quotes_engine = "vlad"
+quotes_engine = "brain"
 # Переопределяется SASHA_RATES_KEYS_TABLE; передаётся парсеру при автозапуске.
 keys_table = "sasha_rates_keys"
 # Каталог с SashaRates.py; относительный путь считается от папки модели 93.
