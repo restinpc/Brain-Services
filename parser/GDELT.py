@@ -75,6 +75,29 @@ def feature_payload(kind, raw):
     return {key: raw[key] for key in FEATURE_PAYLOAD_FIELDS[kind] if key in raw}
 
 
+def without_materialized_gkg_fields(payload, row):
+    """Remove only fallbacks already covered by the typed reader inputs.
+
+    Model100 gives typed tone precedence and unions the typed/raw theme names.
+    Keep missing or partially parsed legacy inputs; never infer equivalence from
+    rounded numbers, a theme-family configuration, or a particular model ID.
+    """
+    result = dict(payload)
+    tone = row.get("v2_tone")
+    if isinstance(tone, dict) and tone.get("tone") is not None:
+        result.pop("V2Tone", None)
+    themes, v2_themes = row.get("themes"), row.get("v2_themes")
+    names = {t.upper() for t in (themes if isinstance(themes, list) else []) if isinstance(t, str)}
+    names.update(t["theme"].upper() for t in (v2_themes if isinstance(v2_themes, list) else [])
+                 if isinstance(t, dict) and isinstance(t.get("theme"), str))
+    for key in ("Themes", "V2Themes"):
+        source_names = {t.upper() if key == "Themes" else t.split(",")[0].upper()
+                        for t in str(result.get(key) or "").split(";") if t}
+        if source_names <= names:
+            result.pop(key, None)
+    return result
+
+
 def record(provider, kind, raw, **fields):
     row = dict.fromkeys(DB_COLUMNS)
     row.update(provider=provider, record_type=kind, raw_payload=raw,
@@ -92,6 +115,8 @@ def record(provider, kind, raw, **fields):
             f"encoding_fields={len(encoding_errors or {})}"
         )
     row["raw_payload"] = feature_payload(kind, raw)
+    if kind == "article_metadata":
+        row["raw_payload"] = without_materialized_gkg_fields(row["raw_payload"], row)
     return row
 
 

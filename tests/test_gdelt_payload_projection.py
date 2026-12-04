@@ -117,6 +117,35 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
         self.assertNotEqual(first["record_key"], second["record_key"])
         self.assertEqual(a["unused"], "first")
 
+    def test_materialized_gkg_fields_remove_raw_without_changing_features(self):
+        raw = {"V2Tone": "-2.0,1,2,3,4,5,6", "Themes": "ECON_INFLATION;custom",
+               "V2Themes": "WB_442,3;CUSTOM_DETAIL,9", "unread": "private"}
+        base = dict(provider="gdelt", record_type="article_metadata", publication_id="p",
+                    available_at="2025-02-06T15:30:00Z", loaded_at="2025-02-06T15:31:00Z",
+                    themes=["ECON_INFLATION", "custom"],
+                    v2_themes=[{"theme": "WB_442", "offset": 3}, {"theme": "CUSTOM_DETAIL", "offset": 9}],
+                    v2_tone={"tone": -2.0})
+        stored = writer.record("gdelt", "article_metadata", raw, **{
+            k: v for k, v in base.items() if k not in ("provider", "record_type")})
+        self.assertEqual(stored["raw_payload"], {})
+        original = dict(base, record_key=stored["record_key"], raw_payload=raw)
+        for mode in ("provider_time", "first_seen"):
+            cfg = gdelt._settings({"availability_mode": mode,
+                                   "theme_families": {"custom": ["CUSTOM"], **gdelt.DEFAULT_FAMILIES}})
+            before, after = Counter(), Counter()
+            self.assertEqual(gdelt._observation(original, cfg, before), gdelt._observation(stored, cfg, after))
+            self.assertEqual(before, after)
+        self.assertNotIn("unread", stored["raw_payload"])
+        self.assertEqual(stored["record_key"], writer.digest(["gdelt", "article_metadata", raw]))
+
+    def test_partial_typed_gkg_preserves_needed_raw_fallbacks(self):
+        raw = {"V2Tone": "0,0,0,0,0,0,1", "Themes": "known;MISSING", "V2Themes": "other,4"}
+        for row in ({}, {"themes": ["known"]}, {"themes": '"known;MISSING"', "v2_themes": {"theme": "other"}}):
+            self.assertEqual(writer.without_materialized_gkg_fields(raw, row), raw)
+        partial = writer.without_materialized_gkg_fields(raw, {"v2_tone": {"tone": 0.0}})
+        self.assertEqual(partial, {"Themes": "known;MISSING", "V2Themes": "other,4"})
+        self.assertEqual(raw["V2Tone"], "0,0,0,0,0,0,1")
+
     def test_invalid_payload_fails_with_bounded_diagnostics_without_raw_copy(self):
         raw = "private-source-" * 1000
         with self.assertRaisesRegex(ValueError, "GDELT_FEATURE_PAYLOAD_INVALID") as raised:
