@@ -1,0 +1,37 @@
+# Контракт объяснений Framework
+
+Функциональность opt-in. По умолчанию `[explanations].enabled=false`; без неё модельный вызов не меняет формат и значения payLoad.
+
+Используется существующий `service.id`. Sidecar `explanations.toml` загружается ниже основного config/local override. Часы Core/цен задаёт `[explanations].timezone`, часы источника — `[explanations.source].timezone`. Они должны быть подтверждены, а не выведены из часового пояса MySQL-сессии.
+
+## Источник
+
+Декларация `source` содержит adapter, dataset, id/event/availability/group/value/title fields, timezone, label/field metadata. Поддерживаются `context_events`, `numeric_delta`, `calendar`, `native`. `lookups` гидратируют исходные записи через существующие engine_vlad/brain/super. Идентификаторы SQL проверяются; значения параметризованы. Source callback дополняет данные существующим native-преобразованием, а не собственным текстовым генератором.
+
+Для необратимого преобразования провайдер вызывает `provenance.native_feature` в месте фактического получения признака. Код, контекстное время, версия датасета и исходные записи должны относиться к выполненному расчёту. Нужен реальный availability timestamp; публикация не заменяет получение. JSON-ключ не расшифровывается угадыванием хеша.
+
+`provenance.linear` фиксирует использованные readonly W/M, нормализованные входы и выходы EML; off-path восстановление сверяет рассчитанные значения. Совпадение имени до/после матрицы не является семантической связью.
+
+Observer `ReverseStore.evidence_observer` видит actual prepared records после выполнения native-обучения. Их target labels отделены от последующих price markouts. Большие/неполные документы не превращаются в предположительную семантику.
+
+## Решение
+
+`BrainDecisionEvidence` получает Framework manifest, точный словарь input_id/code и фактические компоненты сумматора. Полный observed sum/L1 сверяется отдельно от отобранного top-N. Нейрон остаётся целым сочетанием. `cacheFields` сохраняет witness рядом с authoritative cache value; `restore` запрещает перенос между rate/model/signal и сохраняет исходную временную отсечку. Исторический INT transport отмечается отдельно.
+
+PHP `sum_php` и Rust opt-in `sum_evidence` передают общий контракт `brain-core-contributions-v1`. Rust import — `BrainDecisionEvidence::computedTrace`; никакой повторной оценки весов внутри адаптера. Primary/canary routing не активируется этим модулем.
+
+## Сохранение и обработка
+
+Явная миграция создаёт `brain_explanation_artifact` и типизированную очередь `brain_signal_explanation`. Outbox-поля существующего trade_history заполняются в исходном INSERT. Worker использует действующие пулы соединений и роль cache_writer. B1 генерирует общие результаты; дети публикуют только собственные witnesses/outbox и читают общий кэш.
+
+Job identity включает pair/day/model/signal/bar, фактическое направление/score и fingerprint отобранных вкладов + provider provenance; AUTO_INCREMENT ноды не используется как общий идентификатор. Claim/complete/retry защищены lease token. Падение между HTTP и commit может повторить inference, но не создать второй сохранённый результат. Неудачные попытки имеют отдельный неизменяемый audit artifact.
+
+Открытие `/explanations/result` разрешено только loopback; endpoint читает сохранённые результаты, не вызывает LLM. Optional cutoff защищает более раннюю локальную ноду от позднейшего общего контекста. SHA результата проверяется PHP renderer; HTML и исходные публикации экранируются.
+
+## Текст и ограничения
+
+Факты, примеры, in-sample markouts, source-population replay и независимая holdout-проверка — отдельные роли. Generic source replay не является native activation predicate. Будущие/незавершённые исходы, недоказанные holdout и weight-as-probability запрещены. Без надёжного native source contract показатель остаётся техническим.
+
+Редактор GPT-OSS использует универсальный системный промпт и программно подготовленные утверждения. Первая строка направления создаётся кодом. Schema/ref/numeric/time checks и semantic pass допускают текст либо заменяют его программным fallback. Semantic pass сам может ошибаться; отрицательные реальные примеры входят в регрессии. Без финального направления LLM не вызывается.
+
+`generation.queue_admission_verified` должен оставаться false, пока оператор не подтвердил единый admission всех существующих LLM-исполнителей. Самостоятельный file lock не координирует удалённые/legacy curl-пути. Этот флаг не является независимым разрешением на deployment.

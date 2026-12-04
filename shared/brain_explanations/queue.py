@@ -1,0 +1,82 @@
+"""One typed job per logical saved decision, using the existing Brain SQL pool.
+
+No DDL at runtime. MySQL 5.7-compatible CAS leases, immutable input, bounded
+attempts. A worker that loses its lease cannot commit or release another owner.
+"""
+import json
+import uuid
+from .contracts import EvidenceError, canonical, digest, signal_key, decision_identity
+
+TABLE='brain.brain_signal_explanation'
+
+
+class Queue:
+    def __init__(self, engine, *, writer=False, producer=None, outbox_engine=None, lease_seconds=180, max_attempts=3):
+        self.engine=engine;self.writer=writer;self.lease_seconds=lease_seconds;self.max_attempts=max_attempts
+        self.producer=writer if producer is None else producer;self.outbox_engine=outbox_engine or engine
+
+    def require_writer(self):
+        if not self.writer:raise EvidenceError('children cannot enqueue or generate')
+
+    def require_producer(self):
+        if not self.producer:raise EvidenceError('only B1 may generate shared explanations')
+
+    async def ingest(self, port, limit=4):
+        self.require_writer()
+        from sqlalchemy import text
+        async with self.outbox_engine.connect() as conn:
+            rows=(await conn.execute(text('SELECT id,explanation_evidence FROM brain.brain_trade_history WHERE explanation_port=:port AND explanation_pending=1 ORDER BY id LIMIT :limit'),{'port':port,'limit':min(16,max(1,limit))})).all()
+        for history_id,raw in rows:
+            async with self.engine.begin() as conn:
+                try:
+                    evidence=json.loads(raw);identity=decision_identity(evidence)
+                    evidence['signal']['decision_fingerprint']=identity;key=signal_key(evidence['signal']);sha=digest(evidence)
+                except (ValueError,TypeError,KeyError):
+                    # Preserve malformed evidence for internal inspection. No retry storm.
+                    async with self.outbox_engine.begin() as local:
+                        await local.execute(text('UPDATE brain.brain_trade_history SET explanation_pending=2 WHERE id=:id AND explanation_pending=1'),{'id':history_id})
+                    continue
+                await conn.execute(text('INSERT IGNORE INTO '+TABLE+' (signal_key,trade_history_id,service_port,identity_sha256,evidence_sha256,evidence,status,next_attempt_at) VALUES (:key,:id,:port,:identity,:sha,:raw,\'pending\',UTC_TIMESTAMP(6))'),
+                    {'key':key,'id':history_id,'port':port,'identity':identity,'sha':sha,'raw':canonical(evidence).decode()})
+                saved=(await conn.execute(text('SELECT identity_sha256 FROM '+TABLE+' WHERE signal_key=:key'),{'key':key})).first()
+                # Collision never attaches a different comment to this decision.
+                pending=0 if saved and saved[0]==identity else 2
+            # Canonical commit precedes local acknowledgement. A lost response
+            # safely retries the same immutable identity; no distributed transaction.
+            async with self.outbox_engine.begin() as local:
+                await local.execute(text('UPDATE brain.brain_trade_history SET explanation_pending=:pending,explanation_key=:key WHERE id=:id AND explanation_pending=1'),{'pending':pending,'key':key if pending==0 else None,'id':history_id})
+        return len(rows)
+
+    async def claim(self, port):
+        self.require_producer()
+        from sqlalchemy import text
+        token=uuid.uuid4().hex
+        async with self.engine.begin() as conn:
+            row=(await conn.execute(text('SELECT signal_key FROM '+TABLE+' WHERE service_port=:port AND ((status=\'pending\' AND next_attempt_at<=UTC_TIMESTAMP(6)) OR (status=\'leased\' AND lease_until<UTC_TIMESTAMP(6))) ORDER BY created_at,signal_key LIMIT 1'),{'port':port})).first()
+            if not row:return None
+            changed=await conn.execute(text('UPDATE '+TABLE+' SET status=\'leased\',lease_token=:token,lease_until=TIMESTAMPADD(SECOND,:lease,UTC_TIMESTAMP(6)),attempts=attempts+1 WHERE signal_key=:key AND ((status=\'pending\' AND next_attempt_at<=UTC_TIMESTAMP(6)) OR (status=\'leased\' AND lease_until<UTC_TIMESTAMP(6)))'),
+                {'token':token,'lease':self.lease_seconds,'key':row[0]})
+            if changed.rowcount!=1:return None
+            result=(await conn.execute(text('SELECT signal_key,evidence,evidence_sha256,attempts FROM '+TABLE+' WHERE signal_key=:key AND lease_token=:token'),{'key':row[0],'token':token})).first()
+        key,raw,sha,attempts=result;evidence=json.loads(raw)
+        if digest(evidence)!=sha:raise EvidenceError('queue input hash mismatch')
+        return {'key':key,'token':token,'evidence':evidence,'attempts':attempts}
+
+    async def complete(self, job, result):
+        self.require_producer()
+        from sqlalchemy import text
+        raw=canonical(result)
+        if len(raw)>2097152:raise EvidenceError('result budget exceeded')
+        async with self.engine.begin() as conn:
+            change=await conn.execute(text('UPDATE '+TABLE+' SET status=\'ready\',result=:raw,result_sha256=:sha,lease_token=NULL,lease_until=NULL,completed_at=UTC_TIMESTAMP(6) WHERE signal_key=:key AND status=\'leased\' AND lease_token=:token AND lease_until>=UTC_TIMESTAMP(6)'),
+                {'raw':raw.decode(),'sha':digest(result),'key':job['key'],'token':job['token']})
+            return change.rowcount==1
+
+    async def retry(self,job,error):
+        self.require_producer()
+        from sqlalchemy import text
+        async with self.engine.begin() as conn:
+            # Error class only. Never persist URLs, driver diagnostics or secrets.
+            change=await conn.execute(text('UPDATE '+TABLE+' SET status=\'pending\',lease_token=NULL,lease_until=NULL,next_attempt_at=TIMESTAMPADD(SECOND,:delay,UTC_TIMESTAMP(6)),last_error=:error WHERE signal_key=:key AND lease_token=:token AND lease_until>=UTC_TIMESTAMP(6)'),
+                {'delay':min(1800,30*2**min(job['attempts'],5)),'error':type(error).__name__[:64],'key':job['key'],'token':job['token']})
+            return change.rowcount==1

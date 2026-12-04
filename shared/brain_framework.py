@@ -1085,9 +1085,11 @@ _BATCH_MODEL_EXECUTOR = _cf.ThreadPoolExecutor(
 
 async def _run_batch_model_offloop(fn, **kwargs):
     loop = asyncio.get_running_loop()
+    from contextvars import copy_context
+    context = copy_context()
     return await loop.run_in_executor(
         _BATCH_MODEL_EXECUTOR,
-        lambda: fn(**kwargs),
+        lambda: context.run(fn, **kwargs),
     )
 
 
@@ -1499,6 +1501,19 @@ def _load_service_config(model_dir: str) -> dict:
                 else:
                     base[key] = value
             return base
+        explanation_path = os.path.join(model_dir, "explanations.toml")
+        if os.path.exists(explanation_path):
+            try:
+                try:
+                    import tomllib as _explanation_toml
+                except ImportError:
+                    import tomli as _explanation_toml
+                with open(explanation_path, "rb") as handle:
+                    extra = _explanation_toml.load(handle)
+                data = merge(extra, data)
+            except Exception:
+                # Optional presentation configuration must never prevent Init.
+                data.setdefault("explanations", {})["enabled"] = False
         return merge(data, local_config)
 
     toml_path = os.path.join(model_dir, "config.toml")
@@ -3809,6 +3824,11 @@ def build_app(model_module) -> FastAPI:
         coordinator = s.runtime_coordinator
         if coordinator is None:
             raise RuntimeError("runtime coordinator is not initialized")
+        if _explanations.config.enabled:
+            from contextvars import copy_context
+            from functools import partial
+            context = copy_context()
+            return await coordinator.run_model(context.run, partial(fn, *args, **kwargs))
         return await coordinator.run_model(fn, *args, **kwargs)
 
     async def _run_model_guarded(fn, *args, **kwargs):
@@ -4099,10 +4119,26 @@ def build_app(model_module) -> FastAPI:
             )
             if _snapshot_revision is not None and _snapshot_revision != current_revision:
                 raise _SnapshotChanged("Dataset changed before prediction acquired its read lease")
+            if _explanations.config.enabled:
+                from brain_explanations.provenance import collect
+                with collect(_explanations.config.max_bytes) as lineage:
+                    result = await _call_model_impl(
+                        pair, day, date_str, calc_type=calc_type, calc_var=calc_var,
+                        param=param, _skip_refresh=True, _state=_state,
+                    )
+                _explanations.observed([pair, day, str(date_str), calc_type, calc_var, str(param)],
+                                       result, current_revision, lineage, rates_table=_rates_table(pair, day))
+                return result
             return await _call_model_impl(
                 pair, day, date_str, calc_type=calc_type, calc_var=calc_var,
                 param=param, _skip_refresh=True, _state=_state,
             )
+
+    from brain_explanations.runtime import Runtime as ExplanationRuntime
+    _explanations = ExplanationRuntime(s, _c, _model_state_gate)
+    _explanations.install_capture(model_module)
+    if _explanations.config.enabled:
+        s.reverse_store.evidence_observer = _explanations.training
 
     # ── Autonomous dataset delta / reconciliation ────────────────────────────
 
@@ -6588,6 +6624,7 @@ def build_app(model_module) -> FastAPI:
         except Exception as e:
             log(f" initial load: {e}", s.NODE_NAME, level="error", force=True)
         _write_capacity_file()
+        _explanations.start()
         task = None if s.init_cache_client else asyncio.create_task(_bg_reload())
         dynamic_task = (asyncio.create_task(_bg_dynamic_dataset())
                         if not s.init_cache_client and (s.dynamic_poller is not None or custom_snapshot is not None) else None)
@@ -6596,6 +6633,7 @@ def build_app(model_module) -> FastAPI:
         aux_task = (asyncio.create_task(_bg_dynamic_aux())
                     if not s.init_cache_client and s.DYNAMIC_SYNC_ENABLED else None)
         yield
+        await _explanations.close()
         if task is not None:
             task.cancel()
         if aux_task is not None:
@@ -6628,6 +6666,7 @@ def build_app(model_module) -> FastAPI:
                 pass
 
     app = FastAPI(lifespan=lifespan)
+    _explanations.install(app)
 
     @app.get("/")
     async def ep_root():
@@ -6670,6 +6709,7 @@ def build_app(model_module) -> FastAPI:
                 "simple_rates":       len(s.simple_rates),
                 "cache_role":         s.cache_role,
                 "cache_writer":       s.cache_writer,
+                "explanations":       dict(_explanations.status),
                 "compute_role":       s.compute_role,
                 "compute_worker":     bool(s.compute_worker),
                 "init_cache_client":  s.init_cache_client,
@@ -6944,6 +6984,8 @@ def build_app(model_module) -> FastAPI:
                 resp["details"] = _build_narrative(
                     payload, date, 1 if day == 1 else 0, type
                 )
+                if _explanations.config.enabled:
+                    _explanations.attach(resp, [pair, day, str(date), type, var, str(param)])
                 return resp
 
             if s.dynamic_cache_stale:

@@ -1,0 +1,29 @@
+[explanations]
+enabled = false
+max_bytes = 1048576
+max_records = 100000
+
+[explanations.source]
+adapter = "calendar"
+provider = "explanation_source:records"
+dataset = "brain_calendar"
+id_field = "id"
+event_field = "event_time"
+available_field = "available_at"
+title_field = "event_name"
+timezone = "Europe/Moscow"
+transform_binding = "transform"
+state_identity_binding = "_STATES"
+
+[[explanations.source.lookups]]
+foreign_key = "id"
+table = "brain_calendar"
+id_column = "Id"
+engine = "super"
+columns = { event_name = "EventName", country_name = "CountryName" }
+
+
+# Enable inference only after the existing AI-Test admission owner is verified.
+[explanations.generation]
+queue_admission_verified = false
+model_digest = "17052f91a42e97930aa6e28a6c6c06a983e6a58dbb00434885a0cf5313e376f7"

@@ -1,0 +1,69 @@
+# Presentation-only options. Does not change the model's training config hash.
+[explanations]
+enabled = false
+max_records = 100000
+max_bytes = 1048576
+max_factors = 6
+max_pending = 4
+horizons = [1, 3, 6, 12, 24]
+
+[explanations.source]
+adapter = "context_events"
+provider = "explanation_source:records"
+verify_membership = true
+dataset = "vlad_news_algo_events"
+id_field = "id"
+event_field = "date_dt"
+available_field = "available_at"
+context_field = "event_type"
+# MUST match the established naive Brain dataset clock before enabling.
+timezone = "Europe/Moscow"
+shift_unit_hours = 1
+text_chars = 1800
+hidden_fields = ["pct_change", "topic_focus", "cluster_similarity", "novelty", "confirmation_count", "quality_score", "source_content_sha256", "frozen_nlp_sha256", "source_membership_status", "source_membership_role", "feed"]
+
+[[explanations.source.lookups]]
+selector_field = "press"
+selector_value = "cnn"
+foreign_key = "source_id"
+table = "brain_cnn_news"
+engine = "brain"
+columns = { title = "title", text = "text" }
+
+[[explanations.source.lookups]]
+selector_field = "press"
+selector_value = "nyt"
+foreign_key = "source_id"
+table = "brain_nyt_news"
+engine = "brain"
+columns = { title = "title", text = "text" }
+
+[[explanations.source.lookups]]
+selector_field = "press"
+selector_value = "twp"
+foreign_key = "source_id"
+table = "brain_twp_news"
+engine = "brain"
+columns = { title = "title", text = "text" }
+
+[[explanations.source.lookups]]
+selector_field = "press"
+selector_value = "wsj"
+foreign_key = "source_id"
+table = "brain_wsj_news"
+engine = "brain"
+columns = { title = "title", text = "text" }
+
+[[explanations.source.lookups]]
+selector_field = "press"
+selector_value = "tgd"
+foreign_key = "source_id"
+table = "brain_tgd_news"
+engine = "brain"
+columns = { title = "title", text = "text" }
+
+
+# Enable inference only after the existing AI-Test admission owner is verified.
+[explanations.generation]
+queue_admission_verified = false
+model_digest = "17052f91a42e97930aa6e28a6c6c06a983e6a58dbb00434885a0cf5313e376f7"

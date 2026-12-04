@@ -2001,6 +2001,16 @@ class ReverseStore:
                     metric=metric,
                 )
 
+                # Optional evidence observer sees prepared native records and the
+                # actual resulting universe. Failure cannot affect learning.
+                _observer = getattr(self, "evidence_observer", None)
+                if _observer is not None:
+                    try:
+                        _observer(records, control=control_date, parameters=params_hash,
+                                  mode=train_mode, universe=universe)
+                    except Exception:
+                        pass
+
                 if universe:
                     self._universe_cache[(pair, day_flag, control_date, params_hash)] = (universe, pr)
 
