@@ -125,3 +125,20 @@ def validate_source(record, cutoff, *, strict=True):
         raise EvidenceError('unversioned source')
     return record
 
+
+def select_components(components,score,limit=6):
+    """Preserve actual supporting AND opposing influence under a prompt budget."""
+    ranked=sorted(components,key=lambda x:abs(number(x['contribution'])),reverse=True)
+    ranked=[x for x in ranked if number(x['contribution'])!=0]
+    if limit<1:return []
+    if limit==1:
+        aligned=[x for x in ranked if number(x['contribution'])*number(score)>0]
+        return (aligned or ranked)[:1]
+    chosen=ranked[:limit]
+    for sign in (1,-1):
+        if any(number(x['contribution'])*sign>0 for x in chosen):continue
+        candidate=next((x for x in ranked if number(x['contribution'])*sign>0),None)
+        if candidate is not None:
+            if len(chosen)<limit:chosen.append(candidate)
+            else:chosen[-1]=candidate
+    return sorted(chosen,key=lambda x:abs(number(x['contribution'])),reverse=True)

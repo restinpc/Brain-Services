@@ -10,7 +10,7 @@ import json
 import math
 import os
 import time
-from .contracts import Config, EvidenceError, canonical, digest, utc, config_identity
+from .contracts import Config, EvidenceError, canonical, digest, utc, config_identity, select_components
 from .catalog import Catalog, restore, timestamp
 from .history import HistoricalIndex
 from .store import ArtifactStore
@@ -389,7 +389,7 @@ class Runtime:
             candidate=await self.store.get(provider['training_key'])
             if candidate and candidate.get('catalog_key')==provider['generation'] and candidate.get('universe_sha256')==provider['payload_sha256'] and utc(candidate['control'])<=utc(signal['evidence_cutoff']):
                 training=candidate
-        for ordinal,term in enumerate(raw.get('components',[])[:self.config.max_factors]):
+        for ordinal,term in enumerate(select_components(raw.get('components',[]),signal['score'],self.config.max_factors)):
             features=[];examples=[]
             for code in term.get('features',{}).values():
                 if provider.get('input_stage')=='eml_output':
@@ -458,7 +458,8 @@ class Runtime:
                                 item['history'].append({**stats,'subject_ref':item['population_ref'],'fidelity':'exact_source_predicate',
                                     'role':'retrospective_replay','objective':'price_return','cutoff':history['cutoff'],
                                     'entry_definition':'next_model_frame_plus_encoding_shift',
-                                    'horizon_hours':int(hours),'evidence_ref':history_key})
+                                    'horizon_hours':int(hours),'artifact_ref':history_key,
+                                        'evidence_ref':digest([history_key,item['population_ref'],int(hours)])})
                         # Prefer an actual intersection witness to unrelated
                         # representative articles from different historical dates.
                         joint=next((stats['examples'][0] for stats in history['horizons'].values() if stats.get('examples')),None)
@@ -495,7 +496,8 @@ class Runtime:
             history=await asyncio.to_thread(index.precompute,(feature,),table,signal['evidence_cutoff'],**kwargs)
             key=await self.store.put('training-markouts',identity,history)
         return [{**stat,'subject_ref':item['subject_ref'],'fidelity':'exact_predicate','role':'training_observations',
-                 'objective':'price_return','cutoff':history['cutoff'],'horizon_hours':int(hours),'evidence_ref':key,
+                 'objective':'price_return','cutoff':history['cutoff'],'horizon_hours':int(hours),'artifact_ref':key,
+                 'evidence_ref':digest([key,item['subject_ref'],int(hours)]),
                  'training_ref':version,'entry_definition':'open_at_prepared_extremum_record_time',
                  'independent_validation':False}
                 for hours,stat in history['horizons'].items() if stat['n']]

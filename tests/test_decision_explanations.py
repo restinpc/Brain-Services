@@ -224,3 +224,23 @@ def test_previous_numeric_value_cannot_be_used_before_its_receipt():
     catalog.update([{'id':1,'date':at(0),'available_at':at(10),'value':1},
                     {'id':2,'date':at(1),'available_at':at(2),'value':2}],{'x':{'id':1,'event_type':'rate_hike'}})
     assert catalog.describe('1_1_0',at(5)) is None
+
+
+def test_hash_digits_do_not_authorize_numeric_facts():
+    from brain_explanations.editorial import validate_draft
+    from brain_explanations.contracts import EvidenceError
+    import pytest
+    subjects=[{'subject_ref':'999999abc','evidence_ref':'e','alignment':'supports',
+               'sources':[{'source_ref':'r','event_at':at(0),'content':{'value':3.63}}],'history':[]}]
+    claim={'subject_ref':'999999abc','evidence_refs':['e'],'kind':'basis','text':'Показатель составил 999999.'}
+    with pytest.raises(EvidenceError):validate_draft({'paragraphs':[{'claims':[claim]}]},subjects)
+    claim['text']='В 3 случаях наблюдалось снижение.'
+    with pytest.raises(EvidenceError):validate_draft({'paragraphs':[{'claims':[claim]}]},subjects)
+
+
+def test_factor_budget_preserves_weak_opposition_and_actual_support():
+    from brain_explanations.contracts import select_components
+    terms=[{'contribution':float(i),'key':str(i)} for i in range(10,20)]+[{'contribution':-.01,'key':'opposition'}]
+    assert len(select_components(terms,1.,6))==6
+    assert any(t['contribution']<0 for t in select_components(terms,1.,6))
+    assert any(t['contribution']>0 for t in select_components([{'contribution':-100.,'key':str(i)} for i in range(8)]+[{'contribution':1.,'key':'support'}],1.,6))

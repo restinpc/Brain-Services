@@ -64,7 +64,7 @@ def build_claims(evidence):
                 summary = russian_text(example.get('description_ru'))
                 if summary and example.get('semantic_status') in ('source_owned','verified_catalog') and utc(example['available_at'])<=cutoff and utc(example['event_at'])<=cutoff:
                     # Individual examples NEVER become the population of a group count.
-                    text = f'Один из исторических примеров этого сочетания публикаций: {summary.rstrip(".")}.'
+                    text = f'Один из исторических примеров в исходных данных: {summary.rstrip(".")}.'
                     add_claim(claims,subject,'illustration',[text],[example['source_ref']])
             for history in component.get('history',[]):
                 exact = history.get('subject_ref')==subject and history.get('fidelity')=='exact_predicate'
@@ -96,7 +96,7 @@ def build_claims(evidence):
                     text += ' Выборка невелика, поэтому я не считаю её достаточным подтверждением устойчивой закономерности.'
                 add_claim(claims,subject,'historical_statistics',[text],[history['evidence_ref']])
     # Market context cannot produce an explanation when no actual model basis survived.
-    if not any(c['role'].startswith('decision_') for c in claims):
+    if not any(c['role']=='decision_support' for c in claims):
         return []
     for item in evidence.get('market_context',[])[:2]:
         if item.get('kind')!='price_markout' or not item.get('available_at') or utc(item['available_at'])>cutoff or utc(item['end_at'])>cutoff:

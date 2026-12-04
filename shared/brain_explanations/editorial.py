@@ -6,7 +6,7 @@ unsupported output is replaced with the verified programmatic explanation.
 """
 import json
 import re
-from .contracts import EvidenceError, canonical, digest, number, utc
+from .contracts import EvidenceError, canonical, digest, number, utc, select_components
 from .narrative import heading,build_claims
 
 VERSION='brain-analyst-evidence-editor-v3'
@@ -57,7 +57,7 @@ VERIFY='''Ты проверяешь аналитический коммента�
 def packets(evidence,max_factors=6):
     signal=evidence['signal'];cutoff=min(utc(signal['decision_at']),utc(signal.get('evidence_cutoff',signal['decision_at'])));out=[]
     if not evidence.get('trace_reconciled'):return out
-    for term in evidence.get('components',[])[:max_factors]:
+    for rank,term in enumerate(select_components(evidence.get('components',[]),signal['score'],max_factors),1):
         if term.get('lineage_status')!='verified' or not isinstance(term.get('features'),list) or not term['features']:continue
         if any(not f.get('source_refs') for f in term['features']):continue
         sources=[]
@@ -85,15 +85,17 @@ def packets(evidence,max_factors=6):
             for name in ('mean_pct','median_pct'):number(stat[name])
             history.append({k:stat[k] for k in ('subject_ref','fidelity','role','objective','cutoff','latest_outcome_at',
                 'n','up','down','flat','horizon_hours','mean_pct','median_pct','evidence_ref','unavailable_at_entry',
-                'periods','training_ref','entry_definition','independent_validation') if k in stat})
+                'periods','training_ref','entry_definition','independent_validation','artifact_ref') if k in stat})
         labels=[f.get('description_ru') for f in term['features'] if f.get('semantic_status') in ('source_owned','verified_catalog') and f.get('description_ru')]
         if not (sources or labels):continue
         out.append({'subject_ref':term['subject_ref'],'evidence_ref':term['evidence_ref'],
+                    'importance_rank':rank,'evidence_scope':'verified_subset_of_actual_components',
                     'joint':bool(term.get('joint')),'alignment':'supports' if number(term['contribution'])*number(signal['score'])>0 else 'opposes',
                     'descriptions_ru':labels,'feature_stage':'learned_association','current_event_assertion_allowed':False,
                     # Encoding offsets remain in technical evidence. They are
                     # not event duration and add no verified market fact here.
-                    'feature_groups':[{'source_refs':f['source_refs']} for f in term['features']],
+                    'feature_groups':[{'source_refs':[s['source_ref'] for s in sources if s['source_ref'] in set(f['source_refs'])],
+                                       'coverage':'illustrative_examples_not_full_population'} for f in term['features']],
                     'examples_role':'illustrative_source_population','sources':sources,
                     'history':history,'history_scope':'source_population' if term.get('population_ref') else 'exact_feature_predicate'})
     # Ancillary context is admitted only after a source-grounded model basis.
@@ -121,6 +123,9 @@ def compact(subjects,max_bytes=18000):
     for subject in subjects:
         subject['sources']=subject['sources'][:2]
         subject['history']=[h for h in subject['history'] if h['horizon_hours'] in (1,6,24)][:3]
+        refs={subject['evidence_ref']}|{s['source_ref'] for s in subject['sources']}|{h['evidence_ref'] for h in subject['history']}
+        subject['verified_statements']=[c for c in subject.get('verified_statements',[]) if set(c['evidence_refs']).issubset(refs)]
+        for group in subject.get('feature_groups',[]):group['source_refs']=[ref for ref in group['source_refs'] if ref in refs]
     while len(canonical(subjects))>max_bytes:
         texts=[(len(v),s['content'],k) for sub in subjects for s in sub['sources']
                for k,v in s['content'].items() if k in ('text','body') and isinstance(v,str) and len(v)>100]
@@ -184,6 +189,7 @@ def validate_draft(draft,subjects):
             text=claim['text']
             if subject.get('scope')=='market_context' and claim['kind']!='market_context':raise EvidenceError('context cannot become model basis')
             if not isinstance(text,str):raise EvidenceError('invalid editorial text type')
+            if subject.get('importance_rank',1)>1 and re.search(r'основн|главн|решающ',text,re.I):raise EvidenceError('secondary factor cannot become primary reason')
             if re.search(r'мой\s+расч[её]тн\w*\s+сигнал|\b(?:BUY|SELL|Summary|Conclusion|CTX)\b|\b(?:покупаю|продаю|вош[её]л|вхожу|закрыл)\b',text,re.I):
                 raise EvidenceError('public direction or execution statement must be rendered by code')
             if subject.get('current_event_assertion_allowed') is False and re.search(r'текущ(?:ий|его|ему|им|ем|ая|ей|ую|ее)|сейчас|сегодня',text,re.I):
@@ -197,8 +203,22 @@ def validate_draft(draft,subjects):
             if claim['kind']=='statistics' and not subject['history']:raise EvidenceError('invented statistics')
             if claim['kind']=='statistics' and any(h.get('entry_definition')!='publication_time' for h in subject['history']) and re.search(r'после\s+(?:публикации|релиза|выхода)',text,re.I):
                 raise EvidenceError('observation horizon is not a publication-time reaction')
-            # Only numbers in this subject may enter this subject's sentences.
-            allowed=normalized_numbers(canonical(subject).decode())
+            if claim['kind']!='statistics' and re.search(r'\d+\s+(?:случа|наблюдени|раз\b)|медиан',text,re.I):
+                raise EvidenceError('sample statistics require an explicit statistical claim')
+            # Hashes/ids/technical receipts must NEVER authorize a numeric fact.
+            if claim['kind']=='statistics':
+                selected=[h for h in subject['history'] if h['evidence_ref'] in claim['evidence_refs']]
+                if len(selected)!=1:raise EvidenceError('one explicit statistical horizon required')
+                if selected[0].get('role')!='heldout_validation' and re.search(r'независим|вневыбор|отложенн',text,re.I):raise EvidenceError('uncertified independent validation claim')
+                numeric_basis={k:selected[0][k] for k in ('n','up','down','flat','horizon_hours','mean_pct','median_pct','periods') if k in selected[0]}
+            elif subject.get('scope')=='market_context':
+                context=subject['context'];source=context.get('source',{})
+                numeric_basis={'values':{k:context[k] for k in ('hours','entry','exit','change_pct','end_at') if k in context},
+                               'source':source.get('cells',{}),'event_at':source.get('event_at')}
+            else:
+                numeric_basis={'descriptions':subject.get('descriptions_ru',[]),
+                               'sources':[{'content':s['content'],'event_at':s['event_at'],'description_ru':s.get('description_ru')} for s in subject['sources']]}
+            allowed=normalized_numbers(canonical(numeric_basis).decode())
             for token in numeric_tokens(text):
                 value=float(token.replace(',','.'))
                 if value not in allowed:
@@ -207,6 +227,7 @@ def validate_draft(draft,subjects):
             if ident in seen:raise EvidenceError('duplicate editorial claim')
             seen.add(ident);claims.append({'claim_id':ident,**claim});roles.append((subject['alignment'],claim['kind']))
     if not claims or roles[0][1] not in ('basis','example'):raise EvidenceError('comment must start with model basis')
+    if not any(a=='supports' and k in ('basis','interpretation') for a,k in roles):raise EvidenceError('supporting decision basis omitted')
     if any(x['alignment']=='opposes' for x in subjects) and not any(a=='opposes' and k in ('basis','interpretation') for a,k in roles):raise EvidenceError('editorial opposition omitted')
     return claims
 
@@ -229,7 +250,7 @@ def edit(evidence,transport):
 
 def _edit(evidence,transport,audit):
     subjects=compact(packets(evidence))
-    if not subjects:raise EvidenceError('no source-grounded editorial subject')
+    if not subjects or not any(s['alignment']=='supports' for s in subjects):raise EvidenceError('no source-grounded supporting subject')
     request={'version':VERSION,'system':SYSTEM,'format':draft_schema(subjects),
              'input':{'signal':public_signal(evidence['signal']),'subjects':subjects}}
     audit['request']=request

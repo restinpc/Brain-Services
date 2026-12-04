@@ -59,4 +59,3 @@ class ArtifactStore:
         async with self.engine.connect() as conn:
             row=(await conn.execute(text('SELECT artifact_key FROM '+TABLE+' WHERE kind=:kind ORDER BY created_at DESC,artifact_key DESC LIMIT 1'),{'kind':kind})).first()
         return (row[0],await self.get(row[0])) if row else (None,None)
-
