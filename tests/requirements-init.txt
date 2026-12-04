@@ -1,0 +1,4 @@
+# Test-only additions to the service's existing FastAPI/NumPy/Numba environment.
+aiosqlite>=0.20
+sqlalchemy[asyncio]>=2.0,<2.2
+httpx>=0.27

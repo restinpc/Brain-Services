@@ -99,18 +99,24 @@ class InitCacheClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.compute_role, 'proxy-only')
         self.assertEqual(state.cache_role, 'reader-child')
 
-    async def test_default_child_remains_normal_compute_worker(self):
+    async def test_default_child_uses_canonical_owner_without_init_flag(self):
         state, scope = role_scope()
         self.assertFalse(await scope['_detect_cache_role'](state))
-        self.assertFalse(state.init_cache_client)
-        self.assertTrue(state.compute_worker)
-        self.assertEqual(state.compute_role, 'local-worker')
+        self.assertTrue(state.init_cache_client)
+        self.assertFalse(state.compute_worker)
+        self.assertEqual(state.compute_role, 'proxy-only')
 
     async def test_existing_explicit_proxy_override_remains_supported(self):
         state, scope = role_scope({'COMPUTE_WORKER': '0'})
         await scope['_detect_cache_role'](state)
-        self.assertFalse(state.init_cache_client)
+        self.assertTrue(state.init_cache_client)
         self.assertFalse(state.compute_worker)
+
+    async def test_child_compute_override_cannot_create_a_second_cache_owner(self):
+        state, scope = role_scope({'COMPUTE_WORKER': '1'})
+        await scope['_detect_cache_role'](state)
+        self.assertFalse(state.compute_worker)
+        self.assertTrue(state.init_cache_client)
 
     async def test_writer_ignores_client_flag_and_compute_disable(self):
         state, scope = role_scope({'CACHE_WRITER': '1', 'BRAIN_INIT_CACHE_CLIENT': '1',

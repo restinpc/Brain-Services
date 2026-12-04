@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
 import os
 import threading
+from queue import Empty
 
 def available_mib():
     available=None
@@ -41,7 +42,7 @@ class B1Pool:
     """Admission is an estimate, not a hard RSS cap. Bound queued results too."""
     _lease=threading.Lock()
     def __init__(self,**settings):self.settings=settings;self.workers=admission(**settings)
-    def run(self,jobs,fn):
+    def run(self,jobs,fn,*,events=None):
         if not self._lease.acquire(blocking=False):raise RuntimeError('EML B1 pool already running')
         try:
             with ThreadPoolExecutor(max_workers=self.workers,thread_name_prefix='eml-b1') as pool:
@@ -65,11 +66,21 @@ class B1Pool:
                 fill()
                 try:
                     while pending:
-                        done,_=wait(tuple(pending),return_when=FIRST_COMPLETED)
+                        done,_=wait(tuple(pending),timeout=.1 if events is not None else None,return_when=FIRST_COMPLETED)
+                        if events is not None:
+                            while True:
+                                try:ready=events.get_nowait()
+                                except Empty:break
+                                yield None,ready
                         for f in done:
                             job=pending.pop(f)
                             yield job,f.result()
                         fill()
+                    if events is not None:
+                        while True:
+                            try:ready=events.get_nowait()
+                            except Empty:break
+                            yield None,ready
                 finally:
                     for f in pending:f.cancel()
         finally:self._lease.release()

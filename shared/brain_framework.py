@@ -2689,26 +2689,11 @@ async def _detect_cache_role(s: _State) -> bool:
     s.cache_writer = is_writer
     s.cache_role = "writer-brain1" if is_writer else "reader-child"
 
-    # A child is a local compute worker by default. This is the critical separation
-    # from CACHE_WRITER: only Brain 1 owns cache administration, but the node that
-    # actually serves /values is allowed to run model() for a MISS. This removes the
-    # child -> Brain 1 -> child/PHP 600-second timeout chain.
-    compute_override = _env_bool_override("COMPUTE_WORKER")
-    if is_writer:
-        # The cache owner must always be able to satisfy a direct request itself.
-        compute_worker = True
-        compute_source = "cache-writer-required"
-    elif compute_override is None:
-        compute_worker = True
-        compute_source = "default-local-child"
-    else:
-        compute_worker = bool(compute_override)
-        compute_source = "COMPUTE_WORKER env"
-
-    s.init_cache_client = not is_writer and _env_bool_override("BRAIN_INIT_CACHE_CLIENT") is True
-    if s.init_cache_client:
-        compute_worker = False
-        compute_source = "B1-only Init cache client"
+    # All ordinary child requests share B1's cache and compute owner as well.
+    # The legacy metadata name remains compatible with already installed clients.
+    compute_worker = is_writer
+    compute_source = "canonical-cache-owner"
+    s.init_cache_client = not is_writer
     s.compute_worker = compute_worker
     s.compute_role = "local-worker" if compute_worker else "proxy-only"
     s.cache_upstream_url = _build_cache_upstream_url(s.PORT)
@@ -5655,7 +5640,7 @@ def build_app(model_module) -> FastAPI:
 
     # ── _fill_worker ──────────────────────────────────────────────────────────
 
-    async def _fill_worker(pairs, days, date_from_str, date_to_str, types, params, batch_size):
+    async def _fill_worker(pairs, days, date_from_str, date_to_str, types, params, batch_size, *, planned_tasks=None, init_mode=False):
         s = _copy.copy(_framework_state)
         s._ml_active_cache = dict(_framework_state._ml_active_cache)
         for name in ('rates', 'np_rates', 'global_rates', 'global_rates_dates', 'last_rates_refresh'):
@@ -5698,10 +5683,25 @@ def build_app(model_module) -> FastAPI:
 
             # Build one consistent data snapshot for the whole fill.  The previous
             # ML path refreshed rates before every batch and repeatedly hit MySQL.
-            await _refresh_simple_rates(s)
+            if planned_tasks is None:await _refresh_simple_rates(s)
 
             pd_slots       = [(p, d) for p in pairs for d in days]
             type_var_slots = [(tp, var, param) for tp in types for var in s.VAR_RANGE for param in params]
+            planned_dates = None
+            if planned_tasks is not None:
+                # Ready checkpoint groups are exact task sets, never a Cartesian
+                # expansion of dates/params which could fit unfinished work.
+                if _ordered_fill_control(s)[0] or s.USE_ML_VALUES:
+                    raise RuntimeError('Exact ready groups require a stateless values adapter')
+                planned_dates = {}
+                for task in planned_tasks:
+                    key = (task['pair'], task['day'], task['type'], task['var'], task['param'])
+                    dates = planned_dates.setdefault(key, set())
+                    date = _parse_date(task['date'])
+                    if date is None or date in dates:raise ValueError('Invalid or duplicate planned cache task')
+                    dates.add(date)
+                pd_slots = list(dict.fromkeys(key[:2] for key in planned_dates))
+                type_var_slots = list(dict.fromkeys(key[2:] for key in planned_dates))
             total_slots    = len(pd_slots) * len(type_var_slots)
 
             total_candles = sum(
@@ -5710,7 +5710,7 @@ def build_app(model_module) -> FastAPI:
                     and (dt_to   is None or r["date"] <= dt_to))
                 for p, d in pd_slots
             )
-            total  = total_candles * len(type_var_slots)
+            total  = len(planned_tasks) if planned_tasks is not None else total_candles * len(type_var_slots)
             done   = skipped = errors = 0
             completed_slots = 0
             _framework_state.fill_status = s.fill_status = {
@@ -5733,7 +5733,7 @@ def build_app(model_module) -> FastAPI:
                     break
 
                 tbl = _rates_table(pair_id, day_flag)
-                await _refresh_rates(tbl, s)
+                if planned_tasks is None:await _refresh_rates(tbl, s)
                 all_rows = s.global_rates.get(tbl, [])
                 candles  = [r for r in all_rows
                             if (dt_from is None or r["date"] >= dt_from)
@@ -5835,7 +5835,7 @@ def build_app(model_module) -> FastAPI:
                 # AUTO-3/4/5: exact fused path for the standard wrappers used by
                 # services 53, 56 and 62-70. Detection and result validation are automatic;
                 # custom models continue through the generic implementation below.
-                _fast_slots = [(t, v) for t, v, prm in type_var_slots] if all(prm == "" for _, _, prm in type_var_slots) else []
+                _fast_slots = [(t, v) for t, v, prm in type_var_slots] if planned_dates is None and all(prm == "" for _, _, prm in type_var_slots) else []
                 _fast_handled, _fast_done, _fast_skipped, _fast_errors = (
                     await _try_fill_standard_fast(
                         pair_id, day_flag, candles, _fast_slots, cached_by_hash,
@@ -5862,6 +5862,12 @@ def build_app(model_module) -> FastAPI:
                 async def _fill_one_slot(calc_type: int, var: int, calc_param: str) -> None:
                     nonlocal done, skipped, errors, completed_slots
 
+                    slot_candles = candles
+                    if planned_dates is not None:
+                        allowed = planned_dates.get((pair_id, day_flag, calc_type, var, calc_param), set())
+                        slot_candles = [c for c in candles if c['date'] in allowed]
+                        if len(slot_candles) != len(allowed):raise RuntimeError('INIT_PLANNED_RATES_MISSING')
+
                     extra       = {"type": calc_type, "var": var, "param": calc_param}
                     params_json = _json.dumps(extra, ensure_ascii=False)
 
@@ -5884,11 +5890,11 @@ def build_app(model_module) -> FastAPI:
                                     f"   state reset t={calc_type} v={var}: {_reset_exc}",
                                     s.NODE_NAME, level="warning", force=True,
                                 )
-                        to_fetch = sorted(candles, key=lambda c: c["date"])
-                        skipped_local = sum(1 for c in candles if c["date"] in cached)
+                        to_fetch = sorted(slot_candles, key=lambda c: c["date"])
+                        skipped_local = sum(1 for c in slot_candles if c["date"] in cached)
                     else:
-                        to_fetch = [c for c in candles if c["date"] not in cached]
-                        skipped_local = len(candles) - len(to_fetch)
+                        to_fetch = [c for c in slot_candles if c["date"] not in cached]
+                        skipped_local = len(slot_candles) - len(to_fetch)
                     async with _slot_lock:
                         skipped += skipped_local
 
@@ -6149,8 +6155,10 @@ def build_app(model_module) -> FastAPI:
                                     """), insert_rows)
                             except Exception as e:
                                 log(f"   bulk insert: {e}", s.NODE_NAME, level="warning")
+                                # A failed commit is never durable cache progress.
+                                raise
                         async with _slot_lock:
-                            done += batch_done
+                            done += len(insert_rows)
                             s.fill_status.update({"done": done, "skipped": skipped, "errors": errors})
                         log(f"  [{instr_label} t={calc_type}/v={var}/p={calc_param!r}] "
                             f"{done}/{total} err={errors}", s.NODE_NAME, force=True)
@@ -6197,6 +6205,7 @@ def build_app(model_module) -> FastAPI:
         })
         log(f" fill_cache {state}: done={done} skip={skipped} err={errors}",
             s.NODE_NAME, force=True)
+        if init_mode:return
 
         # ── Авто-бэктест ──────────────────────────────────────────────────────
         if not s.fill_cancel.is_set():
@@ -6646,6 +6655,7 @@ def build_app(model_module) -> FastAPI:
             "mode": MODE, "name": s.NODE_NAME, "text": s.SERVICE_TEXT,
             "service_id": s.SERVICE_ID,
             "metadata": {
+                "init_contract":      getattr(app.state, 'init_contract', None),
                 "framework_version":  FRAMEWORK_VERSION,
                 "framework_sha":      _FRAMEWORK_SHA256,
                 "framework_loaded_at": _FRAMEWORK_LOADED_AT,

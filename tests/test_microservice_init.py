@@ -76,7 +76,7 @@ class InitTests(unittest.TestCase):
   state.update(changes);return state
  def test_complete_writer_checkpoint_skips_cache_preparation(self):
   state,calls=self.run_writer_checkpoint(self.writer_checkpoint(),'b'*32,'READY')
-  self.assertEqual(state['cache']['done'],4);self.assertEqual(calls,[])
+  self.assertEqual(state['cache']['done'],16);self.assertEqual(calls,[])
  def test_completed_writer_checkpoint_rejects_bad_scope_and_progress(self):
   invalid=(self.writer_checkpoint(publication_done=15),self.writer_checkpoint(done='4'),self.writer_checkpoint(plan_hash='different'),self.writer_checkpoint(error='stale error'))
   for index,checkpoint in enumerate(invalid):
@@ -88,17 +88,10 @@ class InitTests(unittest.TestCase):
   for index,checkpoint_state in enumerate(('error','interrupted','running')):
    with self.subTest(state=checkpoint_state):
     state,calls=self.run_writer_checkpoint(self.writer_checkpoint(state=checkpoint_state,done=0,publication_done=0),'d'*31+format(index,'x'),'READY')
-    self.assertEqual(calls,[4]);self.assertEqual(state['cache']['done'],4)
- def test_child_only_reads_canonical_cache(self):
+    self.assertEqual(calls,[16]);self.assertEqual(state['cache']['done'],16)
+ def test_child_init_is_rejected_without_work(self):
   self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
-  self.cache.update({i:{'x':i} for i in range(16)})
-  self.start();s=self.wait('READY');self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[])
- def test_canonical_writer_uses_transport_job_not_node_id_or_list_order(self):
-  reports=[{'transport_job_id':4,'node':15},{'transport_job_id':1,'node':12},{'transport_job_id':3,'node':14},{'transport_job_id':2,'node':13}]
-  self.assertEqual(impl.canonical_writer_report(reports,self.cfg)['node'],12)
- def test_canonical_writer_mapping_fails_closed(self):
-  with self.assertRaisesRegex(RuntimeError,'INIT_CANONICAL_WRITER_MAPPING_INVALID'):
-   impl.canonical_writer_report([{'transport_job_id':1}]*4,self.cfg)
+  self.assertEqual(self.start().status_code,403);self.assertEqual(self.calls,[])
  def test_transport_parser_ignores_only_final_truncated_record(self):
   valid={'stage':'CACHE','identity':'i'}
   raw='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:'+json.dumps(valid)+'\nBRAIN_INIT:{"stage":"CACHE","cache":{'})
@@ -113,59 +106,6 @@ class InitTests(unittest.TestCase):
   with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(complete_bad,1)
   non_object='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:null'})
   with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(non_object,1)
- def test_cache_barrier_waits_for_child_error_then_recovers(self):
-  self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
-  self.cache.update({i:{'x':i} for i in range(16)})
-  identity=impl.digest('fixed');plan_hash=impl.digest([{'i':i} for i in range(16)]);polls={'cache':0}
-  async def peer_handler(cfg,state,rows):
-   if state.get('stage')=='DATASET_READY':return [dict(r,stage='DATASET_READY',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
-   if state.get('stage')=='CACHE_VERIFIED':
-    polls['cache']+=1
-    if polls['cache']==1:
-     return [dict(r,stage='ERROR',error='prior child wait timed out') if r['transport_job_id']==cfg['jobs'][1] else dict(r,stage='CACHE_VERIFIED',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
-    return [dict(r,stage='CACHE_VERIFIED',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
-   return [dict(r,stage='CACHE',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
-  self.peer_handler=peer_handler
-  real_sleep=asyncio.sleep
-  async def fast_sleep(_seconds):await real_sleep(.001)
-  with mock.patch.object(impl.asyncio,'sleep',fast_sleep):
-   self.start();s=self.wait('READY')
-  self.assertGreaterEqual(polls['cache'],2);self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[])
- def test_child_wait_ignores_sibling_error_while_canonical_writer_advances(self):
-  self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
-  identity=impl.digest('fixed');plan_hash=impl.digest([{'i':i} for i in range(16)])
-  polls={'n':0}
-  async def peer_handler(cfg,state,rows):
-   polls['n']+=1
-   if polls['n']==1:
-    return [dict(r,stage='DATASET_READY',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
-   if polls['n']>=4:
-    return [dict(r,stage='CACHE_VERIFIED',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
-   out=[]
-   for r in rows:
-    if r['transport_job_id']==cfg['jobs'][0]:out.append(dict(r,stage='CACHE',identity=identity,plan_hash=plan_hash,total=16,cache={'publication_done':245026+polls['n'],'eml_prewarm':{'checkpoints_done':7}}))
-    elif r['transport_job_id']==cfg['jobs'][2]:out.append(dict(r,stage='ERROR',error='prior child wait timed out'))
-    else:out.append(dict(r,stage='CACHE',identity=identity,plan_hash=plan_hash,total=16))
-   if polls['n']>=3:self.cache.update({i:{'x':i} for i in (2,6,10,14)})
-   return out
-  self.peer_handler=peer_handler
-  real_sleep=asyncio.sleep
-  async def fast_sleep(_seconds):await real_sleep(.001)
-  with mock.patch.object(impl.asyncio,'sleep',fast_sleep):
-   self.start();s=self.wait('READY')
-  self.assertGreaterEqual(polls['n'],3);self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,[])
- def test_child_wait_fails_when_canonical_writer_errors(self):
-  self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
-  identity=impl.digest('fixed');plan_hash=impl.digest([{'i':i} for i in range(16)])
-  async def peer_handler(cfg,state,rows):
-   if state.get('stage')=='DATASET_READY':return [dict(r,stage='DATASET_READY',identity=identity,plan_hash=plan_hash,total=16) for r in rows]
-   return [dict(r,stage='ERROR',error='writer failed') if r['transport_job_id']==cfg['jobs'][0] else dict(r,stage='CACHE') for r in rows]
-  self.peer_handler=peer_handler
-  real_sleep=asyncio.sleep
-  async def fast_sleep(_seconds):await real_sleep(.001)
-  with mock.patch.object(impl.asyncio,'sleep',fast_sleep):
-   self.start();s=self.wait('ERROR')
-  self.assertIn('Init cache publisher failed',s['error'])
  def test_partial_canonical_cache_is_reused_by_owner(self):
   self.cache.update({i:{'x':i} for i in range(8)})
   self.start();self.wait('READY');self.assertEqual(self.calls,list(range(8,16)))
@@ -176,25 +116,13 @@ class InitTests(unittest.TestCase):
  def test_symlink(self):
   target=self.dir/'other.json';self.req.rename(target);self.req.symlink_to(target);self.assertEqual(self.start().status_code,403)
  def test_invalid_run(self):self.assertEqual(self.client.get('/brain_init/status?run=../a',headers=self.headers).status_code,400)
- def test_full_cycle_and_partition(self):
-  self.start();s=self.wait('READY');self.assertEqual(s['cache']['done'],4);self.assertEqual(self.calls,list(range(16)))
+ def test_full_cycle_has_one_complete_plan(self):
+  self.start();s=self.wait('READY');self.assertEqual(s['cache']['done'],16);self.assertEqual(self.calls,list(range(16)))
  def test_duplicate_and_ready_noop(self):
   self.start();self.start();self.wait('READY');self.start();self.assertEqual(self.calls,list(range(16)))
  def test_resume_only_unfinished(self):
   self.inject_failure=4;self.start();s=self.wait('ERROR');self.assertEqual(s['cache']['done'],0)
   self.inject_failure=None;self.start();self.wait('READY');self.assertEqual(self.calls,list(range(16)))
- def test_data_mismatch_blocks_cache(self):
-  self.bad_peers=True;self.start()
-  for _ in range(200):
-   if 'converging' in str(self.state().get('detail')):break
-   time.sleep(.01)
-  self.assertIn('converging',str(self.state().get('detail')));self.assertEqual(self.calls,[])
-  self.bad_peers=False
-  # The existing 10s readiness interval is intentional, without a new Init job.
-  for _ in range(1500):
-   if self.state()['stage']=='READY':break
-   time.sleep(.01)
-  self.assertEqual(self.state()['stage'],'READY');self.assertEqual(self.calls,list(range(16)))
  def test_readback_required(self):
   self.bad_readback=True;self.start();s=self.wait('ERROR');self.assertIn('READBACK',s['error']);self.assertEqual(s['cache']['done'],0)
  def test_completeness_failure(self):
