@@ -250,3 +250,13 @@ def test_invalid_instrument_is_withheld_without_poison_retry_loop():
     from brain_explanations.pipeline import generate
     result=generate({'signal':{'instrument':'<script>','score':1.}})
     assert result['mode']=='withheld' and result['text']==''
+
+
+def test_eml_scalar_output_is_explained_as_a_whole_source_combination():
+    from brain_explanations.editorial import packets
+    evidence={'trace_reconciled':True,'signal':{'instrument':'EUR/USD','score':1.,'decision_at':at(10)},
+      'components':[{'subject_ref':'s','evidence_ref':'e','lineage_status':'verified','contribution':1.,'joint':False,
+        'features':[{'stage':'eml_linear_combination','source_refs':['r'],'description_ru':'Историческое сочетание показателей','semantic_status':'verified_catalog'}],
+        'examples':[],'history':[]}]}
+    subject=packets(evidence)[0]
+    assert subject['joint'] is True and subject['transformation_scope']=='mixed_sources'

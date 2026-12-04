@@ -90,7 +90,9 @@ def packets(evidence,max_factors=6):
         if not (sources or labels):continue
         out.append({'subject_ref':term['subject_ref'],'evidence_ref':term['evidence_ref'],
                     'importance_rank':rank,'evidence_scope':'verified_subset_of_actual_components',
-                    'joint':bool(term.get('joint')),'alignment':'supports' if number(term['contribution'])*number(signal['score'])>0 else 'opposes',
+                    'joint':bool(term.get('joint')) or any(f.get('stage')=='eml_linear_combination' for f in term['features']),
+                    'transformation_scope':'mixed_sources' if any(f.get('stage')=='eml_linear_combination' for f in term['features']) else 'native_feature_or_combination',
+                    'alignment':'supports' if number(term['contribution'])*number(signal['score'])>0 else 'opposes',
                     'descriptions_ru':labels,'feature_stage':'learned_association','current_event_assertion_allowed':False,
                     # Encoding offsets remain in technical evidence. They are
                     # not event duration and add no verified market fact here.
