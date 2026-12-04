@@ -9,9 +9,10 @@ theme union. This is independent of configured theme families. Fully parsed
 GKG records therefore need no duplicate RAW feature fields. Missing/partial
 typed inputs retain their required fallbacks. Event and mention numeric inputs
 are unchanged. All typed GKG columns and observation
-identities retain their existing contract. Malformed feature/encoding input
-raises bounded diagnostics instead of losing the source and storing a partial
-interpretation. Replays do not rewrite existing payloads.
+identities retain their existing contract. Following canonical ingestion policy,
+incomplete auxiliary feature/encoding interpretation retains the full original
+source with explicit diagnostics; these records are never compacted by this
+rule. Replays do not rewrite existing payloads.
 
 Existing Model100 readers already implement these typed-field precedence/union
 rules. No training, Init, cached context, learned state, or reader code change
