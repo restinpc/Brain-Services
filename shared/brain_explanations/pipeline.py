@@ -22,12 +22,16 @@ def prepare(evidence):
 
 def generate(evidence, transport=None, *, editorial=True):
     """Called exclusively by an off-path worker, never from /values or Details."""
-    try:final=number(evidence['signal']['score'])
-    except (ValueError,TypeError,KeyError):final=0
+    invalid_reason='no_final_direction'
+    try:
+        final=number(evidence['signal']['score'])
+        from .narrative import heading
+        heading(evidence['signal'])
+    except (ValueError,TypeError,KeyError):final=0;invalid_reason='invalid_signal'
     if not final:
         return {'schema':'brain-analytical-comment-v1','signal':evidence.get('signal',{}),
                 'evidence_sha256':digest(evidence),'evidence':evidence,'mode':'withheld','text':'',
-                'validation':{'accepted':False,'reason':'no_final_direction'},'llm':None,'claims':[],
+                'validation':{'accepted':False,'reason':invalid_reason},'llm':None,'claims':[],
                 'prompt_version':PROMPT_VERSION}
     preparation_error=None
     try:claims,request=prepare(evidence)

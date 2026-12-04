@@ -244,3 +244,9 @@ def test_factor_budget_preserves_weak_opposition_and_actual_support():
     assert len(select_components(terms,1.,6))==6
     assert any(t['contribution']<0 for t in select_components(terms,1.,6))
     assert any(t['contribution']>0 for t in select_components([{'contribution':-100.,'key':str(i)} for i in range(8)]+[{'contribution':1.,'key':'support'}],1.,6))
+
+
+def test_invalid_instrument_is_withheld_without_poison_retry_loop():
+    from brain_explanations.pipeline import generate
+    result=generate({'signal':{'instrument':'<script>','score':1.}})
+    assert result['mode']=='withheld' and result['text']==''
