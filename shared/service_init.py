@@ -1,10 +1,10 @@
 """Opt-in Init contract; uses the service's existing values/cache implementation.
 
 No model training, clearing, service restarts or source dataset mutation.
-Only the existing values-cache and canonical Init metadata need table creation.
+Uses the existing values-cache; Init creates no shared manifest tables.
 The root AdminShell worker authorizes a run through a private local request file.
 """
-import asyncio,datetime,decimal,hashlib,json,os,pathlib,re,fcntl,time,zlib
+import asyncio,datetime,decimal,hashlib,json,os,pathlib,re,fcntl,time
 from fastapi import HTTPException,Request
 
 ROOT=pathlib.Path('/var/lib/brain-service-init')
@@ -27,121 +27,6 @@ def canonical(value):
  return json.dumps(value,default=encode,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False)
 def digest(value):return hashlib.sha256(canonical(value).encode()).hexdigest()
 
-async def canonical_plan(engine,service_id,cfg,prepared=None,cached=None):
- """B1 publishes one immutable, paged run manifest through the existing SUPER DB.
-
- Children only SELECT this metadata; it contains task/cache keys, not source
- datasets or credentials. The current header is committed after all pages.
- Previous attempts remain immutable when an explicitly resumed run gets new jobs.
- """
- from sqlalchemy import text
- writer=cfg['node_index']==0
- if prepared is not None and not writer:raise PermissionError('INIT_PLAN_B1_ONLY')
- scope={'service_id':service_id,'run':cfg['run']}
- table='brain_service_init_manifest'
- if prepared is not None:
-  async with engine.begin() as conn:
-   budget=(await conn.execute(text('SELECT @@session.lock_wait_timeout'))).scalar_one()
-   try:
-    await conn.execute(text('SET SESSION lock_wait_timeout=1'))
-    await conn.execute(text('CREATE TABLE IF NOT EXISTS '+table+' ('
-     'service_id INT NOT NULL,run CHAR(32) CHARACTER SET ascii NOT NULL,'
-     'manifest CHAR(64) CHARACTER SET ascii NOT NULL,part INT NOT NULL,'
-     'sha256 CHAR(64) CHARACTER SET ascii NOT NULL,payload MEDIUMBLOB NOT NULL,'
-     'PRIMARY KEY(service_id,run,manifest,part)) ENGINE=InnoDB'))
-   finally:await conn.execute(text('SET SESSION lock_wait_timeout='+str(int(budget))))
- async def read(conn,manifest,part,current=False):
-  row=(await conn.execute(text('SELECT sha256,payload FROM '+table+
-   ' WHERE service_id=:service_id AND run=:run AND manifest=:manifest AND part=:part'+(' FOR UPDATE' if current else '')),
-   dict(scope,manifest=manifest,part=part))).fetchone()
-  if row is None:return None
-  decoder=zlib.decompressobj();raw=decoder.decompress(bytes(row[1]),1024*1024+1)
-  if not decoder.eof or decoder.unused_data:raise RuntimeError('INIT_MANIFEST_ENCODING_INVALID')
-  if len(raw)>1024*1024 or hashlib.sha256(raw).hexdigest()!=row[0]:raise RuntimeError('INIT_MANIFEST_CHECKSUM_INVALID')
-  return json.loads(raw)
- try:
-  async with engine.connect() as conn:header=await read(conn,'0'*64,-1)
- except Exception as exc:
-  if prepared is None and getattr(getattr(exc,'orig',None),'args',())[0:1]==(1146,):
-   raise HTTPException(503,'Waiting for B1 canonical Init plan') from exc
-  raise
- binding={'service_id':service_id,'run':cfg['run'],'config_sha':cfg['config_sha'],'jobs':cfg['jobs']}
- previous_header=header
- if header is not None and any(header.get(k)!=v for k,v in binding.items()):
-  if prepared is None:raise HTTPException(503,'Waiting for B1 canonical Init plan')
-  header=None
- if prepared is not None:
-  if len(prepared.get('cache_locators',[]))!=len(prepared['tasks']):raise RuntimeError('INIT_CACHE_LOCATORS_INCOMPLETE')
-  identity=digest(prepared['identity']);plan_hash=digest(prepared['tasks'])
-  if header is not None:
-   if header['identity_sha256']!=identity or header['plan_hash']!=plan_hash or header['locators_sha256']!=digest(prepared['cache_locators']):raise RuntimeError('INIT_CANONICAL_PLAN_CHANGED')
-   prepared['_manifest_id']=header['manifest']
-   return prepared
-  pages=[]
-  for index in range(0,len(prepared['tasks']),256):
-   raw=canonical({'tasks':prepared['tasks'][index:index+256],
-    'cache_locators':prepared['cache_locators'][index:index+256]}).encode()
-   if len(raw)>1024*1024:raise RuntimeError('INIT_MANIFEST_PAGE_TOO_LARGE')
-   pages.append((hashlib.sha256(raw).hexdigest(),zlib.compress(raw)))
-  # Identity dictionaries (weights and canonical URL maps) can exceed one bounded
-  # metadata row too. Reuse the same immutable pages, preserving their exact JSON.
-  identity_text=canonical(prepared['identity']);identity_pages=[]
-  for index in range(0,len(identity_text),65536):
-   raw=canonical({'identity_fragment':identity_text[index:index+65536]}).encode()
-   if len(raw)>1024*1024:raise RuntimeError('INIT_MANIFEST_PAGE_TOO_LARGE')
-   identity_pages.append((hashlib.sha256(raw).hexdigest(),zlib.compress(raw)))
-  header=dict(binding,version=3,identity_sha256=identity,
-   plan_hash=plan_hash,total=len(prepared['tasks']),summary=prepared['summary'],
-   locators_sha256=digest(prepared['cache_locators']),
-   cache_namespace=prepared.get('cache_namespace'),worker_host=prepared.get('worker_host'),
-   page_hashes=[p[0] for p in pages],identity_page_hashes=[p[0] for p in identity_pages])
-  manifest=digest(header);header['manifest']=manifest
-  raw_header=canonical(header).encode()
-  if len(raw_header)>1024*1024:raise RuntimeError('INIT_MANIFEST_HEADER_TOO_LARGE')
-  async with engine.begin() as conn:
-   for part,(checksum,payload) in list(enumerate(pages))+[(-2-i,p) for i,p in enumerate(identity_pages)]:
-    await conn.execute(text('INSERT IGNORE INTO '+table+' VALUES '
-     '(:service_id,:run,:manifest,:part,:sha256,:payload)'),
-     dict(scope,manifest=manifest,part=part,sha256=checksum,payload=payload))
-    page=await read(conn,manifest,part)
-    if page is None or digest(page)!=checksum:raise RuntimeError('INIT_MANIFEST_PAGE_WRITE_MISMATCH')
-   params=dict(scope,manifest='0'*64,sha256=hashlib.sha256(raw_header).hexdigest(),payload=zlib.compress(raw_header))
-   if previous_header is None:
-    await conn.execute(text('INSERT IGNORE INTO '+table+' VALUES '
-     '(:service_id,:run,:manifest,-1,:sha256,:payload)'),params)
-   else:
-    params['previous']=digest(previous_header)
-    await conn.execute(text('UPDATE '+table+' SET sha256=:sha256,payload=:payload '
-     'WHERE service_id=:service_id AND run=:run AND manifest=:manifest AND part=-1 AND sha256=:previous'),params)
-   # Claim/readback also protects independent HTTP workers, not just coroutines.
-   published=await read(conn,'0'*64,-1,current=True)
-   if published is None or digest(published)!=params['sha256']:raise RuntimeError('INIT_CANONICAL_PLAN_CHANGED')
-  prepared['_manifest_id']=manifest
-  return prepared
- if header is None:raise HTTPException(503,'Waiting for B1 canonical Init plan')
- if header.get('version') not in (2,3):raise RuntimeError('INIT_MANIFEST_VERSION_INVALID')
- manifest=header['manifest'];proof=dict(header);proof.pop('manifest')
- if digest(proof)!=manifest:raise RuntimeError('INIT_MANIFEST_IDENTITY_INVALID')
- if cached is not None and cached.get('_manifest_id')==manifest:return cached
- tasks=[];locators=[];identity_fragments=[]
- async with engine.connect() as conn:
-  if header['version']==3:
-   for index,checksum in enumerate(header['identity_page_hashes']):
-    page=await read(conn,manifest,-2-index)
-    if page is None or digest(page)!=checksum:raise RuntimeError('INIT_MANIFEST_IDENTITY_PAGE_MISSING_OR_CHANGED')
-    fragment=page.get('identity_fragment')
-    if set(page)!= {'identity_fragment'} or not isinstance(fragment,str) or len(fragment)>65536:raise RuntimeError('INIT_MANIFEST_IDENTITY_FRAGMENT_INVALID')
-    identity_fragments.append(fragment)
-  for part,checksum in enumerate(header['page_hashes']):
-   page=await read(conn,manifest,part)
-   if page is None or digest(page)!=checksum:raise RuntimeError('INIT_MANIFEST_PAGE_MISSING_OR_CHANGED')
-   if len(page['tasks'])!=len(page['cache_locators']):raise RuntimeError('INIT_CACHE_LOCATORS_INCOMPLETE')
-   tasks.extend(page['tasks']);locators.extend(page['cache_locators'])
- identity_value=json.loads(''.join(identity_fragments)) if header['version']==3 else header['identity']
- if len(tasks)!=header['total'] or digest(tasks)!=header['plan_hash'] or digest(locators)!=header['locators_sha256'] or digest(identity_value)!=header['identity_sha256']:
-  raise RuntimeError('INIT_MANIFEST_PLAN_INVALID')
- return {'identity':identity_value,'tasks':tasks,'cache_locators':locators,'_manifest_id':manifest,
-  'summary':header['summary'],'cache_namespace':header['cache_namespace'],'worker_host':header['worker_host']}
 def cache_end(cfg, live_cutoff, fresh_lag_days):
  """Freeze this Init's eligible calendar range; subsequent new days are separate work."""
  end=min(datetime.datetime.fromisoformat(cfg['date_to']),live_cutoff)
@@ -161,6 +46,21 @@ async def read_canonical_cache(task,central,local=None):
  args=(url,task['pair'],task['day'],date,loc['params_hash'])
  return await _cache_get(central,*args,table)
 
+def unique_cache_plan(p):
+ """Keep the frozen manifest, but execute identical cache requests only once."""
+ indices={};tasks=[];locators=[]
+ for index,task in enumerate(p['tasks']):
+  key=canonical(task)
+  if key in indices:
+   if 'cache_locators' in p and p['cache_locators'][index]!=locators[indices[key]]:
+    raise RuntimeError('INIT_DUPLICATE_CACHE_LOCATOR_CONFLICT')
+   continue
+  indices[key]=len(tasks);tasks.append(task)
+  if 'cache_locators' in p:locators.append(p['cache_locators'][index])
+ out=dict(p,tasks=tasks)
+ if 'cache_locators' in p:out['cache_locators']=locators
+ return out
+
 async def verified_cache_indices(engine,p):
  """Bounded B1 readback of exact plan keys; no child storage or model calls."""
  from collections import defaultdict
@@ -179,14 +79,14 @@ async def verified_cache_indices(engine,p):
    for n,(index,task,loc) in enumerate(items):
     date=datetime.datetime.fromisoformat(task['date']);checksum=loc['params_hash']
     params['d'+str(n)]=date;params['h'+str(n)]=checksum
-    marks.append('(:d'+str(n)+',:h'+str(n)+')');wanted[(date,checksum)]=index
+    marks.append('(:d'+str(n)+',:h'+str(n)+')');wanted.setdefault((date,checksum),[]).append(index)
    async with engine.connect() as conn:
     rows=(await conn.execute(text('SELECT date_val,params_hash,result_json FROM `'+table+'` WHERE service_url=:url AND pair=:pair AND day_flag=:day AND (date_val,params_hash) IN ('+','.join(marks)+')'),params)).all()
    for date,checksum,raw in rows:
     value=_rj_decode(raw)
     if not isinstance(value,dict):raise RuntimeError('INIT_CACHE_PAYLOAD_INVALID')
     digest(value)
-    found.add(wanted[(date,checksum)])
+    found.update(wanted[(date,checksum)])
  return found
 def atomic(path,value):
  tmp=path.with_name(path.name+'.'+str(os.getpid())+'.tmp')
@@ -253,16 +153,9 @@ def install(app,service_id,plan,compute,cache_read,peers=None,prepare_cache=None
  """
  app.state.init_contract=INIT_CONTRACT
  tasks=set()
- frozen={}
  async def run_plan(cfg):
   if cfg['node_index']!=0:raise RuntimeError('INIT_B1_ONLY')
-  if plan_engine is None:
-   return await plan(cfg)
-  key=(cfg['run'],tuple(cfg['jobs']))
-  prepared=await plan(cfg) if cfg['node_index']==0 else None
-  p=await canonical_plan(plan_engine,service_id,cfg,prepared,cached=frozen.get(key))
-  frozen[key]=p
-  return p
+  return await plan(cfg)
  async def read_task(p,index):
   task=p['tasks'][index]
   if 'cache_locators' in p:task=dict(task,_init_locator=p['cache_locators'][index])
@@ -296,7 +189,7 @@ def install(app,service_id,plan,compute,cache_read,peers=None,prepare_cache=None
      type(state.get('done')) is int and type(state.get('total')) is int and
      state['done']==state['total']==selected_total and 0<=selected_total<=task_total and state.get('cache_role')=='writer-brain1' and
      type(state.get('publication_done')) is int and type(state.get('publication_total')) is int and
-     state['publication_done']==state['publication_total']==task_total
+     state['publication_done']==state['publication_total'] and state['publication_total'] in (task_total,len(unique_cache_plan(p)['tasks']))
     )
     if not reuse_completed_writer:raise RuntimeError('INIT_COMPLETED_WRITER_CHECKPOINT_INVALID')
    # Old counters covered a distributed subset, not a prefix of the full plan.
@@ -316,17 +209,18 @@ def install(app,service_id,plan,compute,cache_read,peers=None,prepare_cache=None
    if state.get('verified_done')==len(selected):done=len(selected)
    if prepare_cache is None and cfg['node_index']==0:
     # Composite services use their existing values/cache implementation, on B1 only.
-    for index,task in enumerate(p['tasks']):
-     stored=await read_task(p,index)
+    execution=unique_cache_plan(p)
+    for index,task in enumerate(execution['tasks']):
+     stored=await read_task(execution,index)
      if stored is not None:
       digest(stored)
-      state.update(cache_role='writer-brain1',publication_done=index+1,publication_total=len(p['tasks']),updated_at=time.time());atomic(path,state)
+      state.update(cache_role='writer-brain1',publication_done=index+1,publication_total=len(execution['tasks']),updated_at=time.time());atomic(path,state)
       continue
      response=await compute(task)
      if not isinstance(response,dict) or response.get('status')!='ok':raise RuntimeError('INIT_VALUES_FAILED: '+str(response.get('error','invalid response'))[:200])
-     stored=await read_task(p,index)
+     stored=await read_task(execution,index)
      if stored is None or digest(stored)!=digest(response.get('payLoad')):raise RuntimeError('INIT_CACHE_READBACK_MISMATCH')
-     state.update(cache_role='writer-brain1',publication_done=index+1,publication_total=len(p['tasks']),updated_at=time.time());atomic(path,state)
+     state.update(cache_role='writer-brain1',publication_done=index+1,publication_total=len(execution['tasks']),updated_at=time.time());atomic(path,state)
     # Each composite result was read back above, including reused rows.
     done=len(selected);state['done']=done;state['verified_done']=done
    for index in range(done,len(selected)):
@@ -363,8 +257,6 @@ def install(app,service_id,plan,compute,cache_read,peers=None,prepare_cache=None
      p=await run_plan(cfg)
      expected={'identity':(await asyncio.to_thread(digest,p['identity'])),'plan_hash':(await asyncio.to_thread(digest,p['tasks'])),'total':len(p['tasks'])}
      report('DATASET_READY',**expected,dataset=p['summary'],worker_host=p.get('worker_host'))
-     # B1 may publish independently of unavailable children. Readers use this
-     # exact manifest rather than building competing local dataset identities.
      break
     except HTTPException as e:
      if e.status_code!=503 or time.monotonic()>deadline:raise
@@ -378,8 +270,6 @@ def install(app,service_id,plan,compute,cache_read,peers=None,prepare_cache=None
    saved=json.loads((directory/'cache.json').read_text())
    if saved.get('state')!='done' or saved.get('done')!=saved.get('total'):raise RuntimeError(saved.get('error') or 'INIT_CACHE_INCOMPLETE')
    report('CACHE_VERIFIED',**expected,cache=saved)
-   final=await run_plan(cfg)
-   if (await asyncio.to_thread(digest,final['identity']))!=expected['identity'] or (await asyncio.to_thread(digest,final['tasks']))!=expected['plan_hash']:raise RuntimeError('INIT_INPUTS_CHANGED_BEFORE_READY')
    report('READY',**expected,cache=saved)
   except asyncio.CancelledError:
    retain_publication_progress(path,state)
@@ -413,28 +303,6 @@ def install(app,service_id,plan,compute,cache_read,peers=None,prepare_cache=None
   return {'status':'ok','init':state}
 
 
-
-def parse_transport_report(raw,job_id):
- envelope=json.loads(raw[len('BRAIN_SHELL_V1:'):]) if raw.startswith('BRAIN_SHELL_V1:') else {}
- if not isinstance(envelope,dict):raise RuntimeError('INIT_TRANSPORT_ENVELOPE_INVALID')
- state={'node':job_id,'stage':'QUEUED'}
- stdout=envelope.get('stdout','')
- if not isinstance(stdout,str):raise RuntimeError('INIT_TRANSPORT_ENVELOPE_INVALID')
- lines=stdout.splitlines()
- for index,line in enumerate(lines):
-  if not line.startswith('BRAIN_INIT:'):continue
-  payload=line[len('BRAIN_INIT:'):]
-  try:reported=json.loads(payload)
-  except json.JSONDecodeError as exc:
-   # A bounded tail may end inside one progress record. Ignore only the
-   # final EOF-incomplete record when the transport explicitly says it truncated;
-   # malformed complete records and the outer envelope still fail closed.
-   incomplete_eof=exc.pos==len(payload) or exc.msg.startswith('Unterminated string')
-   if envelope.get('truncated') is True and index==len(lines)-1 and not stdout.endswith(('\n','\r')) and payload.lstrip().startswith('{') and incomplete_eof:continue
-   raise RuntimeError('INIT_TRANSPORT_STATUS_INVALID')
-  if not isinstance(reported,dict):raise RuntimeError('INIT_TRANSPORT_STATUS_INVALID')
-  state.update(reported)
- return envelope,state
 
 def install_framework(app,s,model_module,values,refresh_rates,rates_table,values_params,cutoff,gate,engine_for,fill_worker=None):
  from sqlalchemy import text
@@ -521,7 +389,8 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
   if s.cache_writer:
    # Reuse the normal B1-only, batched, resumable cache filler. No child /values.
    if s.fill_task and not s.fill_task.done():raise RuntimeError('INIT_CACHE_FILL_BUSY')
-   tasks=p['tasks']
+   execution=unique_cache_plan(p)
+   tasks=execution['tasks']
    scope=lambda key:list(dict.fromkeys(t[key] for t in tasks))
    published=0
    publishing_group=False
@@ -531,12 +400,12 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
     nonlocal published,publishing_group
     pending=tasks
     if 'cache_locators' in p:
-     existing=await verified_cache_indices(s.engine_cache,p)
+     existing=await verified_cache_indices(s.engine_cache,execution)
      published=len(existing)
      pending=[task for index,task in enumerate(tasks) if index not in existing]
      s.fill_status=dict(state='running',done=published,skipped=0,total=len(tasks),errors=0)
      if not pending:
-      s.fill_status.update(state='done',verified_done=len(tasks))
+      s.fill_status.update(state='done',verified_done=len(p['tasks']))
       return
     # Publish exact ready groups with the existing filler. Checkpoint identities
     # and model mathematics stay unchanged; no second whole-plan publication.
@@ -556,19 +425,19 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
       if status.get('state')!='done' or status.get('errors',0) or status.get('done',0)+status.get('skipped',0)!=len(ready):
        raise RuntimeError('INIT_CACHE_FILL_FAILED: '+str(status.get('error',status.get('state'))))
       if 'cache_locators' in p:
-       partial=dict(tasks=ready,cache_locators=[p['cache_locators'][task_indices[canonical(t)]] for t in ready])
+       partial=dict(tasks=ready,cache_locators=[execution['cache_locators'][task_indices[canonical(t)]] for t in ready])
        if len(await verified_cache_indices(s.engine_cache,partial))!=len(ready):raise RuntimeError('INIT_CACHE_READBACK_MISSING')
       published+=len(ready)
       s.fill_status=dict(state='running',done=published,skipped=0,total=len(tasks),errors=0,eml_prewarm=progress)
      if await prewarm(model_module,s,pending,rates_table,gate,publish):
-      s.fill_status.update(state='done',verified_done=len(tasks) if 'cache_locators' in p else None)
+      s.fill_status.update(state='done',verified_done=len(p['tasks']) if 'cache_locators' in p else None)
       return
     await fill_worker(scope('pair'),scope('day'),
      min(t['date'] for t in tasks),max(t['date'] for t in tasks),
      scope('type'),scope('param'),s.FILL_BATCH_MODEL_SIZE,init_mode=True)
     if 'cache_locators' in p:
-     if len(await verified_cache_indices(s.engine_cache,p))!=len(tasks):raise RuntimeError('INIT_CACHE_READBACK_MISSING')
-     s.fill_status['verified_done']=len(tasks)
+     if len(await verified_cache_indices(s.engine_cache,execution))!=len(tasks):raise RuntimeError('INIT_CACHE_READBACK_MISSING')
+     s.fill_status['verified_done']=len(p['tasks'])
    owned_fill=s.fill_task=asyncio.create_task(fill_owned())
    def report():
     current=s.fill_status or {}

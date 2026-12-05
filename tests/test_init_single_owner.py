@@ -120,7 +120,7 @@ class Fixture:
                    authorize=lambda *args:(self.directory,self.cfg))
         node=next(n for n in ast.parse((ROOT/'shared/service_init.py').read_text(encoding='utf-8')).body if isinstance(n,ast.FunctionDef) and n.name=='install')
         exec(compile(ast.Module(body=[node],type_ignores=[]),'actual-install','exec'),scope)
-        scope['install'](self.app,9101,plan,forbidden,cache_read,forbidden,self.prepare)
+        scope['install'](self.app,9101,plan,forbidden,cache_read,forbidden,self.prepare,plan_engine=self.db)
 
     @staticmethod
     def atomic(path,value):path.write_text(impl.canonical(value),encoding='utf-8')
@@ -149,7 +149,9 @@ class Fixture:
                 if response.status_code!=200:return response
                 for _ in range(1000):
                     state=(await client.get('/brain_init/status',params={'run':self.cfg['run']})).json()['init']
-                    if state['stage'] in ('READY','ERROR'):return state
+                    if state['stage'] in ('READY','ERROR'):
+                        await asyncio.sleep(.01)
+                        return state
                     await asyncio.sleep(.001)
                 raise AssertionError(state)
 
@@ -182,6 +184,57 @@ class SingleOwnerSQL(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.prepared[16:],self.f.tasks[3:])
         self.assertEqual(self.f.db.writes,16)
 
+    async def test_duplicate_manifest_entries_resume_once_and_recheck_ready(self):
+        # Preserve a legacy manifest with aliases even across readback pages.
+        original=impl.digest(self.f.tasks)
+        self.f.tasks.extend([dict(self.f.tasks[1]) for _ in range(260)])
+        self.f.locators.extend([dict(self.f.locators[1]) for _ in range(260)])
+        frozen=impl.digest(self.f.tasks)
+        self.assertNotEqual(original,frozen)
+        for rows in self.f.state.global_rates.values():rows.append(dict(rows[1]))
+        self.f.fail_after_first=True
+        self.assertEqual((await self.f.run())['stage'],'ERROR')
+        self.assertEqual(len(self.f.computed),3)
+        self.f.fail_after_first=False
+        state=await self.f.run()
+        self.assertEqual(state['stage'],'READY',state)
+        self.assertEqual(state['cache']['publication_done'],16)
+        self.assertEqual(state['cache']['publication_total'],16)
+        self.assertEqual(state['cache']['done'],276)
+        self.assertEqual(state['cache']['verified_done'],276)
+        self.assertEqual(len(self.f.computed),16)
+        self.assertEqual(self.f.db.writes,16)
+        self.assertEqual(impl.digest(self.f.tasks),frozen)
+        self.assertEqual(len(await impl.verified_cache_indices(self.f.db,self.f.plan)),276)
+        (self.f.directory/'init.json').unlink()
+        self.assertEqual((await self.f.run())['stage'],'READY')
+        self.assertEqual(len(self.f.computed),16)
+        self.assertEqual(self.f.db.writes,16)
+
+    async def test_conflicting_locator_for_duplicate_task_fails_without_writes(self):
+        self.f.tasks.append(dict(self.f.tasks[0]))
+        self.f.locators.append(dict(self.f.locators[0],service_url='http://different'))
+        state=await self.f.run()
+        self.assertEqual(state['stage'],'ERROR')
+        self.assertIn('INIT_DUPLICATE_CACHE_LOCATOR_CONFLICT',state['error'])
+        self.assertFalse(self.f.computed)
+        self.assertEqual(self.f.db.writes,0)
+
+    async def test_non_eml_init_deduplicates_rate_dates_and_publication_count(self):
+        self.f.model.USE_EML_VALUES=False;self.f.state.VAR_RANGE=[0]
+        kept=[i for i,t in enumerate(self.f.tasks) if t['var']==0]
+        self.f.tasks[:]=[self.f.tasks[i] for i in kept]
+        self.f.locators[:]=[self.f.locators[i] for i in kept]
+        self.f.tasks.append(dict(self.f.tasks[0]));self.f.locators.append(dict(self.f.locators[0]))
+        for rows in self.f.state.global_rates.values():rows.append(dict(rows[1]))
+        state=await self.f.run()
+        self.assertEqual(state['stage'],'READY',state)
+        self.assertEqual(state['cache']['publication_done'],8)
+        self.assertEqual(state['cache']['publication_total'],8)
+        self.assertEqual(state['cache']['verified_done'],9)
+        self.assertEqual(len(self.f.computed),8)
+        self.assertEqual(self.f.db.writes,8)
+
     async def test_failed_write_never_reaches_ready_or_counts_as_saved(self):
         self.f.db.fail_writes=True
         state=await self.f.run()
@@ -198,7 +251,7 @@ class SingleOwnerSQL(unittest.IsolatedAsyncioTestCase):
         self.f.computed.clear()
         state=await self.f.run()
         self.assertEqual(state['stage'],'ERROR')
-        self.assertIn('INIT_CACHE_READBACK_MISSING',state['error'])
+        self.assertIn('INIT_CACHE_PAYLOAD_INVALID',state['error'])
         with self.assertRaisesRegex(RuntimeError,'INIT_CACHE_PAYLOAD_INVALID'):
             await impl.verified_cache_indices(self.f.db,self.f.plan)
         self.assertFalse(self.f.computed)

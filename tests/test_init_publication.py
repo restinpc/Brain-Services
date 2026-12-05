@@ -24,7 +24,7 @@ class Publication(unittest.IsolatedAsyncioTestCase):
   tree=ast.parse(Path(impl.__file__).read_text())
   outer=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='install_framework')
   node=next(n for n in outer.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='prepare_cache')
-  env=dict(s=self.state,ROOT=self.root,asyncio=asyncio,json=json,time=time,atomic=lambda p,v:p.write_text(impl.canonical(v)),canonical=impl.canonical,fill_worker=filler,model_module=self.model,rates_table=None,gate=None)
+  env=dict(s=self.state,ROOT=self.root,asyncio=asyncio,json=json,time=time,atomic=lambda p,v:p.write_text(impl.canonical(v)),canonical=impl.canonical,unique_cache_plan=impl.unique_cache_plan,fill_worker=filler,model_module=self.model,rates_table=None,gate=None)
   exec(compile(ast.Module(body=[node],type_ignores=[]),'<publication>','exec'),env);self.prepare=env['prepare_cache']
  async def asyncTearDown(self):self.tmp.cleanup()
  async def run_prepare(self):await self.prepare(self.cfg,{'tasks':self.tasks},self.tasks[::4])

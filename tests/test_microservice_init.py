@@ -92,20 +92,6 @@ class InitTests(unittest.TestCase):
  def test_child_init_is_rejected_without_work(self):
   self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
   self.assertEqual(self.start().status_code,403);self.assertEqual(self.calls,[])
- def test_transport_parser_ignores_only_final_truncated_record(self):
-  valid={'stage':'CACHE','identity':'i'}
-  raw='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:'+json.dumps(valid)+'\nBRAIN_INIT:{"stage":"CACHE","cache":{'})
-  envelope,state=impl.parse_transport_report(raw,1)
-  self.assertTrue(envelope['truncated']);self.assertEqual(state['identity'],'i')
-  with self.assertRaises(json.JSONDecodeError):impl.parse_transport_report('BRAIN_SHELL_V1:{bad',1)
-  malformed='BRAIN_SHELL_V1:'+json.dumps({'truncated':False,'stdout':'BRAIN_INIT:{bad'})
-  with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(malformed,1)
-  nonfinal='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:{bad\nBRAIN_INIT:'+json.dumps(valid)})
-  with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(nonfinal,1)
-  complete_bad='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:{bad\n'})
-  with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(complete_bad,1)
-  non_object='BRAIN_SHELL_V1:'+json.dumps({'truncated':True,'stdout':'BRAIN_INIT:null'})
-  with self.assertRaisesRegex(RuntimeError,'INIT_TRANSPORT_STATUS_INVALID'):impl.parse_transport_report(non_object,1)
  def test_partial_canonical_cache_is_reused_by_owner(self):
   self.cache.update({i:{'x':i} for i in range(8)})
   self.start();self.wait('READY');self.assertEqual(self.calls,list(range(8,16)))

@@ -16,7 +16,6 @@ from unittest.mock import patch
 import zlib
 
 from fastapi import FastAPI, HTTPException, Request
-from test_init_canonical_manifest import Engine
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'shared/service_init.py'
@@ -28,7 +27,7 @@ class Harness:
         self.directory = Path(directory)
         self.cfg = dict(node_index=2 if child else 0, run='a' * 32,
                         config_sha='b' * 64, jobs=[11, 12, 13, 14])
-        self.engine = Engine()
+        self.engine = SimpleNamespace()
         self.clock = 0
         self.sleep_hook = None
         self.created = []
@@ -64,7 +63,7 @@ class Harness:
         self.scope['asyncio'] = SimpleNamespace(
             Lock=asyncio.Lock, CancelledError=asyncio.CancelledError,
             sleep=self.sleep, to_thread=asyncio.to_thread, create_task=self.create_task)
-        names = {'canonical', 'digest', 'canonical_plan', 'read_canonical_cache',
+        names = {'canonical', 'digest', 'unique_cache_plan', 'read_canonical_cache',
                  'retain_publication_progress', 'resume_empty_checkpoint',
                  'canonical_writer_report', 'install'}
         nodes = [copy.deepcopy(n) for n in TREE.body
@@ -104,10 +103,7 @@ class Harness:
             self.active_builds -= 1
 
     async def publish(self):
-        cfg = dict(self.cfg, node_index=0)
-        await self.scope['canonical_plan'](self.engine, 9102, cfg, copy.deepcopy(self.prepared))
-        if self.cfg['node_index'] != 0:
-            self.engine.read_only = True
+        pass  # The single-owner lifecycle never publishes a shared SQL manifest.
 
     def populate(self):
         for i, task in enumerate(self.prepared['tasks']):
@@ -204,37 +200,6 @@ class CanonicalLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['stage'], 'READY')
         self.assertEqual(state['cache']['publication_done'], 8)
         self.assertFalse(checks)
-
-    async def test_independent_workers_cannot_replace_the_first_same_job_manifest(self):
-        self.h = Harness(self.tmp.name, child=False)
-        other = Harness(self.tmp.name, child=False)
-        other.engine = self.h.engine
-        # Reinstall against the shared SQL fixture, as two separate HTTP workers.
-        other.app = FastAPI()
-        other.scope['install'](other.app, 9102, other.plan, other.compute, other.read,
-                               other.peers, plan_engine=other.engine)
-        other.prepared['identity']['revision'] = 'different-history'
-        ready = asyncio.Event()
-        count = 0
-        async def interleave():
-            nonlocal count
-            count += 1
-            if count == 2:
-                ready.set()
-                self.h.engine.header_read_hook = None
-            await ready.wait()
-        self.h.engine.header_read_hook = interleave
-        outcomes = await asyncio.gather(
-            self.h.endpoint('manifest')(self.h.cfg['run'], None),
-            other.endpoint('manifest')(other.cfg['run'], None), return_exceptions=True)
-        errors = [x for x in outcomes if isinstance(x, Exception)]
-        self.assertEqual(len(errors), 1)
-        self.assertIn('INIT_CANONICAL_PLAN_CHANGED', str(errors[0]))
-        winner = next(x for x in outcomes if isinstance(x, dict))
-        child = await self.h.scope['canonical_plan'](self.h.engine, 9102,
-                                                    dict(self.h.cfg, node_index=2))
-        self.assertEqual(winner['identity'], self.h.scope['digest'](child['identity']))
-
 
 if __name__ == '__main__':
     unittest.main()

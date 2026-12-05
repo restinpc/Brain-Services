@@ -5705,6 +5705,9 @@ def build_app(model_module) -> FastAPI:
             total_slots    = len(pd_slots) * len(type_var_slots)
 
             total_candles = sum(
+                len({r["date"] for r in s.global_rates.get(_rates_table(p, d), [])
+                    if (dt_from is None or r["date"] >= dt_from)
+                    and (dt_to   is None or r["date"] <= dt_to)}) if init_mode else
                 sum(1 for r in s.global_rates.get(_rates_table(p, d), [])
                     if (dt_from is None or r["date"] >= dt_from)
                     and (dt_to   is None or r["date"] <= dt_to))
@@ -5738,6 +5741,8 @@ def build_app(model_module) -> FastAPI:
                 candles  = [r for r in all_rows
                             if (dt_from is None or r["date"] >= dt_from)
                             and (dt_to   is None or r["date"] <= dt_to)]
+                if init_mode:
+                    candles = list({r["date"]: r for r in candles}.values())
                 if not candles:
                     completed_slots += len(type_var_slots)
                     s.fill_status["slots_done"] = completed_slots
@@ -5766,62 +5771,63 @@ def build_app(model_module) -> FastAPI:
                 _tbl_c = s.cache_table
                 cached_by_hash: dict[str, set] = {}
                 cached_by_params: dict[str, set] = {}
-                try:
-                    _where_ch = ["service_url=:url", "pair=:pair", "day_flag=:day"]
-                    _params_ch = {"url": s.service_url, "pair": pair_id, "day": day_flag}
-                    if dt_from is not None:
-                        _where_ch.append("date_val>=:df")
-                        _params_ch["df"] = dt_from
-                    if dt_to is not None:
-                        _where_ch.append("date_val<=:dt")
-                        _params_ch["dt"] = dt_to
-                    if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
-                        _where_ch.append('params_json IS NOT NULL')
-                        async with s.engine_cache.connect() as conn:
-                            _res_ch = await conn.stream(text(f"""
-                                SELECT params_hash, date_val, params_json FROM `{_tbl_c}`
-                                WHERE {' AND '.join(_where_ch)}
-                            """), _params_ch, execution_options={'yield_per': 8192})
-                            try:
-                                async for _part in _res_ch.partitions(8192):
-                                    for _ph, _dv, _pj in _part:
-                                        try:
-                                            _cached_params = _json.loads(_pj)
-                                            _cached_params.pop('__dataset_snapshot', None)
-                                            _expected = _values_hash(_cached_params, asof=_dv)
-                                            if _expected == _ph:
-                                                _params_key = _params_hash(_cached_params)
-                                                cached_by_params.setdefault(_params_key, set()).add(_dv)
-                                        except (TypeError, ValueError, AttributeError):
-                                            continue
-                            finally:
-                                await _res_ch.close()
-                    else:
-                        _wanted_hashes = [
-                            _values_hash({"type": ct, "var": vv, "param": prm})
-                            for ct, vv, prm in type_var_slots
-                        ]
-                        if _wanted_hashes:
-                            _ph_marks = []
-                            for _i, _ph in enumerate(_wanted_hashes):
-                                _name = f"ph{_i}"
-                                _ph_marks.append(f":{_name}")
-                                _params_ch[_name] = _ph
-                            _where_ch.append(f"params_hash IN ({','.join(_ph_marks)})")
-                        async with s.engine_cache.connect() as conn:
-                            _res_ch = await conn.execute(text(f"""
-                                SELECT params_hash, date_val FROM `{_tbl_c}`
-                                WHERE {' AND '.join(_where_ch)}
-                            """), _params_ch)
-                            for _ph, _dv in _res_ch.fetchall():
-                                cached_by_hash.setdefault(_ph, set()).add(_dv)
-                    log(f"  [{instr_label}] cached prefetch: "
-                        f"{sum(len(v) for v in cached_by_hash.values())} строк "
-                        f"по {len(cached_by_hash)} hash-слотам",
-                        s.NODE_NAME, force=True)
-                except Exception as _ce:
-                    log(f"  [{instr_label}] cached prefetch failed: {_ce}",
-                        s.NODE_NAME, level="warning")
+                if planned_tasks is None:
+                    try:
+                        _where_ch = ["service_url=:url", "pair=:pair", "day_flag=:day"]
+                        _params_ch = {"url": s.service_url, "pair": pair_id, "day": day_flag}
+                        if dt_from is not None:
+                            _where_ch.append("date_val>=:df")
+                            _params_ch["df"] = dt_from
+                        if dt_to is not None:
+                            _where_ch.append("date_val<=:dt")
+                            _params_ch["dt"] = dt_to
+                        if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+                            _where_ch.append('params_json IS NOT NULL')
+                            async with s.engine_cache.connect() as conn:
+                                _res_ch = await conn.stream(text(f"""
+                                    SELECT params_hash, date_val, params_json FROM `{_tbl_c}`
+                                    WHERE {' AND '.join(_where_ch)}
+                                """), _params_ch, execution_options={'yield_per': 8192})
+                                try:
+                                    async for _part in _res_ch.partitions(8192):
+                                        for _ph, _dv, _pj in _part:
+                                            try:
+                                                _cached_params = _json.loads(_pj)
+                                                _cached_params.pop('__dataset_snapshot', None)
+                                                _expected = _values_hash(_cached_params, asof=_dv)
+                                                if _expected == _ph:
+                                                    _params_key = _params_hash(_cached_params)
+                                                    cached_by_params.setdefault(_params_key, set()).add(_dv)
+                                            except (TypeError, ValueError, AttributeError):
+                                                continue
+                                finally:
+                                    await _res_ch.close()
+                        else:
+                            _wanted_hashes = [
+                                _values_hash({"type": ct, "var": vv, "param": prm})
+                                for ct, vv, prm in type_var_slots
+                            ]
+                            if _wanted_hashes:
+                                _ph_marks = []
+                                for _i, _ph in enumerate(_wanted_hashes):
+                                    _name = f"ph{_i}"
+                                    _ph_marks.append(f":{_name}")
+                                    _params_ch[_name] = _ph
+                                _where_ch.append(f"params_hash IN ({','.join(_ph_marks)})")
+                            async with s.engine_cache.connect() as conn:
+                                _res_ch = await conn.execute(text(f"""
+                                    SELECT params_hash, date_val FROM `{_tbl_c}`
+                                    WHERE {' AND '.join(_where_ch)}
+                                """), _params_ch)
+                                for _ph, _dv in _res_ch.fetchall():
+                                    cached_by_hash.setdefault(_ph, set()).add(_dv)
+                        log(f"  [{instr_label}] cached prefetch: "
+                            f"{sum(len(v) for v in cached_by_hash.values())} строк "
+                            f"по {len(cached_by_hash)} hash-слотам",
+                            s.NODE_NAME, force=True)
+                    except Exception as _ce:
+                        log(f"  [{instr_label}] cached prefetch failed: {_ce}",
+                            s.NODE_NAME, level="warning")
 
                 _ordered_model, _ordered_reset_fn = _ordered_fill_control(s)
                 if _ordered_model:
