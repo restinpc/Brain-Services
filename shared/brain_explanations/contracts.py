@@ -47,6 +47,7 @@ def russian_text(value):
 @dataclass(frozen=True)
 class Config:
     enabled: bool = False
+    capture_mode: str = "final"
     max_factors: int = 6
     max_records: int = 20000
     max_bytes: int = 524288
@@ -65,6 +66,8 @@ class Config:
         for key in ('source','catalog','store','generation','market_context'):
             if key in raw and not isinstance(raw[key],dict):raise EvidenceError(key+' must be a table')
         kw = {k:v for k,v in raw.items() if k in cls.__dataclass_fields__}
+        if kw.get('capture_mode','final') not in ('final','all'):
+            raise EvidenceError('capture_mode must be final or all')
         for key in ['enabled','strict_availability']:
             if key in kw and type(kw[key]) is not bool:
                 raise EvidenceError(key+' must be boolean')

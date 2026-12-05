@@ -47,6 +47,15 @@ class Runtime:
             try:await self.task
             except asyncio.CancelledError:pass
 
+    async def capture_call(self,request,revision,invoke,*,rates_table=None):
+        from .provenance import collect,final_requested
+        if not self.config.enabled or (self.config.capture_mode=='final' and not final_requested()):
+            return await invoke()
+        with collect(self.config.max_bytes) as lineage:
+            result=await invoke()
+        self.observed(request,result,revision,lineage,rates_table=rates_table)
+        return result
+
     def observed(self,request,payload,revision,lineage=None,rates_table=None):
         """Inside the existing namespace read lease. Constant-time metadata only."""
         if not self.ready or str(revision)!=str(self.revision) or not self.root:return

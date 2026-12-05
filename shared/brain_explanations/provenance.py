@@ -107,3 +107,27 @@ def training(records,*,control,parameters,mode,label_definition):
     # Called on prepared native records, never replays training or changes records.
     sink.emit({'kind':'training_membership','control':control,'parameters':parameters,
                'mode':mode,'label_definition':label_definition,'records':records})
+
+
+_final_requested = ContextVar('brain_final_explanation_requested', default=False)
+
+
+def final_requested():
+    return _final_requested.get()
+
+
+def final_request(function):
+    """Scope a /values request, including copied executor/singleflight contexts.
+
+    This flag is metadata only: it never enters a numerical cache identity.
+    Intermediate calls and /compute_batch do not opt in implicitly.
+    """
+    from functools import wraps
+    @wraps(function)
+    async def scoped(*args, **kwargs):
+        token = _final_requested.set(kwargs.get('_explain') is True)
+        try:
+            return await function(*args, **kwargs)
+        finally:
+            _final_requested.reset(token)
+    return scoped

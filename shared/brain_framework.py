@@ -2747,6 +2747,10 @@ async def _proxy_values_to_brain1(
         "_cache_hop": 1,
     }
 
+    from brain_explanations.provenance import final_requested
+    if final_requested():
+        params['_explain'] = 1
+
     def _request():
         response = _requests.get(url, params=params, timeout=(connect_timeout, read_timeout))
         response.raise_for_status()
@@ -4104,19 +4108,11 @@ def build_app(model_module) -> FastAPI:
             )
             if _snapshot_revision is not None and _snapshot_revision != current_revision:
                 raise _SnapshotChanged("Dataset changed before prediction acquired its read lease")
-            if _explanations.config.enabled:
-                from brain_explanations.provenance import collect
-                with collect(_explanations.config.max_bytes) as lineage:
-                    result = await _call_model_impl(
-                        pair, day, date_str, calc_type=calc_type, calc_var=calc_var,
-                        param=param, _skip_refresh=True, _state=_state,
-                    )
-                _explanations.observed([pair, day, str(date_str), calc_type, calc_var, str(param)],
-                                       result, current_revision, lineage, rates_table=_rates_table(pair, day))
-                return result
-            return await _call_model_impl(
-                pair, day, date_str, calc_type=calc_type, calc_var=calc_var,
-                param=param, _skip_refresh=True, _state=_state,
+            return await _explanations.capture_call(
+                [pair, day, str(date_str), calc_type, calc_var, str(param)], current_revision,
+                lambda: _call_model_impl(pair, day, date_str, calc_type=calc_type,
+                    calc_var=calc_var, param=param, _skip_refresh=True, _state=_state),
+                rates_table=_rates_table(pair, day),
             )
 
     from brain_explanations.runtime import Runtime as ExplanationRuntime
@@ -6920,9 +6916,12 @@ def build_app(model_module) -> FastAPI:
                 if s.dynamic_cache_stale:
                     raise RuntimeError('HISTORICAL_CACHE_STALE: invalidate historical cache before serving /values')
                 async def compute():
-                    return await _call_model_impl(
-                        pair, day, date, calc_type=calc_type, calc_var=calc_var,
-                        param=param, _skip_refresh=True,
+                    revision = _values_params({}, asof=asof).get('__dataset_snapshot', s.snapshot_cache_revision)
+                    return await _explanations.capture_call(
+                        [pair, day, str(date), calc_type, calc_var, str(param)], revision,
+                        lambda: _call_model_impl(pair, day, date, calc_type=calc_type,
+                            calc_var=calc_var, param=param, _skip_refresh=True),
+                        rates_table=_rates_table(pair, day),
                     )
                 return await cached_values(
                     engine_vlad=s.engine_cache, service_url=s.service_url,
@@ -6939,7 +6938,10 @@ def build_app(model_module) -> FastAPI:
         return dict(response)
 
 
+    from brain_explanations.provenance import final_request, final_requested
+
     @app.get("/values")
+    @final_request
     async def ep_values(
         pair: int = Query(1), day: int = Query(1),
         date: str = Query(...),
@@ -6947,6 +6949,7 @@ def build_app(model_module) -> FastAPI:
         var:  int = Query(0),
         param: str = Query(""),
         _cache_hop: int = Query(0, ge=0, le=1, include_in_schema=False),
+        _explain: bool = Query(False, include_in_schema=False),
     ):
         if s.TYPES_RANGE and type not in s.TYPES_RANGE:
             return err_response(f"type={type} не входит в TYPES_RANGE={s.TYPES_RANGE}")
@@ -6986,7 +6989,7 @@ def build_app(model_module) -> FastAPI:
                 live_key = (
                     s.service_url, int(pair), int(day),
                     request_dt.isoformat(), int(type), int(var), str(param),
-                    bool(s.compute_worker),
+                    bool(s.compute_worker), final_requested(),
                 )
                 payload = await _run_live_singleflight(live_key, _compute_fresh_value)
                 payload = payload or {}
