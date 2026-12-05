@@ -39,6 +39,7 @@ class Cache:
         self.engine=create_async_engine('sqlite+aiosqlite:///'+str(path))
         self.reads=self.writes=0
         self.fail_writes=False
+        self.reported_rowcount=None
 
     @asynccontextmanager
     async def connect(self):
@@ -60,6 +61,8 @@ class Cache:
             # repair is exercised in this SQLite dialect adapter.
             sql=sql.split('ON DUPLICATE KEY UPDATE')[0]
             result=await self.conn.execute(text(sql.replace('INSERT IGNORE','INSERT OR IGNORE')),params or {})
+            if sql.lstrip().startswith('INSERT') and self.owner.reported_rowcount is not None:
+                return SimpleNamespace(rowcount=self.owner.reported_rowcount)
             if ' '.join(sql.split()).startswith('SELECT params_hash, date_val FROM'):
                 rows=[(h,datetime.fromisoformat(d)) for h,d in result.all()]
                 return SimpleNamespace(fetchall=lambda:rows)
@@ -242,6 +245,23 @@ class SingleOwnerSQL(unittest.IsolatedAsyncioTestCase):
         self.assertIn('injected commit failure',state['error'])
         self.assertEqual(state['cache']['publication_done'],0)
         self.assertEqual(self.f.db.writes,0)
+
+    async def test_nonfinite_result_fails_before_commit(self):
+        def invalid(**kwargs):return {d:{'x':float('nan')} for d in kwargs['dates']}
+        self.f.state.batch_model_fn=invalid
+        state=await self.f.run()
+        self.assertEqual(state['stage'],'ERROR')
+        self.assertEqual(state['cache']['publication_done'],0)
+        self.assertEqual(self.f.db.writes,0)
+
+    async def test_unexpected_insert_count_rolls_back_without_progress(self):
+        self.f.db.reported_rowcount=0
+        state=await self.f.run()
+        self.assertEqual(state['stage'],'ERROR')
+        self.assertIn('INIT_CACHE_INSERT_INCOMPLETE',state['error'])
+        self.assertEqual(state['cache']['publication_done'],0)
+        async with self.f.db.engine.connect() as c:
+            self.assertEqual((await c.execute(text('SELECT COUNT(*) FROM cache'))).scalar_one(),0)
 
     async def test_corrupted_payload_blocks_ready_without_recomputation(self):
         self.assertEqual((await self.f.run())['stage'],'READY')

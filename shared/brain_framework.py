@@ -5841,7 +5841,7 @@ def build_app(model_module) -> FastAPI:
                 # AUTO-3/4/5: exact fused path for the standard wrappers used by
                 # services 53, 56 and 62-70. Detection and result validation are automatic;
                 # custom models continue through the generic implementation below.
-                _fast_slots = [(t, v) for t, v, prm in type_var_slots] if planned_dates is None and all(prm == "" for _, _, prm in type_var_slots) else []
+                _fast_slots = [(t, v) for t, v, prm in type_var_slots] if not init_mode and planned_dates is None and all(prm == "" for _, _, prm in type_var_slots) else []
                 _fast_handled, _fast_done, _fast_skipped, _fast_errors = (
                     await _try_fill_standard_fast(
                         pair_id, day_flag, candles, _fast_slots, cached_by_hash,
@@ -5876,6 +5876,8 @@ def build_app(model_module) -> FastAPI:
 
                     extra       = {"type": calc_type, "var": var, "param": calc_param}
                     params_json = _json.dumps(extra, ensure_ascii=False)
+                    if init_mode and len(params_json.encode('utf-8')) > 65535:
+                        raise ValueError('Init cache parameters exceed TEXT capacity')
 
                     # OPT-1: используем prefetch вместо отдельного SELECT
                     if causal_prefix:
@@ -6148,17 +6150,22 @@ def build_app(model_module) -> FastAPI:
                                 "day":  day_flag,      "dv":   candle["date"],
                                 "ph":   _values_hash(extra, asof=candle["date"]),
                                 "pj":   params_json,
-                                "rj":   _rj_encode(result),           # OPT-6: zlib+b64
+                                "rj":   _rj_encode(result, strict=init_mode),  # existing codec, strict Init payload
                             })
                         if insert_rows:
                             try:
                                 async with s.engine_cache.begin() as conn:
-                                    await conn.execute(text(f"""
-                                        INSERT IGNORE INTO `{_tbl_c}`
+                                    # Init uses strict INSERT: no ignored duplicates or
+                                    # downgraded data errors. Existing fill behavior stays intact.
+                                    insert = 'INSERT' if init_mode else 'INSERT IGNORE'
+                                    inserted = await conn.execute(text(f"""
+                                        {insert} INTO `{_tbl_c}`
                                             (service_url, pair, day_flag, date_val,
                                              params_hash, params_json, result_json)
                                         VALUES (:url, :pair, :day, :dv, :ph, :pj, :rj)
                                     """), insert_rows)
+                                    if init_mode and inserted.rowcount != len(insert_rows):
+                                        raise RuntimeError('INIT_CACHE_INSERT_INCOMPLETE')
                             except Exception as e:
                                 log(f"   bulk insert: {e}", s.NODE_NAME, level="warning")
                                 # A failed commit is never durable cache progress.

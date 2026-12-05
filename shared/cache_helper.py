@@ -79,7 +79,7 @@ _RJ_EMPTY_NEW   = "z:eJyrrgUAAXUA+Q=="   # zlib({}) level=6
 _RJ_FLOAT_DIGITS = 4
 
 
-def _rj_encode(result: dict) -> str:
+def _rj_encode(result: dict, *, strict: bool = False) -> str:
     """Сериализует dict → сжатая строка с префиксом 'z:' (формат OPT-6)."""
     if not result:
         return _RJ_EMPTY_NEW
@@ -87,8 +87,12 @@ def _rj_encode(result: dict) -> str:
         {k: round(v, _RJ_FLOAT_DIGITS) for k, v in result.items()},
         ensure_ascii=False,
         separators=(",", ":"),
+        allow_nan=not strict,
     ).encode()
-    return _RJ_PREFIX + _b64.b64encode(_zlib.compress(raw, 6)).decode()
+    encoded = _RJ_PREFIX + _b64.b64encode(_zlib.compress(raw, 6)).decode()
+    if strict and len(encoded) > 16777215:
+        raise ValueError('Init cache payload exceeds MEDIUMTEXT capacity')
+    return encoded
 
 
 def _rj_decode(s: str) -> dict | None:

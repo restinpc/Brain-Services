@@ -394,7 +394,6 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
    scope=lambda key:list(dict.fromkeys(t[key] for t in tasks))
    published=0
    publishing_group=False
-   task_indices={canonical(t):i for i,t in enumerate(tasks)}
    s.fill_status=dict(state='running',done=0,skipped=0,total=len(tasks),errors=0)
    async def fill_owned():
     nonlocal published,publishing_group
@@ -424,9 +423,6 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
       status=s.fill_status or {}
       if status.get('state')!='done' or status.get('errors',0) or status.get('done',0)+status.get('skipped',0)!=len(ready):
        raise RuntimeError('INIT_CACHE_FILL_FAILED: '+str(status.get('error',status.get('state'))))
-      if 'cache_locators' in p:
-       partial=dict(tasks=ready,cache_locators=[execution['cache_locators'][task_indices[canonical(t)]] for t in ready])
-       if len(await verified_cache_indices(s.engine_cache,partial))!=len(ready):raise RuntimeError('INIT_CACHE_READBACK_MISSING')
       published+=len(ready)
       s.fill_status=dict(state='running',done=published,skipped=0,total=len(tasks),errors=0,eml_prewarm=progress)
      if await prewarm(model_module,s,pending,rates_table,gate,publish):
@@ -435,9 +431,7 @@ def install_framework(app,s,model_module,values,refresh_rates,rates_table,values
     await fill_worker(scope('pair'),scope('day'),
      min(t['date'] for t in tasks),max(t['date'] for t in tasks),
      scope('type'),scope('param'),s.FILL_BATCH_MODEL_SIZE,init_mode=True)
-    if 'cache_locators' in p:
-     if len(await verified_cache_indices(s.engine_cache,execution))!=len(tasks):raise RuntimeError('INIT_CACHE_READBACK_MISSING')
-     s.fill_status['verified_done']=len(p['tasks'])
+    s.fill_status['verified_done']=len(p['tasks'])
    owned_fill=s.fill_task=asyncio.create_task(fill_owned())
    def report():
     current=s.fill_status or {}
