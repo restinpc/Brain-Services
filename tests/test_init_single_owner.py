@@ -96,13 +96,17 @@ class Fixture:
             FILL_ML_WORKERS=1,model_needs_index=False,model_uses_rate_history=False,
             model_can_filter_dataset_by_date=True,dataset=[],batch_model_fn=self.batch_model)
         async def fast_sleep(seconds):await asyncio.sleep(0)
+        codec_env={}
+        codec=next(n for n in ast.parse((ROOT/'shared/brain_framework.py').read_text(encoding='utf-8')).body
+                   if isinstance(n,ast.FunctionDef) and n.name=='_rj_encode')
+        exec(compile(ast.Module(body=[codec],type_ignores=[]),'actual-framework-codec','exec'),codec_env)
         env=dict(_copy=copy,_framework_state=self.state,
             _parse_date=datetime.fromisoformat,_refresh_simple_rates=AsyncMock(),
             _rates_table=lambda p,d:'d' if d else 'h',_refresh_rates=AsyncMock(),
             _ordered_fill_control=lambda s:(False,None),_params_hash=cache_helper.cache_hash,
             _values_params=lambda p,s:p,datetime=datetime,_json=json,text=text,
             log=lambda *a,**k:None,asyncio=asyncio,bisect=bisect,
-            _rj_encode=cache_helper._rj_encode,
+            _rj_encode=codec_env['_rj_encode'],
             _run_batch_model_offloop=self.run_batch,
             _try_fill_standard_fast=AsyncMock(return_value=(False,0,0,0)))
         exec(compile(ast.Module(body=[nested(ROOT/'shared/brain_framework.py','build_app','_fill_worker')],type_ignores=[]),'actual-filler','exec'),env)

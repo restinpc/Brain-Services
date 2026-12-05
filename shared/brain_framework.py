@@ -1036,17 +1036,10 @@ _RJ_EMPTY_NEW    = "z:eJyrrgUAAXUA+Q=="        # zlib({}) level=6
 _RJ_FLOAT_DIGITS = 4                           # 6→4: меньше JSON-мусора до сжатия
 
 
-def _rj_encode(result: dict) -> str:
-    """Сериализует result dict → сжатая строка с префиксом 'z:'.
-    Пустой dict → специальный литерал (не тратим zlib на 2 байта)."""
-    if not result:
-        return _RJ_EMPTY_NEW
-    raw = _json.dumps(
-        {k: round(v, _RJ_FLOAT_DIGITS) for k, v in result.items()},
-        ensure_ascii=False,
-        separators=(",", ":"),      # убираем пробелы → ещё -5% до сжатия
-    ).encode()
-    return _RJ_PREFIX + _b64.b64encode(_zlib.compress(raw, 6)).decode()
+def _rj_encode(result: dict, *, strict: bool = False) -> str:
+    """Use the shared wire-compatible cache codec for both ordinary fill and Init."""
+    from cache_helper import _rj_encode as encode
+    return encode(result, strict=strict)
 
 
 def _rj_decode(s: str) -> dict:
