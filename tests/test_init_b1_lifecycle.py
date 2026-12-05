@@ -64,7 +64,7 @@ class Harness:
             Lock=asyncio.Lock, CancelledError=asyncio.CancelledError,
             sleep=self.sleep, to_thread=asyncio.to_thread, create_task=self.create_task)
         names = {'canonical', 'digest', 'unique_cache_plan', 'read_canonical_cache',
-                 'retain_publication_progress', 'resume_empty_checkpoint',
+                 'resume_empty_checkpoint',
                  'canonical_writer_report', 'install'}
         nodes = [copy.deepcopy(n) for n in TREE.body
                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
@@ -73,7 +73,7 @@ class Harness:
                                              _cache_set=self.cache_set, cache_hash=self.hash)
         self.app = FastAPI()
         self.scope['install'](self.app, 9102, self.plan, self.compute, self.read,
-                              self.peers, plan_engine=self.engine)
+                              self.peers)
 
     @staticmethod
     def hash(params):
@@ -198,7 +198,7 @@ class CanonicalLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.h.sleep_hook = child_recovers
         state = await self.h.run()
         self.assertEqual(state['stage'], 'READY')
-        self.assertEqual(state['cache']['publication_done'], 8)
+        self.assertEqual(state['cache']['done'], 8)
         self.assertFalse(checks)
 
 if __name__ == '__main__':

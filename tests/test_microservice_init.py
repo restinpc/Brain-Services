@@ -54,9 +54,9 @@ class InitTests(unittest.TestCase):
   impl.atomic(self.dir/'cache.json',checkpoint)
   self.url='/brain_init/start?run='+run
   calls=[]
-  async def prepare(cfg,p,selected):
-   calls.append(len(selected));path=self.dir/'cache.json';state=json.loads(path.read_text())
-   state.update(cache_role='writer-brain1',publication_done=len(p['tasks']),publication_total=len(p['tasks']));impl.atomic(path,state)
+  async def prepare(cfg,p,report):
+   calls.append(len(p['tasks']))
+   await report(dict(state='done',done=0,skipped=len(p['tasks']),total=len(p['tasks']),errors=0))
   async def plan(cfg):return {'identity':self.identity,'tasks':[{'i':i} for i in range(16)],'summary':{}}
   async def compute(task):return {'status':'ok','payLoad':{'x':task['i']}}
   async def cache_read(task):return {'x':task['i']}
@@ -74,21 +74,18 @@ class InitTests(unittest.TestCase):
   tasks=[{'i':i} for i in range(16)];selected_total=4;task_total=16
   state={'state':'done','identity':impl.digest(self.identity),'plan_hash':impl.digest(tasks),'done':selected_total,'total':selected_total,'cache_role':'writer-brain1','publication_done':task_total,'publication_total':task_total}
   state.update(changes);return state
- def test_complete_writer_checkpoint_skips_cache_preparation(self):
+ def test_old_writer_checkpoint_reuses_filler_progress(self):
   state,calls=self.run_writer_checkpoint(self.writer_checkpoint(),'b'*32,'READY')
-  self.assertEqual(state['cache']['done'],16);self.assertEqual(calls,[])
- def test_completed_writer_checkpoint_rejects_bad_scope_and_progress(self):
-  invalid=(self.writer_checkpoint(publication_done=15),self.writer_checkpoint(done='4'),self.writer_checkpoint(plan_hash='different'),self.writer_checkpoint(error='stale error'))
-  for index,checkpoint in enumerate(invalid):
-   with self.subTest(index=index):
-    state,calls=self.run_writer_checkpoint(checkpoint,'c'*31+format(index,'x'),'ERROR')
-    self.assertFalse(calls)
-    self.assertTrue(any(token in state['error'] for token in ('INIT_COMPLETED_WRITER_CHECKPOINT_INVALID','INIT_CHECKPOINT_IDENTITY_CONFLICT')))
+  self.assertEqual(state['cache']['skipped'],16);self.assertEqual(calls,[16])
+  self.assertNotIn('publication_done',state['cache'])
+ def test_completed_writer_checkpoint_cannot_change_plan(self):
+  state,calls=self.run_writer_checkpoint(self.writer_checkpoint(plan_hash='different'),'c'*32,'ERROR')
+  self.assertFalse(calls);self.assertIn('INIT_CHECKPOINT_IDENTITY_CONFLICT',state['error'])
  def test_noncompleted_writer_checkpoints_use_standard_prepare_path(self):
   for index,checkpoint_state in enumerate(('error','interrupted','running')):
    with self.subTest(state=checkpoint_state):
     state,calls=self.run_writer_checkpoint(self.writer_checkpoint(state=checkpoint_state,done=0,publication_done=0),'d'*31+format(index,'x'),'READY')
-    self.assertEqual(calls,[16]);self.assertEqual(state['cache']['done'],16)
+    self.assertEqual(calls,[16]);self.assertEqual(state['cache']['skipped'],16)
  def test_child_init_is_rejected_without_work(self):
   self.cfg['node_index']=2;self.req.write_text(json.dumps(self.cfg))
   self.assertEqual(self.start().status_code,403);self.assertEqual(self.calls,[])
@@ -107,7 +104,7 @@ class InitTests(unittest.TestCase):
  def test_duplicate_and_ready_noop(self):
   self.start();self.start();self.wait('READY');self.start();self.assertEqual(self.calls,list(range(16)))
  def test_resume_only_unfinished(self):
-  self.inject_failure=4;self.start();s=self.wait('ERROR');self.assertEqual(s['cache']['done'],0)
+  self.inject_failure=4;self.start();s=self.wait('ERROR');self.assertEqual(s['cache']['done'],4)
   self.inject_failure=None;self.start();self.wait('READY');self.assertEqual(self.calls,list(range(16)))
  def test_readback_required(self):
   self.bad_readback=True;self.start();s=self.wait('ERROR');self.assertIn('READBACK',s['error']);self.assertEqual(s['cache']['done'],0)
@@ -136,24 +133,6 @@ class EmptyCheckpointTests(unittest.TestCase):
  def test_unchanged_checkpoint_is_reused(self):
   state={'state':'error','done':10,'identity':'same','plan_hash':'p'}
   self.assertIs(impl.resume_empty_checkpoint(pathlib.Path('/unused'),state,{'identity':'same','plan_hash':'p'}),state)
-
-class PublicationProgressTests(unittest.TestCase):
- def test_publisher_counts_survive_a_stale_local_error_state(self):
-  with tempfile.TemporaryDirectory() as d:
-   p=pathlib.Path(d)/'cache.json';state={'identity':'i','plan_hash':'p','done':0}
-   impl.atomic(p,dict(state,publication_done=17,publication_total=100))
-   impl.retain_publication_progress(p,state)
-   self.assertEqual(state['publication_done'],17);self.assertEqual(state['publication_total'],100)
-   self.assertEqual(impl.resume_empty_checkpoint(p,dict(state,state='error'),{'identity':'new','plan_hash':'p'},isolated_namespace=True),{})
-   receipt=list(pathlib.Path(d).glob('cache.json.failed-*.json'))
-   self.assertEqual(len(receipt),1)
-   self.assertEqual(json.loads(receipt[0].read_text())['publication_done'],17)
-   self.assertEqual(json.loads(p.read_text())['publication_done'],17)
- def test_other_identity_counters_are_not_adopted(self):
-  with tempfile.TemporaryDirectory() as d:
-   p=pathlib.Path(d)/'cache.json';state={'identity':'i','plan_hash':'p','done':0}
-   impl.atomic(p,{'identity':'other','plan_hash':'p','publication_done':99})
-   impl.retain_publication_progress(p,state);self.assertNotIn('publication_done',state)
 
 class ChangedTaskPlanProtectionTests(unittest.TestCase):
  def test_partial_publication_cannot_change_task_plan(self):

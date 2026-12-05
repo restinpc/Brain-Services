@@ -3,6 +3,7 @@
 Disk checksum/fsync/ownership code is unchanged and remains in its POSIX suite.
 """
 import asyncio
+import json
 from collections import defaultdict
 from datetime import datetime,timedelta
 import importlib.util
@@ -99,3 +100,44 @@ class ExactStreaming(unittest.IsolatedAsyncioTestCase):
             with patch.object(init_batch,'iter_prefixes',side_effect=AssertionError('refit')),patch.object(init_batch,'train_prepared',side_effect=AssertionError('refit')):
                 await init_batch.prewarm(model,state,tasks,lambda *a:'h',Gate(),publish)
             self.assertEqual(len(actual),len(tasks));self.assertEqual(checkpoints.refits,0)
+
+            # The real shared filler consumes the real EML prewarm and commits
+            # predictions through its existing SQL path. Only transport/storage
+            # and bounded model settings are isolated test fixtures.
+            from test_init_single_owner import Fixture
+            import cache_helper
+            from sqlalchemy import text
+            import tempfile
+            with tempfile.TemporaryDirectory() as directory:
+                f=Fixture(directory)
+                await f.initialize()
+                try:
+                    fs=f.state
+                    fs.dataset=dataset;fs.np_rates={'h':rates}
+                    fs.global_rates={'h':[dict(date=d) for d in dates]}
+                    fs.snapshot_cache_revision=1;fs.batch_model_fn=model.batch_model
+                    fs.model_needs_index=True;fs.dataset_dates=[];fs.dataset_by_key={}
+                    fs.dataset_key_dates={};fs.dataset_key_field='event_id'
+                    fs.ctx_index=ctx;fs.url_map={};fs.FILTER_DATASET_BY_DATE=False
+                    fs.PARAM_RANGE=['0','1','2']
+                    f.filler_env.update(model_module=model,_model_state_gate=Gate())
+                    with patch.object(init_batch,'iter_prefixes',side_effect=AssertionError('refit')),patch.object(init_batch,'train_prepared',side_effect=AssertionError('refit')):
+                        result=await f.start_fill('1','0',tasks[0]['date'],tasks[-1]['date'],2,planned_tasks=tasks,init_mode=True)
+                        self.assertEqual(result['status'],'ok')
+                        await fs.fill_task
+                        self.assertEqual(fs.fill_status['state'],'done',fs.fill_status)
+                        self.assertEqual(fs.fill_status['done'],len(tasks))
+                        async with f.db.engine.connect() as conn:
+                            rows=(await conn.execute(text('SELECT date_val,params_json,result_json FROM cache'))).all()
+                        self.assertEqual(len(rows),len(tasks))
+                        for date,params,raw in rows:
+                            params=json.loads(params)
+                            key=(datetime.fromisoformat(date).isoformat(),params['var'],params['param'])
+                            self.assertEqual(cache_helper._rj_decode(raw),cache_helper._rj_decode(cache_helper._rj_encode(expected[key])))
+                        # Complete warm SQL reuse never invokes EML or prediction.
+                        with patch.object(init_batch,'prewarm',side_effect=AssertionError('unnecessary prewarm')):
+                            await f.start_fill('1','0',tasks[0]['date'],tasks[-1]['date'],2,planned_tasks=tasks,init_mode=True)
+                            await fs.fill_task
+                        self.assertEqual(fs.fill_status['done'],0)
+                        self.assertEqual(fs.fill_status['skipped'],len(tasks))
+                finally:await f.db.engine.dispose()

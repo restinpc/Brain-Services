@@ -203,7 +203,7 @@ async def prewarm(model, state, tasks, rates_table, gate, publish=None):
     if not runtime.get('init_optimized',False):return False
     async with gate.read():snapshot=capture(model,state,tasks,rates_table,runtime)
     progress={'state':'running','done':0,'total':len(tasks),'max_workers':runtime.get('init_workers',32),'checkpoints_done':0,'workers':0,'jobs':0}
-    state.fill_status={'state':'prewarm','done':0,'skipped':0,'total':len(tasks),'eml_prewarm':progress}
+    state.fill_status['eml_prewarm']=progress
     stream=batches(model,snapshot,progress)
     try:
         while True:

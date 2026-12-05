@@ -4436,7 +4436,7 @@ def build_app(model_module) -> FastAPI:
         )
         if s.init_cache_client:
             # Metadata for the public contracts is not a historical Init dataset.
-            # The canonical manifest and completed cache arrive from B1.
+            # Ordinary requests read/proxy B1; no local cache is prepared here.
             await _load_weight_codes(s)
             await _load_ctx_index(s)
             await _load_url_map(s)
@@ -5684,29 +5684,30 @@ def build_app(model_module) -> FastAPI:
             if planned_tasks is not None:
                 # Ready checkpoint groups are exact task sets, never a Cartesian
                 # expansion of dates/params which could fit unfinished work.
-                if _ordered_fill_control(s)[0] or s.USE_ML_VALUES:
-                    raise RuntimeError('Exact ready groups require a stateless values adapter')
                 planned_dates = {}
                 for task in planned_tasks:
                     key = (task['pair'], task['day'], task['type'], task['var'], task['param'])
                     dates = planned_dates.setdefault(key, set())
                     date = _parse_date(task['date'])
-                    if date is None or date in dates:raise ValueError('Invalid or duplicate planned cache task')
+                    if date is None:raise ValueError('Invalid planned cache date')
                     dates.add(date)
                 pd_slots = list(dict.fromkeys(key[:2] for key in planned_dates))
                 type_var_slots = list(dict.fromkeys(key[2:] for key in planned_dates))
-            total_slots    = len(pd_slots) * len(type_var_slots)
+            total_slots    = len(planned_dates) if planned_dates is not None else len(pd_slots) * len(type_var_slots)
 
-            total_candles = sum(
-                len({r["date"] for r in s.global_rates.get(_rates_table(p, d), [])
-                    if (dt_from is None or r["date"] >= dt_from)
-                    and (dt_to   is None or r["date"] <= dt_to)}) if init_mode else
-                sum(1 for r in s.global_rates.get(_rates_table(p, d), [])
-                    if (dt_from is None or r["date"] >= dt_from)
-                    and (dt_to   is None or r["date"] <= dt_to))
-                for p, d in pd_slots
-            )
-            total  = len(planned_tasks) if planned_tasks is not None else total_candles * len(type_var_slots)
+            if planned_dates is not None:
+                total = sum(map(len, planned_dates.values()))
+            else:
+                total_candles = sum(
+                    len({r["date"] for r in s.global_rates.get(_rates_table(p, d), [])
+                        if (dt_from is None or r["date"] >= dt_from)
+                        and (dt_to is None or r["date"] <= dt_to)}) if init_mode else
+                    sum(1 for r in s.global_rates.get(_rates_table(p, d), [])
+                        if (dt_from is None or r["date"] >= dt_from)
+                        and (dt_to is None or r["date"] <= dt_to))
+                    for p, d in pd_slots
+                )
+                total = total_candles * len(type_var_slots)
             done   = skipped = errors = 0
             completed_slots = 0
             _framework_state.fill_status = s.fill_status = {
@@ -5728,6 +5729,7 @@ def build_app(model_module) -> FastAPI:
                 if s.fill_cancel.is_set():
                     break
 
+                _pd_type_var_slots = [slot for slot in type_var_slots if planned_dates is None or (pair_id, day_flag, *slot) in planned_dates]
                 tbl = _rates_table(pair_id, day_flag)
                 if planned_tasks is None:await _refresh_rates(tbl, s)
                 all_rows = s.global_rates.get(tbl, [])
@@ -5735,9 +5737,11 @@ def build_app(model_module) -> FastAPI:
                             if (dt_from is None or r["date"] >= dt_from)
                             and (dt_to   is None or r["date"] <= dt_to)]
                 if init_mode:
-                    candles = list({r["date"]: r for r in candles}.values())
+                    candle_by_date = {r['date']: r for r in candles}
+                    candles = list(candle_by_date.values())
                 if not candles:
-                    completed_slots += len(type_var_slots)
+                    if planned_dates is not None:raise RuntimeError('INIT_PLANNED_RATES_MISSING')
+                    completed_slots += len(_pd_type_var_slots)
                     s.fill_status["slots_done"] = completed_slots
                     log(f"  [pair{pair_id}/{'d' if day_flag else 'h'}] нет свечей, пропуск",
                         s.NODE_NAME, force=True)
@@ -5757,70 +5761,81 @@ def build_app(model_module) -> FastAPI:
                     "current_day": day_flag,
                 })
                 log(f"  [{instr_label}] {len(candles)} свечей × "
-                    f"{len(type_var_slots)} type/var/param слотов", s.NODE_NAME, force=True)
+                    f"{len(_pd_type_var_slots)} type/var/param слотов", s.NODE_NAME, force=True)
+
+                def _validate_cached_payload(raw):
+                    from cache_helper import _rj_decode
+                    value = _rj_decode(raw)
+                    if not isinstance(value, dict):raise RuntimeError('INIT_CACHE_PAYLOAD_INVALID')
+                    try:_json.dumps(value, allow_nan=False)
+                    except ValueError as exc:raise RuntimeError('INIT_CACHE_PAYLOAD_INVALID') from exc
 
                 # OPT-1: один prefetch всех cached_dates для данного инструмента
                 # вместо N отдельных SELECT на каждый (calc_type, var) слот.
                 _tbl_c = s.cache_table
                 cached_by_hash: dict[str, set] = {}
                 cached_by_params: dict[str, set] = {}
-                if planned_tasks is None:
-                    try:
-                        _where_ch = ["service_url=:url", "pair=:pair", "day_flag=:day"]
-                        _params_ch = {"url": s.service_url, "pair": pair_id, "day": day_flag}
-                        if dt_from is not None:
-                            _where_ch.append("date_val>=:df")
-                            _params_ch["df"] = dt_from
-                        if dt_to is not None:
-                            _where_ch.append("date_val<=:dt")
-                            _params_ch["dt"] = dt_to
-                        if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
-                            _where_ch.append('params_json IS NOT NULL')
-                            async with s.engine_cache.connect() as conn:
-                                _res_ch = await conn.stream(text(f"""
-                                    SELECT params_hash, date_val, params_json FROM `{_tbl_c}`
-                                    WHERE {' AND '.join(_where_ch)}
-                                """), _params_ch, execution_options={'yield_per': 8192})
-                                try:
-                                    async for _part in _res_ch.partitions(8192):
-                                        for _ph, _dv, _pj in _part:
-                                            try:
-                                                _cached_params = _json.loads(_pj)
-                                                _cached_params.pop('__dataset_snapshot', None)
-                                                _expected = _values_hash(_cached_params, asof=_dv)
-                                                if _expected == _ph:
-                                                    _params_key = _params_hash(_cached_params)
-                                                    cached_by_params.setdefault(_params_key, set()).add(_dv)
-                                            except (TypeError, ValueError, AttributeError):
-                                                continue
-                                finally:
-                                    await _res_ch.close()
-                        else:
-                            _wanted_hashes = [
-                                _values_hash({"type": ct, "var": vv, "param": prm})
-                                for ct, vv, prm in type_var_slots
-                            ]
-                            if _wanted_hashes:
-                                _ph_marks = []
-                                for _i, _ph in enumerate(_wanted_hashes):
-                                    _name = f"ph{_i}"
-                                    _ph_marks.append(f":{_name}")
-                                    _params_ch[_name] = _ph
-                                _where_ch.append(f"params_hash IN ({','.join(_ph_marks)})")
-                            async with s.engine_cache.connect() as conn:
-                                _res_ch = await conn.execute(text(f"""
-                                    SELECT params_hash, date_val FROM `{_tbl_c}`
-                                    WHERE {' AND '.join(_where_ch)}
-                                """), _params_ch)
-                                for _ph, _dv in _res_ch.fetchall():
-                                    cached_by_hash.setdefault(_ph, set()).add(_dv)
-                        log(f"  [{instr_label}] cached prefetch: "
-                            f"{sum(len(v) for v in cached_by_hash.values())} строк "
-                            f"по {len(cached_by_hash)} hash-слотам",
-                            s.NODE_NAME, force=True)
-                    except Exception as _ce:
-                        log(f"  [{instr_label}] cached prefetch failed: {_ce}",
-                            s.NODE_NAME, level="warning")
+                try:
+                    _where_ch = ["service_url=:url", "pair=:pair", "day_flag=:day"]
+                    _params_ch = {"url": s.service_url, "pair": pair_id, "day": day_flag}
+                    if dt_from is not None:
+                        _where_ch.append("date_val>=:df")
+                        _params_ch["df"] = dt_from
+                    if dt_to is not None:
+                        _where_ch.append("date_val<=:dt")
+                        _params_ch["dt"] = dt_to
+                    if s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix':
+                        _where_ch.append('params_json IS NOT NULL')
+                        async with s.engine_cache.connect() as conn:
+                            _res_ch = await conn.stream(text(f"""
+                                SELECT params_hash, date_val, params_json{', result_json' if init_mode else ''} FROM `{_tbl_c}`
+                                WHERE {' AND '.join(_where_ch)}
+                            """), _params_ch, execution_options={'yield_per': 8192})
+                            try:
+                                async for _part in _res_ch.partitions(8192):
+                                    for _cached_row in _part:
+                                        _ph, _dv, _pj = _cached_row[:3]
+                                        try:
+                                            _cached_params = _json.loads(_pj)
+                                            _cached_params.pop('__dataset_snapshot', None)
+                                            _expected = _values_hash(_cached_params, asof=_dv)
+                                            if _expected == _ph:
+                                                if init_mode:_validate_cached_payload(_cached_row[3])
+                                                _params_key = _params_hash(_cached_params)
+                                                cached_by_params.setdefault(_params_key, set()).add(_dv)
+                                        except (TypeError, ValueError, AttributeError):
+                                            continue
+                            finally:
+                                await _res_ch.close()
+                    else:
+                        _wanted_hashes = [
+                            _values_hash({"type": ct, "var": vv, "param": prm})
+                            for ct, vv, prm in _pd_type_var_slots
+                        ]
+                        if _wanted_hashes:
+                            _ph_marks = []
+                            for _i, _ph in enumerate(_wanted_hashes):
+                                _name = f"ph{_i}"
+                                _ph_marks.append(f":{_name}")
+                                _params_ch[_name] = _ph
+                            _where_ch.append(f"params_hash IN ({','.join(_ph_marks)})")
+                        async with s.engine_cache.connect() as conn:
+                            _res_ch = await conn.execute(text(f"""
+                                SELECT params_hash, date_val{', result_json' if init_mode else ''} FROM `{_tbl_c}`
+                                WHERE {' AND '.join(_where_ch)}
+                            """), _params_ch)
+                            for _cached_row in _res_ch.fetchall():
+                                _ph, _dv = _cached_row[:2]
+                                if init_mode:_validate_cached_payload(_cached_row[2])
+                                cached_by_hash.setdefault(_ph, set()).add(_dv)
+                    log(f"  [{instr_label}] cached prefetch: "
+                        f"{sum(len(v) for v in cached_by_hash.values())} строк "
+                        f"по {len(cached_by_hash)} hash-слотам",
+                        s.NODE_NAME, force=True)
+                except Exception as _ce:
+                    if init_mode:raise
+                    log(f"  [{instr_label}] cached prefetch failed: {_ce}",
+                        s.NODE_NAME, level="warning")
 
                 _ordered_model, _ordered_reset_fn = _ordered_fill_control(s)
                 if _ordered_model:
@@ -5834,7 +5849,7 @@ def build_app(model_module) -> FastAPI:
                 # AUTO-3/4/5: exact fused path for the standard wrappers used by
                 # services 53, 56 and 62-70. Detection and result validation are automatic;
                 # custom models continue through the generic implementation below.
-                _fast_slots = [(t, v) for t, v, prm in type_var_slots] if not init_mode and planned_dates is None and all(prm == "" for _, _, prm in type_var_slots) else []
+                _fast_slots = [(t, v) for t, v, prm in _pd_type_var_slots] if not init_mode and planned_dates is None and all(prm == "" for _, _, prm in _pd_type_var_slots) else []
                 _fast_handled, _fast_done, _fast_skipped, _fast_errors = (
                     await _try_fill_standard_fast(
                         pair_id, day_flag, candles, _fast_slots, cached_by_hash,
@@ -5845,24 +5860,26 @@ def build_app(model_module) -> FastAPI:
                     done += _fast_done
                     skipped += _fast_skipped
                     errors += _fast_errors
-                    completed_slots += len(type_var_slots)
+                    completed_slots += len(_pd_type_var_slots)
                     s.fill_status.update({
                         "done": done, "skipped": skipped, "errors": errors,
                         "slots_done": completed_slots,
                     })
                     continue
 
-                # OPT-2: параллельный запуск type_var_slots через asyncio.gather
+                # OPT-2: параллельный запуск _pd_type_var_slots через asyncio.gather
                 # (только для не-ML пути — ML-обучение state-dependent, нельзя параллелить).
                 # Счётчики done/skipped/errors защищены asyncio-lock (однопоточный event loop).
                 _slot_lock = asyncio.Lock()
                 _ml_compute_sem = asyncio.Semaphore(max(1, s.FILL_ML_WORKERS))
 
-                async def _fill_one_slot(calc_type: int, var: int, calc_param: str) -> None:
+                async def _fill_one_slot(calc_type: int, var: int, calc_param: str, ready_dates=None) -> None:
                     nonlocal done, skipped, errors, completed_slots
 
                     slot_candles = candles
-                    if planned_dates is not None:
+                    if ready_dates is not None:
+                        slot_candles = [candle_by_date[date] for date in sorted(ready_dates)]
+                    elif planned_dates is not None:
                         allowed = planned_dates.get((pair_id, day_flag, calc_type, var, calc_param), set())
                         slot_candles = [c for c in candles if c['date'] in allowed]
                         if len(slot_candles) != len(allowed):raise RuntimeError('INIT_PLANNED_RATES_MISSING')
@@ -5898,6 +5915,7 @@ def build_app(model_module) -> FastAPI:
                         skipped_local = len(slot_candles) - len(to_fetch)
                     async with _slot_lock:
                         skipped += skipped_local
+                        s.fill_status["skipped"] = skipped
 
                     # Streaming batches are intentional even for batch_model().
                     # Passing the whole 2025→now hourly range (≈14k candles) made
@@ -6169,10 +6187,43 @@ def build_app(model_module) -> FastAPI:
                         log(f"  [{instr_label} t={calc_type}/v={var}/p={calc_param!r}] "
                             f"{done}/{total} err={errors}", s.NODE_NAME, force=True)
 
-                    if not s.fill_cancel.is_set():
+                    if ready_dates is None and not s.fill_cancel.is_set():
                         async with _slot_lock:
                             completed_slots += 1
                             s.fill_status["slots_done"] = completed_slots
+
+                # EML keeps its native parallel checkpoint pool. Feed ready dates
+                # into this filler's existing prediction/transaction path, once.
+                if init_mode and getattr(model_module, 'USE_EML_VALUES', False):
+                    from brain_eml.init_batch import prewarm, runtime_settings
+                    if runtime_settings(model_module).get('init_optimized', False):
+                        pending = []
+                        for ct, var, prm in _pd_type_var_slots:
+                            extra = {"type": ct, "var": var, "param": prm}
+                            cached = (cached_by_params.get(_params_hash(extra), set()) if causal_prefix
+                                      else cached_by_hash.get(_values_hash(extra), set()))
+                            allowed = (planned_dates.get((pair_id, day_flag, ct, var, prm), set())
+                                       if planned_dates is not None else {c['date'] for c in candles})
+                            if not allowed.issubset(candle_by_date):
+                                raise RuntimeError('INIT_PLANNED_RATES_MISSING')
+                            skipped += len(allowed & cached)
+                            missing = allowed - cached
+                            pending.extend(dict(pair=pair_id, day=day_flag, type=ct, var=var,
+                                                param=prm, date=c['date'].strftime('%Y-%m-%d %H:%M:%S'))
+                                           for c in candles if c['date'] in missing)
+                        s.fill_status['skipped'] = skipped
+                        async def publish(ready):
+                            if s.fill_cancel.is_set():raise asyncio.CancelledError()
+                            groups = {}
+                            for task in ready:
+                                groups.setdefault((task['type'], task['var'], task['param']), set()).add(_parse_date(task['date']))
+                            for slot, dates in groups.items():
+                                await _fill_one_slot(*slot, ready_dates=dates)
+                        if pending:
+                            await prewarm(model_module, _framework_state, pending, _rates_table, _model_state_gate, publish)
+                        completed_slots += len(_pd_type_var_slots)
+                        s.fill_status['slots_done'] = completed_slots
+                        continue
 
                 # ── Запуск слотов ─────────────────────────────────────────────────
                 # ML/stateful path is sequential by definition.  Synchronous
@@ -6181,10 +6232,10 @@ def build_app(model_module) -> FastAPI:
                 # large DB inserts / result maps to coexist in memory.  Process
                 # var-first so model-side base-result caches are reused by all types.
                 if s.USE_ML_VALUES or _ordered_model or s.batch_model_fn is not None:
-                    _slots_to_run = type_var_slots
+                    _slots_to_run = _pd_type_var_slots
                     if s.batch_model_fn is not None and not s.USE_ML_VALUES and not _ordered_model:
                         _slots_to_run = sorted(
-                            type_var_slots, key=lambda x: (x[1], x[2], x[0])
+                            _pd_type_var_slots, key=lambda x: (x[1], x[2], x[0])
                         )
                     for calc_type, var, calc_param in _slots_to_run:
                         if s.fill_cancel.is_set():
@@ -6194,7 +6245,7 @@ def build_app(model_module) -> FastAPI:
                     # Plain model() can still use executor-backed slot parallelism.
                     await asyncio.gather(*[
                         _fill_one_slot(ct, v, prm)
-                        for ct, v, prm in type_var_slots
+                        for ct, v, prm in _pd_type_var_slots
                         if not s.fill_cancel.is_set()
                     ])
 
@@ -7306,7 +7357,7 @@ def build_app(model_module) -> FastAPI:
 
     async def _start_fill(pairs_str: str, days_str: str,
                           date_from: str, date_to: str, batch_size: int,
-                          param: str | None = None):
+                          param: str | None = None, *, planned_tasks=None, init_mode=False):
         if not s.cache_writer:
             return err_response(
                 "fill_cache запрещён на дочерней ноде. Запустите его на Brain 1; "
@@ -7349,8 +7400,12 @@ def build_app(model_module) -> FastAPI:
         async def _run_fill():
             try:
                 await _fill_worker(
-                    pl, dl, eff_from, eff_to, all_types, all_params, batch_size
+                    pl, dl, eff_from, eff_to, all_types, all_params, batch_size,
+                    planned_tasks=planned_tasks, init_mode=init_mode
                 )
+            except asyncio.CancelledError:
+                s.fill_status.update(state="stopped", phase="stopped", finished_at=datetime.now().isoformat())
+                raise
             except Exception as exc:
                 import traceback as _tb
                 s.fill_status.update({
@@ -7363,6 +7418,7 @@ def build_app(model_module) -> FastAPI:
                     s.NODE_NAME, level="error", force=True,
                 )
 
+        s.fill_status = {"state": "starting"}
         s.fill_task = asyncio.create_task(
             _run_fill())
         return ok_response({
@@ -8722,6 +8778,6 @@ def build_app(model_module) -> FastAPI:
     # Init is owned by the microservice; legacy Models Init is independent.
     from service_init import install_framework
     install_framework(app, s, model_module, ep_values, _refresh_rates, _rates_table,
-                      _values_params, _cache_cutoff_dt, _model_state_gate, _engine_for, _fill_worker)
+                      _values_params, _cache_cutoff_dt, _model_state_gate, _engine_for, _start_fill)
     return app
 
