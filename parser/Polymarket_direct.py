@@ -233,7 +233,7 @@ class PolymarketHistoryCollector:
             PRIMARY KEY (id),
             UNIQUE KEY uq_cond_ts (condition_id, price_timestamp),
             KEY idx_timestamp (price_timestamp)
-        ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+        ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC COMPRESSION='lz4' DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
           COMMENT='Polymarket — compact price history';
         """)
 
