@@ -17,16 +17,15 @@ from brain_explanations.queue import Queue
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-DSN=os.getenv('BRAIN_EXPLANATION_TEST_MYSQL','')
-parsed=urlparse(DSN)
-if DSN and (parsed.hostname!='127.0.0.1' or parsed.port!=33641 or parsed.path!='/brain'):
-    raise RuntimeError('test DSN must target the isolated loopback laboratory')
+from explanation_lab import checked_dsn,check_database
+DSN=checked_dsn()
 
 
 @unittest.skipUnless(DSN,'explicit isolated MySQL DSN required')
 class MySQLTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.engine=create_async_engine(DSN)
+        await check_database(self.engine)
         async with self.engine.begin() as conn:
             for table in ('brain_signal_explanation','brain_trade_history','brain_explanation_artifact'):
                 await conn.execute(text('DELETE FROM brain.'+table))

@@ -24,8 +24,8 @@ from brain_explanations.editorial import packets,validate_draft,normalized_numbe
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy import text
 
-DSN=os.getenv('BRAIN_EXPLANATION_TEST_MYSQL','')
-if DSN and DSN!='mysql+aiomysql://root@127.0.0.1:33641/brain':raise RuntimeError('isolated DSN required')
+from explanation_lab import checked_dsn,check_database
+DSN=checked_dsn()
 T=datetime(2026,1,1,tzinfo=timezone.utc)
 def at(n):return (T+timedelta(hours=n)).isoformat()
 class Clock(datetime):
@@ -40,6 +40,7 @@ class Gate:
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.engine=create_async_engine(DSN)
+        await check_database(self.engine)
         async with self.engine.begin() as conn:
             for table in ('brain_signal_explanation','brain_trade_history','brain_explanation_artifact'):
                 await conn.execute(text('DELETE FROM brain.'+table))
