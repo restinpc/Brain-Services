@@ -13,6 +13,15 @@ It must attest no `--skip-new` startup option and hold the existing
 `/run/lock/brain-backup.lock` EX throughout each operation. Never release another
 owner's lock or stop backup, Init or training to obtain the window.
 
+Check datadir and tmpdir separately: they can reside on different filesystems.
+For a session that performs a local rebuild, `SET SESSION innodb_tmpdir` can
+place online-DDL sort files in a private mysql-owned directory on a filesystem
+with sufficient space. Attest the setting and leave its GLOBAL value unchanged.
+The shadow table still resides beside the original table. If both use one
+filesystem, budget both allocations together, plus concurrent growth and rollback
+reserve; existing files already count against the measured available space.
+Keep the original apparent size in the budget for sparse-file restoration.
+
 1. Compare physical allocated bytes on a full isolated table copy, real reader
    outputs, native numeric values, parser writes, SQL/physical backup restore
    and rollback. Sampling percentages are not production savings.
@@ -46,3 +55,6 @@ retry. These operations never resume MyISAM/InnoDB bulk migration.
 
 Native behavior is documented in the [MySQL 8.4 OPTIMIZE TABLE manual](https://dev.mysql.com/doc/refman/8.4/en/optimize-table.html)
 and [transparent page compression manual](https://dev.mysql.com/doc/refman/8.4/en/innodb-page-compression.html).
+The [online DDL space requirements](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-space-requirements.html)
+and [`innodb_tmpdir` reference](https://dev.mysql.com/doc/refman/8.4/en/innodb-parameters.html#sysvar_innodb_tmpdir)
+describe the separate sort and intermediate-table locations.
