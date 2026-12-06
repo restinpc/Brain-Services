@@ -1078,9 +1078,11 @@ _BATCH_MODEL_EXECUTOR = _cf.ThreadPoolExecutor(
 
 async def _run_batch_model_offloop(fn, **kwargs):
     loop = asyncio.get_running_loop()
+    from contextvars import copy_context
+    context = copy_context()
     return await loop.run_in_executor(
         _BATCH_MODEL_EXECUTOR,
-        lambda: fn(**kwargs),
+        lambda: context.run(fn, **kwargs),
     )
 
 
@@ -1492,6 +1494,19 @@ def _load_service_config(model_dir: str) -> dict:
                 else:
                     base[key] = value
             return base
+        explanation_path = os.path.join(model_dir, "explanations.toml")
+        if os.path.exists(explanation_path):
+            try:
+                try:
+                    import tomllib as _explanation_toml
+                except ImportError:
+                    import tomli as _explanation_toml
+                with open(explanation_path, "rb") as handle:
+                    extra = _explanation_toml.load(handle)
+                data = merge(extra, data)
+            except Exception:
+                # Optional presentation configuration must never prevent Init.
+                data.setdefault("explanations", {})["enabled"] = False
         return merge(data, local_config)
 
     toml_path = os.path.join(model_dir, "config.toml")
@@ -2745,6 +2760,9 @@ async def _proxy_values_to_brain1(
     }
 
     deadline = _time.monotonic() + read_timeout
+    from brain_explanations.provenance import final_requested
+    if final_requested():
+        params['_explain'] = 1
 
     def _request():
         remaining = deadline - _time.monotonic()
@@ -3818,8 +3836,13 @@ def build_app(model_module) -> FastAPI:
         if coordinator is None:
             raise RuntimeError("runtime coordinator is not initialized")
         deadline = _time.monotonic() + max(1.0, float(os.getenv("CACHE_UPSTREAM_TIMEOUT", "480")))
-        return await _retry_service_admission(
-            lambda: coordinator.run_model(fn, *args, **kwargs), deadline)
+        operation = lambda: coordinator.run_model(fn, *args, **kwargs)
+        if _explanations.config.enabled:
+            from contextvars import copy_context
+            from functools import partial
+            context = copy_context()
+            operation = lambda: coordinator.run_model(context.run, partial(fn, *args, **kwargs))
+        return await _retry_service_admission(operation, deadline)
 
     async def _run_model_guarded(fn, *args, **kwargs):
         async with _model_state_gate.read():
@@ -4109,10 +4132,18 @@ def build_app(model_module) -> FastAPI:
             )
             if _snapshot_revision is not None and _snapshot_revision != current_revision:
                 raise _SnapshotChanged("Dataset changed before prediction acquired its read lease")
-            return await _call_model_impl(
-                pair, day, date_str, calc_type=calc_type, calc_var=calc_var,
-                param=param, _skip_refresh=True, _state=_state,
+            return await _explanations.capture_call(
+                [pair, day, str(date_str), calc_type, calc_var, str(param)], current_revision,
+                lambda: _call_model_impl(pair, day, date_str, calc_type=calc_type,
+                    calc_var=calc_var, param=param, _skip_refresh=True, _state=_state),
+                rates_table=_rates_table(pair, day),
             )
+
+    from brain_explanations.runtime import Runtime as ExplanationRuntime
+    _explanations = ExplanationRuntime(s, _c, _model_state_gate)
+    _explanations.install_capture(model_module)
+    if _explanations.config.enabled:
+        s.reverse_store.evidence_observer = _explanations.training
 
     # ── Autonomous dataset delta / reconciliation ────────────────────────────
 
@@ -6686,6 +6717,7 @@ def build_app(model_module) -> FastAPI:
         except Exception as e:
             log(f" initial load: {e}", s.NODE_NAME, level="error", force=True)
         _write_capacity_file()
+        _explanations.start()
         task = None if s.init_cache_client else asyncio.create_task(_bg_reload())
         dynamic_task = (asyncio.create_task(_bg_dynamic_dataset())
                         if not s.init_cache_client and (s.dynamic_poller is not None or custom_snapshot is not None) else None)
@@ -6694,6 +6726,7 @@ def build_app(model_module) -> FastAPI:
         aux_task = (asyncio.create_task(_bg_dynamic_aux())
                     if not s.init_cache_client and s.DYNAMIC_SYNC_ENABLED else None)
         yield
+        await _explanations.close()
         if task is not None:
             task.cancel()
         if aux_task is not None:
@@ -6726,6 +6759,7 @@ def build_app(model_module) -> FastAPI:
                 pass
 
     app = FastAPI(lifespan=lifespan)
+    _explanations.install(app)
 
     @app.get("/")
     async def ep_root():
@@ -6769,6 +6803,7 @@ def build_app(model_module) -> FastAPI:
                 "simple_rates":       len(s.simple_rates),
                 "cache_role":         s.cache_role,
                 "cache_writer":       s.cache_writer,
+                "explanations":       dict(_explanations.status),
                 "compute_role":       s.compute_role,
                 "compute_worker":     bool(s.compute_worker),
                 "init_cache_client":  s.init_cache_client,
@@ -6969,9 +7004,12 @@ def build_app(model_module) -> FastAPI:
                 if s.dynamic_cache_stale:
                     raise RuntimeError('HISTORICAL_CACHE_STALE: invalidate historical cache before serving /values')
                 async def compute():
-                    return await _call_model_impl(
-                        pair, day, date, calc_type=calc_type, calc_var=calc_var,
-                        param=param, _skip_refresh=True,
+                    revision = _values_params({}, asof=asof).get('__dataset_snapshot', s.snapshot_cache_revision)
+                    return await _explanations.capture_call(
+                        [pair, day, str(date), calc_type, calc_var, str(param)], revision,
+                        lambda: _call_model_impl(pair, day, date, calc_type=calc_type,
+                            calc_var=calc_var, param=param, _skip_refresh=True),
+                        rates_table=_rates_table(pair, day),
                     )
                 return await cached_values(
                     engine_vlad=s.engine_cache, service_url=s.service_url,
@@ -6988,7 +7026,10 @@ def build_app(model_module) -> FastAPI:
         return dict(response)
 
 
+    from brain_explanations.provenance import final_request, final_requested
+
     @app.get("/values")
+    @final_request
     async def ep_values(
         pair: int = Query(1), day: int = Query(1),
         date: str = Query(...),
@@ -6996,6 +7037,7 @@ def build_app(model_module) -> FastAPI:
         var:  int = Query(0),
         param: str = Query(""),
         _cache_hop: int = Query(0, ge=0, le=1, include_in_schema=False),
+        _explain: bool = Query(False, include_in_schema=False),
     ):
         if s.TYPES_RANGE and type not in s.TYPES_RANGE:
             return err_response(f"type={type} не входит в TYPES_RANGE={s.TYPES_RANGE}")
@@ -7035,7 +7077,7 @@ def build_app(model_module) -> FastAPI:
                 live_key = (
                     s.service_url, int(pair), int(day),
                     request_dt.isoformat(), int(type), int(var), str(param),
-                    bool(s.compute_worker),
+                    bool(s.compute_worker), final_requested(),
                 )
                 payload = await _run_live_singleflight(live_key, _compute_fresh_value)
                 payload = payload or {}
@@ -7043,6 +7085,8 @@ def build_app(model_module) -> FastAPI:
                 resp["details"] = _build_narrative(
                     payload, date, 1 if day == 1 else 0, type
                 )
+                if _explanations.config.enabled:
+                    await _explanations.attach_saved(resp, [pair, day, str(date), type, var, str(param)])
                 return resp
 
             if s.dynamic_cache_stale:
@@ -7052,6 +7096,8 @@ def build_app(model_module) -> FastAPI:
                     "cache administration path before serving cached /values."
                 )
             resp = await _cached_snapshot_values(pair, day, date, type, var, param)
+            if _explanations.config.enabled:
+                await _explanations.attach_saved(resp, [pair, day, str(date), type, var, str(param)])
             payload = resp.get("payLoad") or {}
             resp["details"] = _build_narrative(payload, date, 1 if day == 1 else 0, type)
             return resp

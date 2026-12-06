@@ -125,6 +125,12 @@ def encode_profile(row,param,encoder_type=4,news_policy=0,include_analogs=True):
                     k=groups[g].pop(0);kept[k]=out[k]
         out=kept
     if len(out)>96 or any(len(k)>50 for k in out):raise ContractError('NATIVE_CODE_LIMIT')
+    try:
+        from brain_explanations.provenance import active, aliases
+        if active():
+            aliases({old_prefix+k[len(prefix):]:k for k in out if k.startswith(prefix)}, at=row.cutoff)
+    except ImportError:
+        pass
     return out
 
 

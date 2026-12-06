@@ -110,7 +110,11 @@ def build_engines():
     """
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    def _url(host, port, user, password, name):
+    def _url(host, port, user, password, name, socket=None):
+        if socket:
+            from sqlalchemy.engine import URL
+            return URL.create("mysql+aiomysql",username=user,password=password,
+                database=name,query={"unix_socket":socket})
         return f"mysql+aiomysql://{user}:{password}@{host}:{port}/{name}"
 
     engine_vlad = create_async_engine(
@@ -120,6 +124,7 @@ def build_engines():
             os.getenv("DB_USER",     ""),
             os.getenv("DB_PASSWORD", ""),
             os.getenv("DB_NAME",     ""),
+            os.getenv("DB_SOCKET"),
         ),
         pool_size=20,
         max_overflow=20,
@@ -140,6 +145,7 @@ def build_engines():
             os.getenv("MASTER_USER",     ""),
             os.getenv("MASTER_PASSWORD", ""),
             os.getenv("MASTER_NAME",     "brain"),
+            os.getenv("MASTER_SOCKET"),
         ),
         pool_size=5,
         max_overflow=10,
@@ -155,6 +161,7 @@ def build_engines():
             os.getenv("SUPER_USER",     ""),
             os.getenv("SUPER_PASSWORD", ""),
             os.getenv("SUPER_NAME",     "brain"),
+            os.getenv("SUPER_SOCKET"),
         ),
         pool_size=3,
         max_overflow=5,
@@ -176,7 +183,11 @@ def build_cache_engine():
     """
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    def _url(host, port, user, password, name):
+    def _url(host, port, user, password, name, socket=None):
+        if socket:
+            from sqlalchemy.engine import URL
+            return URL.create("mysql+aiomysql",username=user,password=password,
+                database=name,query={"unix_socket":socket})
         return f"mysql+aiomysql://{user}:{password}@{host}:{port}/{name}"
 
     return create_async_engine(
@@ -186,6 +197,7 @@ def build_cache_engine():
             os.getenv("SUPER_USER",     ""),
             os.getenv("SUPER_PASSWORD", ""),
             os.getenv("SUPER_NAME",     "brain"),
+            os.getenv("SUPER_SOCKET"),
         ),
         pool_size=max(1, int(os.getenv("CACHE_POOL_SIZE", "10"))),
         max_overflow=max(0, int(os.getenv("CACHE_MAX_OVERFLOW", "10"))),
