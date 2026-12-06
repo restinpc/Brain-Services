@@ -555,10 +555,6 @@ class Runtime:
         same indexed engine and preserves both the training and outcome cutoffs.
         EML output rows are deliberately ineligible for namesake membership.
         """
-        if (provider or {}).get('news_snapshot'):
-            from .news import select
-            snapshot=await self.store.get(provider['news_snapshot'])
-            if snapshot:result.extend(select(snapshot,signal['instrument'],min(utc(signal['decision_at']),utc(signal.get('evidence_cutoff',signal['decision_at'])))))
         table='brain_rates_'+signal['instrument'].lower().replace('/','_')+('_day' if signal['day'] else '')
         index=self.history.get(table)
         if not index or not matches:return []

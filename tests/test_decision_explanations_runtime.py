@@ -74,6 +74,23 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             'terms':1,'trace_reconciled':True,
             'components':[{'kind':'input','key':'1','contribution':-2.0,'lineage_status':'verified','features':{'1':'2_1_0'}}]}
 
+    async def test_training_statistics_and_frozen_news_coexist_without_role_mixing(self):
+        from brain_explanations.news import MODELS,KIND
+        runtime=await self.published()
+        document={'schema':KIND,'observed_at':at(20),'rows':[{'press':'cnn','news_id':1,
+            'title':'Central bank outlook','text':'Expectations differ','url':'https://cnn.com/example',
+            'published_at':at(19),'available_at':at(20),'rating_ids':[1,2,3],
+            'scores':{m:{'usd':2,'eur':-1} for m in MODELS}}]}
+        runtime.news_snapshot=await runtime.store.put(KIND,digest(document),document)
+        rows=[SimpleNamespace(date=at(2),sign=1,codes=['2_1_0'],base_amp=1.)]
+        runtime.training(rows,control=at(30),parameters='fixture',mode=1,universe={'2_1_0':1.})
+        await runtime.flush_training();raw=self.raw(runtime);result=await runtime.resolve(raw)
+        self.assertEqual(-2.,result['signal']['score'])
+        self.assertTrue(any(h['role']=='training_observations' for h in result['components'][0]['history']))
+        news=[r for r in result['market_context'] if r['kind']=='brain_llm_news']
+        self.assertEqual(1,len(news));self.assertIs(False,news[0]['direct_decision_link'])
+        self.assertTrue(all(c['kind']!='brain_llm_news' for c in result['components']))
+
     async def test_news_snapshot_shared_across_models_without_reclassification(self):
         import asyncio
         from unittest.mock import AsyncMock
