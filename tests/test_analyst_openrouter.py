@@ -31,11 +31,11 @@ def test_factors_balance_roles_statistics_and_no_manual_translations():
     assert len(d['feature_catalog'])==1 and len(d['sources'])==1
     assert d['sources']['S1']['role']=='illustrative_source_group_example'
     assert 'DO NOT SEND' not in json.dumps(d)
-    assert d['calculation_balance']['supporting_absolute_sum']==550
-    assert d['calculation_balance']['opposing_absolute_sum']==450
-    assert d['factors'][0]['absolute_contribution_share_pct']==3
+    assert d['calculation_balance']['supporting_absolute_sum']=='550 условных единиц расчёта'
+    assert d['calculation_balance']['opposing_absolute_sum']=='450 условных единиц расчёта'
+    assert d['factors'][0]['absolute_contribution_share_pct']=='3 %'
     assert len(d['historical_statistics'])==1
-    assert d['historical_statistics']['H1']['n']==4
+    assert d['historical_statistics']['H1']['n']=='4 наблюдений'
     assert len(d['historical_statistics']['H1']['applies_to_factor_ranks'])==15
     assert e==before
 
@@ -91,3 +91,33 @@ def test_local_defaults_remain_unchanged():
     client=Ollama('http://localhost:11434')
     assert client.num_ctx==8192 and client.max_request_bytes==49152
     with pytest.raises(EvidenceError):Ollama('http://localhost:11434',num_ctx=999999)
+
+
+def test_percent_units_are_not_rescaled_and_evidence_is_unchanged():
+    e=evidence();e['components'][0]['history'][0]['mean_pct']=.007926
+    e['market_context']=[{'kind':'price','change_pct':{'1':-.045245944,'6':-.1669295,'24':.08136094},'price_close':1.08248}]
+    e['signal_statistics']={'Precision':.488415,'CW':.4020949}
+    before=copy.deepcopy(e);d=prepare(e)['input']
+    assert d['historical_statistics']['H1']['mean_pct']=='0,007926 %'
+    assert d['market_context'][0]['change_pct']['24 часов']=='0,08136094 %'
+    assert d['market_context'][0]['price_close']=='1,08248 USD за 1 EUR'
+    assert d['signal_statistics']['Precision'].startswith('48,8415 %')
+    assert e==before
+
+
+def test_declared_rate_units_hidden_source_fields_and_news_points():
+    e=evidence();row=e['components'][0]['features'][0]['examples'][0]
+    row['description_ru']='Эффективная ставка, % годовых'
+    row['cells']={'value':3.88,'previous_value':3.88,'delta':0.,'quality_score':.7,'title':'Rate unchanged'}
+    row['hidden_fields']=['quality_score']
+    for component in e['components']:
+        component['features'][0]['examples']=[copy.deepcopy(row)]
+    e['market_context']=[{'kind':'brain_llm_news','available_at':T,'published_at':T,
+        'ratings':{'model':{'eur':-6,'usd':8}},'assessment':{'edges':{'model':-14},'mean_edge':-14}}]
+    before=copy.deepcopy(e);d=prepare(e)['input']
+    assert d['sources']['S1']['cells']['value']=='3,88 % годовых'
+    assert d['sources']['S1']['cells']['delta']=='0,0 процентных пунктов'
+    assert 'quality_score' not in d['sources']['S1']['cells']
+    assert d['additional_news'][0]['ratings']['model']['eur']=='-6 баллов'
+    assert d['additional_news'][0]['assessment']['edges']['model']=='-14 баллов'
+    assert e==before
