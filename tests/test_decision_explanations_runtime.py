@@ -200,6 +200,38 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(404,(await client.get('/explanations/result',params={'key':'invalid'})).status_code)
 
 
+    async def test_predict_without_trade_and_later_trade_share_one_result(self):
+        runtime=await self.published();raw=self.raw(runtime)
+        raw['selection_policy']='absolute10_aligned5_v1'
+        key=await runtime.enqueue_predict(raw)
+        self.assertEqual(key,await runtime.enqueue_predict(raw))
+        async with self.engine.connect() as conn:
+            self.assertEqual(0,(await conn.execute(text('SELECT COUNT(*) FROM brain.brain_trade_history'))).scalar())
+            self.assertIsNone((await conn.execute(text('SELECT trade_history_id FROM brain.brain_signal_explanation'))).scalar())
+        await runtime.one();self.assertIsNotNone(await runtime.read_result(key))
+        async with self.engine.begin() as conn:
+            await conn.execute(text('INSERT INTO brain.brain_trade_history(explanation_evidence,explanation_port,explanation_pending) VALUES (:raw,8942,1)'),{'raw':canonical(raw).decode()})
+        await runtime.one()
+        async with self.engine.connect() as conn:
+            self.assertEqual(1,(await conn.execute(text('SELECT COUNT(*) FROM brain.brain_signal_explanation'))).scalar())
+            self.assertIsNotNone((await conn.execute(text('SELECT trade_history_id FROM brain.brain_signal_explanation'))).scalar())
+        self.assertEqual(1,runtime.status['completed'])
+
+    async def test_predict_http_requires_loopback_actual_witness_and_size_budget(self):
+        import httpx
+        from fastapi import FastAPI
+        runtime=await self.published();raw=self.raw(runtime);raw['selection_policy']='absolute10_aligned5_v1'
+        app=FastAPI();runtime.install(app)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=('192.0.2.1',1)),base_url='http://local') as client:
+            self.assertEqual(403,(await client.post('/explanations/predict',json=raw)).status_code)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=('127.0.0.1',1)),base_url='http://local') as client:
+            self.assertEqual(413,(await client.post('/explanations/predict',content=b'x'*524289)).status_code)
+            self.assertEqual(422,(await client.post('/explanations/predict',json={})).status_code)
+            response=await client.post('/explanations/predict',json=raw)
+            self.assertEqual(202,response.status_code)
+            self.assertEqual(64,len(response.json()['key']))
+
+
 class LinearTests(unittest.TestCase):
     def test_native_dense_and_sparse_path(self):
         import numpy as np

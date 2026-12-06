@@ -35,3 +35,35 @@ Job identity включает pair/day/model/signal/bar, фактическое 
 Редактор GPT-OSS использует универсальный системный промпт и программно подготовленные утверждения. Первая строка направления создаётся кодом. Schema/ref/numeric/time checks и semantic pass допускают текст либо заменяют его программным fallback. Semantic pass сам может ошибаться; отрицательные реальные примеры входят в регрессии. Без финального направления LLM не вызывается.
 
 `generation.queue_admission_verified` должен оставаться false, пока оператор не подтвердил единый admission всех существующих LLM-исполнителей. Самостоятельный file lock не координирует удалённые/legacy curl-пути. Этот флаг не является независимым разрешением на deployment.
+
+
+## Direct Brain LLM news (2026-12-06)
+
+`[explanations.market_context] brain_llm_news = true` enables the optional,
+default-off reader of `brain_llm` and original `brain_{press}_news`, with verified
+UTC publication columns in `brain_news_publication_time`. No Model77/78 service,
+dataset, materialized ensemble table or new classifier is required. Existing
+source tables are prerequisites; an unavailable background leaves model evidence
+and trading untouched (`news_error` is internal).
+
+B1 reuses a compressed immutable artifact for 60 seconds; children only read it.
+Only a snapshot already attached to the provider manifest is used, and only if
+its post-read observed time precedes the decision/evidence cutoff. Opening an
+old Details cannot fetch today's news into that historical explanation. The
+bounded candidate pool is 128 newest source IDs per publisher, not a claim of
+complete news coverage. At most three articles are selected by absolute median
+base-minus-quote rating, committee agreement, coherence and publication time;
+source diversity and conservative URL/headline/body dedupe follow. Selection
+does not receive the trading direction. Legacy out-of-scale scores are rejected;
+zero medians are omitted because old zero ratings can be error placeholders.
+Scores and consensus are opinions, not returns or trading probabilities.
+
+All 10 absolute + 5 additional aligned decision factors remain in stored evidence
+and prompt subjects. Source prose can be shortened for the prompt budget; if it
+still does not fit, generation falls back rather than deleting selected factors.
+
+Predict uses the same typed queue with a nullable trade link, through the local
+`POST /explanations/predict`. It requires an actual reconciled Core witness and
+the current factor policy. The authenticated PHP page `explanation_predict`
+uses CSRF-protected POST and never opens a trade. Existing installations must
+apply the nullable-link migration explicitly; no startup DDL is performed.

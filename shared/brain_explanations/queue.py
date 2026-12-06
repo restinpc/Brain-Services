@@ -21,30 +21,39 @@ class Queue:
     def require_producer(self):
         if not self.producer:raise EvidenceError('only B1 may generate shared explanations')
 
+    async def enqueue(self,evidence,port,*,trade_history_id=None):
+        """The same durable job for Predict and trade; no invented trade row."""
+        self.require_writer()
+        from sqlalchemy import text
+        encoded=canonical(evidence)
+        if len(encoded)>2097152:raise EvidenceError('decision evidence budget')
+        document=json.loads(encoded);identity=decision_identity(document)
+        document['signal']['decision_fingerprint']=identity
+        key=signal_key(document['signal']);sha=digest(document)
+        if type(port) is not int or not 1024<=port<=65535:raise EvidenceError('invalid evidence service port')
+        async with self.engine.begin() as conn:
+            await conn.execute(text('INSERT IGNORE INTO '+TABLE+' (signal_key,trade_history_id,service_port,identity_sha256,evidence_sha256,evidence,status,next_attempt_at) VALUES (:key,:id,:port,:identity,:sha,:raw,\'pending\',UTC_TIMESTAMP(6))'),
+                {'key':key,'id':trade_history_id,'port':port,'identity':identity,'sha':sha,'raw':canonical(document).decode()})
+            saved=(await conn.execute(text('SELECT identity_sha256,service_port FROM '+TABLE+' WHERE signal_key=:key'),{'key':key})).first()
+            if not saved or saved[0]!=identity or saved[1]!=port:raise EvidenceError('decision identity collision')
+            if trade_history_id is not None:
+                await conn.execute(text('UPDATE '+TABLE+' SET trade_history_id=COALESCE(trade_history_id,:id) WHERE signal_key=:key'),{'id':trade_history_id,'key':key})
+        return key
+
     async def ingest(self, port, limit=4):
         self.require_writer()
         from sqlalchemy import text
         async with self.outbox_engine.connect() as conn:
             rows=(await conn.execute(text('SELECT id,explanation_evidence FROM brain.brain_trade_history WHERE explanation_port=:port AND explanation_pending=1 ORDER BY id LIMIT :limit'),{'port':port,'limit':min(16,max(1,limit))})).all()
         for history_id,raw in rows:
-            async with self.engine.begin() as conn:
-                try:
-                    evidence=json.loads(raw);identity=decision_identity(evidence)
-                    evidence['signal']['decision_fingerprint']=identity;key=signal_key(evidence['signal']);sha=digest(evidence)
-                except (ValueError,TypeError,KeyError):
-                    # Preserve malformed evidence for internal inspection. No retry storm.
-                    async with self.outbox_engine.begin() as local:
-                        await local.execute(text('UPDATE brain.brain_trade_history SET explanation_pending=2 WHERE id=:id AND explanation_pending=1'),{'id':history_id})
-                    continue
-                await conn.execute(text('INSERT IGNORE INTO '+TABLE+' (signal_key,trade_history_id,service_port,identity_sha256,evidence_sha256,evidence,status,next_attempt_at) VALUES (:key,:id,:port,:identity,:sha,:raw,\'pending\',UTC_TIMESTAMP(6))'),
-                    {'key':key,'id':history_id,'port':port,'identity':identity,'sha':sha,'raw':canonical(evidence).decode()})
-                saved=(await conn.execute(text('SELECT identity_sha256 FROM '+TABLE+' WHERE signal_key=:key'),{'key':key})).first()
-                # Collision never attaches a different comment to this decision.
-                pending=0 if saved and saved[0]==identity else 2
+            try:
+                key=await self.enqueue(json.loads(raw),port,trade_history_id=history_id);pending=0
+            except (ValueError,TypeError,KeyError):
+                key=None;pending=2
             # Canonical commit precedes local acknowledgement. A lost response
-            # safely retries the same immutable identity; no distributed transaction.
+            # retries the same immutable identity; no distributed transaction.
             async with self.outbox_engine.begin() as local:
-                await local.execute(text('UPDATE brain.brain_trade_history SET explanation_pending=:pending,explanation_key=:key WHERE id=:id AND explanation_pending=1'),{'pending':pending,'key':key if pending==0 else None,'id':history_id})
+                await local.execute(text('UPDATE brain.brain_trade_history SET explanation_pending=:pending,explanation_key=:key WHERE id=:id AND explanation_pending=1'),{'pending':pending,'key':key,'id':history_id})
         return len(rows)
 
     async def claim(self, port):

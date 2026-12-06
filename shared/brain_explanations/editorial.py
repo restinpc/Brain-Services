@@ -9,7 +9,7 @@ import re
 from .contracts import EvidenceError, canonical, digest, number, utc, select_components
 from .narrative import heading,build_claims
 
-VERSION='brain-analyst-evidence-editor-v3'
+VERSION='brain-analyst-evidence-editor-v4'
 SYSTEM='''Ты — алгоритмический трейдер Brain. Решение уже принято, не выбирай его заново.
 Напиши по-русски естественный аналитический комментарий от первого лица для Details и Telegram.
 Первая строка с расчётным направлением будет добавлена программно — не дублируй её.
@@ -38,6 +38,9 @@ training_observations — реакции на датах реальных обу
 "kind":"basis","evidence_refs":["id"],
 "text":"одно или два связанных предложения"}]}]}. Каждый факт привяжи к одному субъекту.
 Допустимые kind: basis, example, statistics, interpretation, market_context.
+Новостной фон brain_llm_news помести в конце комментария отдельно от оснований решения.
+Оценки LLM — мнения о влиянии на валюты, не доказанная реакция рынка и не факт причинности.
+Передай смысл новости по-русски; не скрывай разногласия оценок, если описываешь направление фона.
 Сохрани значимое противоположное влияние. Если оснований мало, пиши короче.'''
 
 VERIFY='''Ты проверяешь аналитический комментарий по ДОКАЗАТЕЛЬСТВАМ, а не пишешь новый.
@@ -54,7 +57,7 @@ VERIFY='''Ты проверяешь аналитический коммента�
 "reason":"кратко"}]}. Ровно одна проверка каждого claim_id.'''
 
 
-def packets(evidence,max_factors=6):
+def packets(evidence,max_factors=15):
     signal=evidence['signal'];cutoff=min(utc(signal['decision_at']),utc(signal.get('evidence_cutoff',signal['decision_at'])));out=[]
     if not evidence.get('trace_reconciled'):return out
     for rank,term in enumerate(select_components(evidence.get('components',[]),signal['score'],max_factors),1):
@@ -89,7 +92,7 @@ def packets(evidence,max_factors=6):
         labels=[f.get('description_ru') for f in term['features'] if f.get('semantic_status') in ('source_owned','verified_catalog') and f.get('description_ru')]
         if not (sources or labels):continue
         out.append({'subject_ref':term['subject_ref'],'evidence_ref':term['evidence_ref'],
-                    'importance_rank':rank,'evidence_scope':'verified_subset_of_actual_components',
+                    'importance_rank':rank,'selection_group':term.get('selection_group'),'evidence_scope':'verified_subset_of_actual_components',
                     'joint':bool(term.get('joint')) or any(f.get('stage')=='eml_linear_combination' for f in term['features']),
                     'transformation_scope':'mixed_sources' if any(f.get('stage')=='eml_linear_combination' for f in term['features']) else 'native_feature_or_combination',
                     'alignment':'supports' if number(term['contribution'])*number(signal['score'])>0 else 'opposes',
@@ -103,7 +106,7 @@ def packets(evidence,max_factors=6):
     # Ancillary context is admitted only after a source-grounded model basis.
     # Its own scope prevents using it as a substituted cause of the decision.
     if out:
-        for item in evidence.get('market_context',[])[:4]:
+        for item in evidence.get('market_context',[])[:5]:
             if item.get('direct_decision_link') is not False or utc(item['available_at'])>cutoff:continue
             data={k:v for k,v in item.items() if k not in ('evidence_ref','subject_ref')}
             out.append({'subject_ref':item['subject_ref'],'evidence_ref':item['evidence_ref'],
@@ -120,7 +123,7 @@ def packets(evidence,max_factors=6):
 
 
 def compact(subjects,max_bytes=18000):
-    # Keep one supporting and one opposing subject before adding lower ranks.
+    # Keep all selected factors. Compact source prose, never silently drop terms.
     subjects=json.loads(canonical(subjects))
     for subject in subjects:
         subject['sources']=subject['sources'][:2]
@@ -133,9 +136,7 @@ def compact(subjects,max_bytes=18000):
                for k,v in s['content'].items() if k in ('text','body') and isinstance(v,str) and len(v)>100]
         if texts:
             _,cells,key=max(texts,key=lambda x:x[0]);cells[key]=cells[key][:max(100,len(cells[key])//2)];continue
-        removable=[i for i in range(len(subjects)-1,0,-1) if sum(s['alignment']==subjects[i]['alignment'] for s in subjects)>1]
-        if not removable:raise EvidenceError('grounded prompt budget exceeded')
-        subjects.pop(removable[0])
+        raise EvidenceError('grounded prompt budget exceeded: selected factors retained')
     return subjects
 
 

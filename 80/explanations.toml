@@ -3,7 +3,7 @@
 enabled = false
 max_records = 100000
 max_bytes = 1048576
-max_factors = 6
+max_factors = 15
 max_pending = 4
 horizons = [1, 3, 6, 12, 24]
 

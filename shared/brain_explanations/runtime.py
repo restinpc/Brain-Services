@@ -29,7 +29,7 @@ class Runtime:
         self.catalog=None;self.root=None;self.revision=None;self.receipts=OrderedDict();self.history={}
         self.pending_training=asyncio.Queue(maxsize=self.config.max_pending);self.training_keys={}
         self.rate_tokens={}
-        self.price_chunks={}
+        self.price_chunks={};self.news_snapshot=None
         self.core_model_id=None
         self.declared_model_id=configuration.get('service',{}).get('id')
         self.pending_linear=asyncio.Queue(maxsize=1)
@@ -69,6 +69,7 @@ class Runtime:
                 'input_stage':self.input_stage,
                 'rates_table':rates_table,
                 'asof':timestamp(request[2],self.raw.get('timezone','UTC'))}
+            if self.news_snapshot:self.receipts[key]['news_snapshot']=self.news_snapshot
             training_key=self.training_keys.get(digest([str(request[2]),digest(payload)]))
             if training_key:self.receipts[key]['training_key']=training_key
             if lineage and lineage.linear and not self.pending_linear.full():
@@ -186,6 +187,8 @@ class Runtime:
             # qualification prevents using Vlad's service database by accident.
             await conn.execute(text('SELECT artifact_key FROM brain.brain_explanation_artifact LIMIT 0'))
             await conn.execute(text('SELECT signal_key FROM brain.brain_signal_explanation LIMIT 0'))
+            nullable=(await conn.execute(text("SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='brain' AND TABLE_NAME='brain_signal_explanation' AND COLUMN_NAME='trade_history_id'"))).scalar()
+            if nullable!='YES':raise EvidenceError('optional Predict trade-link migration is required')
         async with self.state.engine_brain.connect() as conn:
             await conn.execute(text('SELECT explanation_pending,explanation_port FROM brain.brain_trade_history LIMIT 0'))
             if self.core_model_id is not None:
@@ -214,8 +217,41 @@ class Runtime:
             if utc(used.get('evidence_cutoff',used.get('decision_at')))>utc(cutoff):return None
         return {'status':row[0],'result':row[1],'result_sha256':row[2]}
 
+    async def enqueue_predict(self,evidence):
+        if not self.config.enabled or not self.ready or not hasattr(self,'queue'):
+            raise EvidenceError('explanations are not ready')
+        if not isinstance(evidence,dict) or evidence.get('schema')!='brain-decision-evidence-v1' or evidence.get('trace_reconciled') is not True:
+            raise EvidenceError('actual Core decision witness required')
+        if evidence.get('selection_policy')!='absolute10_aligned5_v1':
+            raise EvidenceError('current factor policy witness required')
+        provider=evidence.get('provider',{})
+        if provider.get('port')!=int(self.state.PORT) or not evidence.get('components'):
+            raise EvidenceError('wrong provider or empty decision witness')
+        if self.core_model_id is not None and evidence.get('signal',{}).get('model')!=self.core_model_id:
+            raise EvidenceError('wrong Core model')
+        signal=evidence.get('signal',{})
+        from .contracts import number
+        if number(signal.get('score'))==0:raise EvidenceError('no directional Predict')
+        if utc(signal['decision_at'])>datetime.now(timezone.utc):raise EvidenceError('future decision')
+        catalog=await self.store.get(provider.get('generation'))
+        if not catalog or catalog.get('parameters_hash')!=provider.get('parameters_hash'):
+            raise EvidenceError('frozen provider unavailable')
+        return await self.queue.enqueue(evidence,int(self.state.PORT))
+
     def install(self,app):
         from fastapi import Request,HTTPException
+        @app.post('/explanations/predict',include_in_schema=False,status_code=202)
+        async def explanation_predict(request:Request):
+            if not request.client or request.client.host not in ('127.0.0.1','::1'):
+                raise HTTPException(status_code=403,detail='local Core only')
+            payload=bytearray()
+            async for chunk in request.stream():
+                if len(payload)+len(chunk)>524288:raise HTTPException(status_code=413,detail='decision witness budget')
+                payload.extend(chunk)
+            try:key=await self.enqueue_predict(json.loads(payload))
+            except (ValueError,TypeError,KeyError):raise HTTPException(status_code=422,detail='usable captured Predict required')
+            return {'status':'pending','key':key}
+
         @app.get('/explanations/result',include_in_schema=False)
         async def explanation_result(request:Request,key:str,cutoff:str=None):
             if not request.client or request.client.host not in ('127.0.0.1','::1'):
@@ -479,7 +515,7 @@ class Runtime:
                             if matched:item['examples']=matched
             except EvidenceError as exc:item['history_status']=str(exc)[:96]
             components.append(item)
-        context=await self.market_context(signal,document)
+        context=await self.market_context(signal,document,provider)
         return {**raw,'signal':signal,'components':components,'catalog_version':catalog.version,'market_context':context}
 
     async def training_reactions(self,item,training,matches,signal,provider):
@@ -489,6 +525,10 @@ class Runtime:
         same indexed engine and preserves both the training and outcome cutoffs.
         EML output rows are deliberately ineligible for namesake membership.
         """
+        if (provider or {}).get('news_snapshot'):
+            from .news import select
+            snapshot=await self.store.get(provider['news_snapshot'])
+            if snapshot:result.extend(select(snapshot,signal['instrument'],min(utc(signal['decision_at']),utc(signal.get('evidence_cutoff',signal['decision_at'])))))
         table='brain_rates_'+signal['instrument'].lower().replace('/','_')+('_day' if signal['day'] else '')
         index=self.history.get(table)
         if not index or not matches:return []
@@ -511,8 +551,12 @@ class Runtime:
                  'independent_validation':False}
                 for hours,stat in history['horizons'].items() if stat['n']]
 
-    async def market_context(self,signal,own_catalog):
+    async def market_context(self,signal,own_catalog,provider=None):
         result=[];cutoff=min(utc(signal['decision_at']),utc(signal.get('model_asof',signal['decision_at'])))
+        if (provider or {}).get('news_snapshot'):
+            from .news import select
+            snapshot=await self.store.get(provider['news_snapshot'])
+            if snapshot:result.extend(select(snapshot,signal['instrument'],min(utc(signal['decision_at']),utc(signal.get('evidence_cutoff',signal['decision_at'])))))
         table='brain_rates_'+signal['instrument'].lower().replace('/','_')+('_day' if signal['day'] else '')
         index=self.history.get(table)
         if index:
@@ -622,9 +666,17 @@ class Runtime:
                     root,document=await self.store.latest('catalog-'+str(self.state.PORT))
                     if document and document.get('parameters_hash')==self.parameters_hash:
                         self.root=root;self.revision=document['revision'];self.ready=True;self.status['ready']=True
+                    if self.raw.get('market_context',{}).get('brain_llm_news') is True:
+                        from .news import KIND
+                        self.news_snapshot,_=await self.store.latest(KIND)
                     await self.flush_training();await self.flush_native();await self.flush_linear()
                     await self.queue.ingest(int(self.state.PORT),self.config.max_pending)
                     await asyncio.sleep(10);continue
+                if self.raw.get('market_context',{}).get('brain_llm_news') is True:
+                    try:
+                        from .news import refresh
+                        self.news_snapshot,_=await refresh(self.store,self.state.engine_super)
+                    except Exception as exc:self.status['news_error']=type(exc).__name__
                 await self.refresh_prices()
                 await self.publish_catalog()
                 await self.flush_training()

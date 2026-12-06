@@ -238,12 +238,13 @@ def test_hash_digits_do_not_authorize_numeric_facts():
     with pytest.raises(EvidenceError):validate_draft({'paragraphs':[{'claims':[claim]}]},subjects)
 
 
-def test_factor_budget_preserves_weak_opposition_and_actual_support():
+def test_fixed_policy_does_not_force_weak_opposition_into_absolute_top_ten():
     from brain_explanations.contracts import select_components
-    terms=[{'contribution':float(i),'key':str(i)} for i in range(10,20)]+[{'contribution':-.01,'key':'opposition'}]
-    assert len(select_components(terms,1.,6))==6
-    assert any(t['contribution']<0 for t in select_components(terms,1.,6))
-    assert any(t['contribution']>0 for t in select_components([{'contribution':-100.,'key':str(i)} for i in range(8)]+[{'contribution':1.,'key':'support'}],1.,6))
+    terms=[{'contribution':float(i),'key':str(i)} for i in range(10,30)]+[{'contribution':-.01,'key':'opposition'}]
+    selected=select_components(terms,1.,6)
+    assert len(selected)==15
+    assert all(t['contribution']>0 for t in selected)
+    assert [t['key'] for t in selected[:10]]==[str(i) for i in range(29,19,-1)]
 
 
 def test_invalid_instrument_is_withheld_without_poison_retry_loop():

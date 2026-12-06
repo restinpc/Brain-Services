@@ -48,7 +48,7 @@ def russian_text(value):
 class Config:
     enabled: bool = False
     capture_mode: str = "final"
-    max_factors: int = 6
+    max_factors: int = 15
     max_records: int = 20000
     max_bytes: int = 524288
     max_pending: int = 4
@@ -65,6 +65,8 @@ class Config:
             raise EvidenceError('unknown explanation options: '+','.join(sorted(unknown)))
         for key in ('source','catalog','store','generation','market_context'):
             if key in raw and not isinstance(raw[key],dict):raise EvidenceError(key+' must be a table')
+        news=raw.get('market_context',{}).get('brain_llm_news',False)
+        if type(news) is not bool:raise EvidenceError('brain_llm_news must be boolean')
         kw = {k:v for k,v in raw.items() if k in cls.__dataclass_fields__}
         if kw.get('capture_mode','final') not in ('final','all'):
             raise EvidenceError('capture_mode must be final or all')
@@ -75,6 +77,8 @@ class Config:
         for key,lo,hi in [('max_factors',1,20),('max_records',1,100000),('max_bytes',4096,2097152),('max_pending',1,16)]:
             if key in kw and (type(kw[key]) is not int or not lo<=kw[key]<=hi):
                 raise EvidenceError('invalid '+key)
+        # Legacy presentation budgets must never cut the fixed 10+5 evidence.
+        kw['max_factors']=15
         if 'horizons' in kw:
             kw['horizons'] = tuple(kw['horizons'])
             if not kw['horizons'] or any(type(h) is not int or h not in (1,3,6,12,24) for h in kw['horizons']):
@@ -129,19 +133,21 @@ def validate_source(record, cutoff, *, strict=True):
     return record
 
 
-def select_components(components,score,limit=6):
-    """Preserve actual supporting AND opposing influence under a prompt budget."""
-    ranked=sorted(components,key=lambda x:abs(number(x['contribution'])),reverse=True)
-    ranked=[x for x in ranked if number(x['contribution'])!=0]
-    if limit<1:return []
-    if limit==1:
-        aligned=[x for x in ranked if number(x['contribution'])*number(score)>0]
-        return (aligned or ranked)[:1]
-    chosen=ranked[:limit]
-    for sign in (1,-1):
-        if any(number(x['contribution'])*sign>0 for x in chosen):continue
-        candidate=next((x for x in ranked if number(x['contribution'])*sign>0),None)
-        if candidate is not None:
-            if len(chosen)<limit:chosen.append(candidate)
-            else:chosen[-1]=candidate
-    return sorted(chosen,key=lambda x:abs(number(x['contribution'])),reverse=True)
+def select_components(components,score,limit=None):
+    """Fixed 10 absolute + 5 remaining aligned terms, stable for equal magnitudes.
+
+    ``limit`` is accepted for old callers/configs but cannot truncate the
+    evidence policy. nlargest keeps bounded heaps instead of sorting n terms.
+    Occurrences remain distinct even if two actual neurons share a name.
+    """
+    from heapq import nlargest
+    direction=number(score)
+    def candidates():
+        for i,x in enumerate(components):
+            value=number(x['contribution'])
+            if value!=0:yield i,x,value
+    order=lambda item:(abs(item[2]),-item[0])
+    main=nlargest(10,candidates(),key=order);seen={i for i,_,_ in main}
+    extra=nlargest(5,(item for item in candidates() if item[0] not in seen and item[2]*direction>0),key=order)
+    return [dict(x,selection_group=group) for group,items in
+            [('absolute_top10',main),('directional_extra5',extra)] for _,x,_ in items]
