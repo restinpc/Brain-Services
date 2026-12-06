@@ -37,6 +37,7 @@ training_observations — реакции на датах реальных обу
 Ответ ТОЛЬКО JSON: {"paragraphs":[{"claims":[{"subject_ref":"точный идентификатор",
 "kind":"basis","evidence_refs":["id"],
 "text":"одно или два связанных предложения"}]}]}. Каждый факт привяжи к одному субъекту.
+Ссылки источников, статистики и описаний раскрыты в общих словарях sources, history, labels.
 Допустимые kind: basis, example, statistics, interpretation, market_context.
 Новостной фон brain_llm_news помести в конце комментария отдельно от оснований решения.
 Ожидание повышения ставки в новости не означает, что ставка уже повышена.
@@ -123,6 +124,52 @@ def packets(evidence,max_factors=15):
     return out
 
 
+def wire_subjects(subjects):
+    """Lossless reference aliases + shared fact banks, not factor truncation.
+
+    Full evidence stays saved. Only already-verified prompt fields are packed;
+    every generated alias is resolved back before factual validation.
+    """
+    encoded={};decoded={};banks={'sources':{},'history':{},'labels':{}};out=[]
+    def ref(value,prefix):
+        if value not in encoded:
+            key=prefix+str(len(encoded)+1);encoded[value]=key;decoded[key]=value
+        return encoded[value]
+    for sub in subjects:
+        item={k:sub[k] for k in ('importance_rank','selection_group','joint','alignment',
+             'current_event_assertion_allowed','history_scope','scope','direct_decision_link') if k in sub}
+        item['subject_ref']=ref(sub['subject_ref'],'T');item['evidence_ref']=ref(sub['evidence_ref'],'F')
+        item['sources']=[];item['history']=[];item['descriptions_ru']=[]
+        for label in sub.get('descriptions_ru',[]):
+            key=ref(label,'L');banks['labels'][key]=label;item['descriptions_ru'].append(key)
+        for row in sub['sources']:
+            key=ref(row['source_ref'],'R')
+            data={k:v for k,v in row.items() if k not in ('source_ref','field_metadata')}
+            if row.get('description_ru'):data.pop('content',None)
+            banks['sources'][key]=data;item['sources'].append(key)
+        for stat in sub['history']:
+            key=ref(stat['evidence_ref'],'H')
+            data={k:v for k,v in stat.items() if k not in ('subject_ref','evidence_ref','artifact_ref','training_ref','cutoff','latest_outcome_at')}
+            banks['history'][key]=data;item['history'].append(key)
+        if sub.get('feature_groups'):item['feature_groups']=[{'source_refs':[ref(x,'R') for x in group['source_refs']]} for group in sub['feature_groups']]
+        if 'context' in sub:item['context']=sub['context']
+        # Preserve unexpected semantic extension fields rather than silently
+        # evade the budget; this also keeps callers' budget guards meaningful.
+        for key in ('description',):
+            if key in sub:item[key]=sub[key]
+        out.append(item)
+    return {'subjects':out,**banks},decoded
+
+
+def decode_draft(draft,references):
+    result=json.loads(canonical(draft))
+    for paragraph in result.get('paragraphs',[]):
+        for claim in paragraph.get('claims',[]):
+            if 'subject_ref' in claim:claim['subject_ref']=references.get(claim['subject_ref'],claim['subject_ref'])
+            if isinstance(claim.get('evidence_refs'),list):claim['evidence_refs']=[references.get(x,x) for x in claim['evidence_refs']]
+    return result
+
+
 def compact(subjects,max_bytes=18000):
     # Keep all selected factors. Compact source prose, never silently drop terms.
     subjects=json.loads(canonical(subjects))
@@ -140,7 +187,7 @@ def compact(subjects,max_bytes=18000):
         refs={subject['evidence_ref']}|{s['source_ref'] for s in subject['sources']}|{h['evidence_ref'] for h in subject['history']}
         subject['verified_statements']=[c for c in subject.get('verified_statements',[]) if set(c['evidence_refs']).issubset(refs)]
         for group in subject.get('feature_groups',[]):group['source_refs']=[ref for ref in group['source_refs'] if ref in refs]
-    while len(canonical(subjects))>max_bytes:
+    while len(canonical(wire_subjects(subjects)[0]))>max_bytes:
         texts=[(len(v),s['content'],k) for sub in subjects for s in sub['sources']
                for k,v in s['content'].items() if k in ('text','body') and isinstance(v,str) and len(v)>100]
         if texts:
@@ -267,13 +314,18 @@ def edit(evidence,transport):
 def _edit(evidence,transport,audit):
     subjects=compact(packets(evidence))
     if not subjects or not any(s['alignment']=='supports' for s in subjects):raise EvidenceError('no source-grounded supporting subject')
-    request={'version':VERSION,'system':SYSTEM,'format':draft_schema(subjects),
-             'input':{'signal':public_signal(evidence['signal']),'subjects':subjects}}
+    wire,references=wire_subjects(subjects);audit['references']=references
+    request={'version':VERSION,'system':SYSTEM,'format':draft_schema(wire['subjects']),
+             'input':{'signal':public_signal(evidence['signal']),**wire}}
     audit['request']=request
     draft,first=transport.generate(request);audit['draft']=first
+    draft=decode_draft(draft,references)
     claims=validate_draft(draft,subjects)
+    aliases={v:k for k,v in references.items()}
+    wire_claims=[{**c,'subject_ref':aliases[c['subject_ref']],
+        'evidence_refs':[aliases[x] for x in c['evidence_refs']]} for c in claims]
     check,second=transport.generate({'version':VERSION+'-verify','system':VERIFY,'format':verification_schema(claims),
-                                    'input':{'signal':public_signal(evidence['signal']),'subjects':subjects,'claims':claims}})
+                                    'input':{'signal':public_signal(evidence['signal']),**wire,'claims':wire_claims}})
     audit['verification']=second
     if not isinstance(check,dict) or set(check)!={'checks'} or not isinstance(check['checks'],list):raise EvidenceError('invalid semantic verification')
     checks=check['checks'];expected={c['claim_id'] for c in claims}
@@ -281,4 +333,4 @@ def _edit(evidence,transport,audit):
     for c in checks:
         if any(c.get(k) is not True for k in ('supported','subject_correct','temporal_correct','numbers_correct')):raise EvidenceError('unsupported editorial claim')
     text=heading(evidence['signal'])+'\n\n'+'\n\n'.join(' '.join(c['text'] for c in p['claims']) for p in draft['paragraphs'])
-    return text,{'request':request,'draft':first,'verification':second,'checks':checks,'version':VERSION}
+    return text,{'request':request,'draft':first,'verification':second,'checks':checks,'references':references,'version':VERSION}

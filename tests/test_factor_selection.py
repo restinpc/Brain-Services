@@ -42,3 +42,20 @@ def test_compaction_fails_closed_instead_of_dropping_selected_subjects():
         'history':[],'description':'x'*1000} for i in range(15)]
     with pytest.raises(EvidenceError):compact(subjects,max_bytes=2000)
     assert len(subjects)==15
+
+
+def test_wire_banks_preserve_fifteen_subjects_and_decode_only_bound_facts():
+    from brain_explanations.editorial import wire_subjects,decode_draft,validate_draft
+    subjects=[{'subject_ref':'subject'+str(i),'evidence_ref':'evidence'+str(i),'alignment':'supports',
+        'sources':[{'source_ref':'one-source','event_at':'2026-01-01T00:00:00+00:00',
+                    'content':{'value':3.2},'description_ru':'Показатель составил 3,2'}],
+        'descriptions_ru':['Изменение показателя'],'history':[]} for i in range(15)]
+    wire,refs=wire_subjects(subjects)
+    assert len(wire['subjects'])==15 and len(wire['sources'])==1 and len(wire['labels'])==1
+    first=wire['subjects'][0]
+    draft={'paragraphs':[{'claims':[{'subject_ref':first['subject_ref'],'kind':'basis',
+        'evidence_refs':[first['evidence_ref']],'text':'В расчёте я учитываю изменение показателя.'}]}]}
+    decoded=decode_draft(draft,refs);claims=validate_draft(decoded,subjects)
+    assert claims[0]['subject_ref']=='subject0' and claims[0]['evidence_refs']==['evidence0']
+    draft['paragraphs'][0]['claims'][0]['evidence_refs']=['unbound']
+    with pytest.raises(EvidenceError):validate_draft(decode_draft(draft,refs),subjects)
