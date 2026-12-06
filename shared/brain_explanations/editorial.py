@@ -144,7 +144,7 @@ def wire_subjects(subjects):
     for sub in subjects:
         item={k:sub[k] for k in ('importance_rank','selection_group','joint','alignment',
              'current_event_assertion_allowed','history_scope','scope','direct_decision_link',
-             'absolute_contribution_share_pct','semantic_available') if k in sub}
+             'absolute_contribution_share_pct','semantic_available','examples_role','feature_stage') if k in sub}
         item['subject_ref']=ref(sub['subject_ref'],'T');item['evidence_ref']=ref(sub['evidence_ref'],'F')
         item['sources']=[];item['history']=[];item['descriptions_ru']=[]
         for label in sub.get('descriptions_ru',[]):
