@@ -68,25 +68,29 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
 
     def test_new_storage_never_writes_full_auxiliary_raw_but_keeps_feature_inputs(self):
         store = object.__new__(writer.NewsSink)
-        store.payload_column = "feature_inputs"
         raw = {"Confidence": "75", "MentionDocTone": "-0.0", "unused_blob": "x"*10000}
         row = writer.record("gdelt", "mention", raw,
                             feature_parse_errors=[{"column": "unused_blob", "error": "invalid"}])
-        values = dict(zip(writer.DB_COLUMNS, store.row_values(row)))
-        self.assertEqual(json.loads(values["raw_payload"]),
-                         {"Confidence": "75", "MentionDocTone": "-0.0"})
-        self.assertEqual(json.loads(values["feature_parse_errors"]), row["feature_parse_errors"])
-        self.assertEqual(values["record_key"], writer.digest(["gdelt", "mention", raw]))
+        for column in ("feature_inputs", "raw_payload"):
+            with self.subTest(payload_column=column):
+                store.payload_column = column
+                values = dict(zip(writer.DB_COLUMNS, store.row_values(row)))
+                self.assertEqual(json.loads(values["raw_payload"]),
+                                 {"Confidence": "75", "MentionDocTone": "-0.0"})
+                self.assertEqual(json.loads(values["feature_parse_errors"]), row["feature_parse_errors"])
+                self.assertEqual(values["record_key"], writer.digest(["gdelt", "mention", raw]))
 
     def test_compact_schema_rejects_undecodable_input_without_losing_source_bytes(self):
         store = object.__new__(writer.NewsSink)
-        store.payload_column = "feature_inputs"
         raw = {"_encoding_errors": {"1": "private-original-bytes"}}
         row = writer.record("gdelt", "event", raw)
-        with self.assertRaisesRegex(ValueError, "GDELT_INPUT_ENCODING_INVALID") as raised:
-            store.row_values(row)
-        self.assertIn(row["record_key"], str(raised.exception))
-        self.assertNotIn("private-original-bytes", str(raised.exception))
+        for column in ("feature_inputs", "raw_payload"):
+            with self.subTest(payload_column=column):
+                store.payload_column = column
+                with self.assertRaisesRegex(ValueError, "GDELT_INPUT_ENCODING_INVALID") as raised:
+                    store.row_values(row)
+                self.assertIn(row["record_key"], str(raised.exception))
+                self.assertNotIn("private-original-bytes", str(raised.exception))
         self.assertEqual(row["raw_payload"], raw)
 
     def test_query_uses_type_specific_projection_instead_of_full_payload(self):

@@ -95,6 +95,7 @@ class GdeltWriterSnapshotLockTests(unittest.TestCase):
         row["record_key"] = "record-key"
         row["provider"] = "gdelt"
         row["record_type"] = "event"
+        row["raw_payload"] = {}
         return store, row
 
     def test_source_writer_holds_snapshot_lock_through_commit(self):
