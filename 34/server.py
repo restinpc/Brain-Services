@@ -314,7 +314,7 @@ async def preload_all_data():
     except Exception as e:
         log(f" Market weights/contexts from vlad: {e}", NODE_NAME, level="error", force=True)
 
-    #  brain DB: market_history 
+    #  brain DB: vlad_market_history 
     try:
         instruments = list(INSTRUMENT_COLUMNS.keys())
         if instruments:
@@ -326,9 +326,9 @@ async def preload_all_data():
             async with engine_brain.connect() as conn:
                 res  = await conn.execute(text(
                     f"SELECT `datetime`, {', '.join(col_parts)} "
-                    f"FROM market_history ORDER BY `datetime`"))
+                    f"FROM vlad_market_history ORDER BY `datetime`"))
                 rows = res.fetchall()
-                log(f"  market_history (from brain DB): {len(rows)} rows", NODE_NAME)
+                log(f"  vlad_market_history (from brain DB): {len(rows)} rows", NODE_NAME)
 
                 by_instr_close  = {instr: [] for instr in instruments}
                 by_instr_volume = {instr: [] for instr in instruments}
@@ -366,7 +366,7 @@ async def preload_all_data():
                 log(f"  instruments: {len(GLOBAL_MKT_BY_INSTR)}, "
                     f"contexts: {len(GLOBAL_MKT_CONTEXT)}, obs: {total_obs}", NODE_NAME)
     except Exception as e:
-        log(f" market_history (brain): {e}", NODE_NAME, level="error")
+        log(f" vlad_market_history (brain): {e}", NODE_NAME, level="error")
 
     #  bisect: отсортированный список дат market 
     _MKT_SORTED_DATES[:] = sorted(GLOBAL_MKT_OBS_DTS.keys())
@@ -601,7 +601,7 @@ async def calculate_pure_memory(pair: int, day: int, date_str: str,
 async def get_metadata():
     # Проверяем доступность таблиц:
     # - vlad: vlad_market_tech_weights, vlad_market_tech_context_idx, version_microservice
-    # - brain: market_history, brain_rates_*
+    # - brain: vlad_market_history, brain_rates_*
     for t in ["vlad_market_tech_weights", "vlad_market_tech_context_idx",
               "version_microservice"]:
         try:
@@ -609,10 +609,10 @@ async def get_metadata():
                 await conn.execute(text(f"SELECT 1 FROM `{t}` LIMIT 1"))
         except Exception as e:
             return {"status": "error", "error": f"vlad.{t} inaccessible: {e}"}
-    for t in ["market_history", "brain_rates_eur_usd",
+    for t in ["vlad_market_history", "brain_rates_eur_usd",
               "brain_rates_btc_usd", "brain_rates_eth_usd"]:
         try:
-            # market_history находится в brain, остальные тоже в brain
+            # vlad_market_history находится в brain, остальные тоже в brain
             async with engine_brain.connect() as conn:
                 await conn.execute(text(f"SELECT 1 FROM `{t}` LIMIT 1"))
         except Exception as e:
