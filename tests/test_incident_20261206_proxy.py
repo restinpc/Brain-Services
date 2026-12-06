@@ -5,10 +5,42 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 import requests
-from test_init_cache_client import proxy_scope, ARGS
+from test_init_cache_client import proxy_scope, ARGS, actual
 
 
 class ProxyIncidentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_owner_cold_requests_retry_only_admission(self):
+        import concurrent.futures
+        import os
+        coordinator_scope = actual(['_env_int'], os=os)
+        # Compile the actual coordinator class without importing service startup.
+        import ast
+        from test_init_cache_client import TREE
+        node = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == '_RuntimeCoordinator')
+        scope = {**coordinator_scope, 'asyncio':asyncio, 'os':os, '_cf':concurrent.futures}
+        exec(compile(ast.Module(body=[node],type_ignores=[]),'actual-coordinator','exec'),scope)
+        coordinator=scope['_RuntimeCoordinator'](102,model_limit=1)
+        state=SimpleNamespace(runtime_coordinator=coordinator)
+        run=actual(['_retry_service_admission','_run_model_offloop'],s=state,asyncio=asyncio,_time=time,os=os)['_run_model_offloop']
+        calls=[]
+        def compute(key):
+            calls.append(key);time.sleep(.12);return {'factor':key+.5}
+        try:
+            values=await asyncio.gather(*(run(compute,key) for key in range(4)),return_exceptions=True)
+            self.assertEqual(values,[{'factor':key+.5} for key in range(4)])
+            self.assertEqual(sorted(calls),list(range(4)))
+            self.assertEqual(coordinator.model_active,0)
+            self.assertEqual(coordinator.model_waiting,0)
+            self.assertEqual(coordinator.model_limit,1)
+        finally:coordinator.shutdown()
+
+    async def test_direct_owner_does_not_repeat_a_failed_compute(self):
+        from unittest.mock import AsyncMock
+        coordinator=SimpleNamespace(run_model=AsyncMock(side_effect=RuntimeError('solver failed')))
+        run=actual(['_retry_service_admission','_run_model_offloop'],s=SimpleNamespace(runtime_coordinator=coordinator),asyncio=asyncio,_time=time,os=SimpleNamespace(getenv=lambda k,d=None:d))['_run_model_offloop']
+        with self.assertRaisesRegex(RuntimeError,'solver failed'):await run(lambda:None)
+        coordinator.run_model.assert_awaited_once()
+
     def make_scope(self, responses, budget=480):
         state, scope, get, _ = proxy_scope({})
         get.side_effect = responses

@@ -2700,6 +2700,25 @@ async def _detect_cache_role(s: _State) -> bool:
     return is_writer
 
 
+async def _retry_service_admission(operation, deadline: float):
+    # Only an explicit pre-compute rejection is safe to retry. Wait outside
+    # the existing executor/admission slots; never repeat an admitted failure.
+    delay = 0.25
+    while True:
+        if _time.monotonic() >= deadline:
+            raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT")
+        try:
+            return await operation()
+        except RuntimeError as exc:
+            if not str(exc).startswith("SERVICE_BUSY model="):
+                raise
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT")
+        await asyncio.sleep(min(delay, remaining))
+        delay = min(delay * 2, 2.0)
+
+
 async def _proxy_values_to_brain1(
     s: _State, *, pair: int, day: int, date: str,
     calc_type: int, calc_var: int, param: str, include_response: bool = False,
@@ -2753,20 +2772,7 @@ async def _proxy_values_to_brain1(
     coordinator = s.runtime_coordinator
     if coordinator is None:
         raise RuntimeError("runtime coordinator is not initialized")
-    # Only an explicit pre-compute rejection is safe to retry. A read timeout
-    # may leave work running on B1. Back off outside the proxy executor/slot.
-    delay = 0.25
-    while True:
-        try:
-            return await coordinator.run_proxy(_request)
-        except RuntimeError as exc:
-            if not str(exc).startswith("SERVICE_BUSY model="):
-                raise
-        remaining = deadline - _time.monotonic()
-        if remaining <= 0:
-            raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT")
-        await asyncio.sleep(min(delay, remaining))
-        delay = min(delay * 2, 2.0)
+    return await _retry_service_admission(lambda: coordinator.run_proxy(_request), deadline)
 
 
 def _params_hash(params: dict) -> str:
@@ -3811,7 +3817,9 @@ def build_app(model_module) -> FastAPI:
         coordinator = s.runtime_coordinator
         if coordinator is None:
             raise RuntimeError("runtime coordinator is not initialized")
-        return await coordinator.run_model(fn, *args, **kwargs)
+        deadline = _time.monotonic() + max(1.0, float(os.getenv("CACHE_UPSTREAM_TIMEOUT", "480")))
+        return await _retry_service_admission(
+            lambda: coordinator.run_model(fn, *args, **kwargs), deadline)
 
     async def _run_model_guarded(fn, *args, **kwargs):
         async with _model_state_gate.read():

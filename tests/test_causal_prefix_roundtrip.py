@@ -124,8 +124,8 @@ param_range=["P0"]
                 model.MODEL_INIT_READINESS=readiness
             sys.modules[model.__name__]=model
 
-            def capture_install(app,sid,plan,compute,cache_read,peers,prepare=None):
-                captured.update(plan=plan,compute=compute,cache_read=cache_read,prepare=prepare)
+            def capture_install(app,sid,plan,compute,cache_read,prepare_cache=None):
+                captured.update(plan=plan,compute=compute,cache_read=cache_read,prepare=prepare_cache)
             original_install_framework=si.install_framework
             def capture_framework(app,state,module,values,*args,**kwargs):
                 captured.update(state=state,values=values,fill_worker=kwargs.get("fill_worker") or args[-1])
