@@ -4,6 +4,9 @@ max_bytes = 524288
 
 [explanations.source]
 adapter = "numeric_delta"
+context_table = "sasha_fred_dff_context_idx"
+engine = "brain"
+event_column = "date_iso"
 dataset = "sasha_fred_dff"
 id_field = "id"
 event_field = "event_time"

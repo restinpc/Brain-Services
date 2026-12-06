@@ -828,7 +828,7 @@ def _hourly_rebuild_lock_path(service_identity: str) -> str:
 
 
 async def _run_serialized_dataset_pipeline(engine, lock_name: str, operation,
-                                          table_name: str):
+                                          table_name: str, *, wait: bool = True):
     """Run one target pipeline under a cancellable, session-scoped MySQL lock."""
     async with engine.connect() as lock_conn:
         acquired = 0
@@ -856,6 +856,7 @@ async def _run_serialized_dataset_pipeline(engine, lock_name: str, operation,
                     raise
                 ownership_uncertain = acquired == 1
                 if acquired == 0:
+                    if not wait:return None
                     await asyncio.sleep(0.25)
                 elif acquired != 1:
                     raise RuntimeError(

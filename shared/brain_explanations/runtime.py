@@ -42,6 +42,9 @@ class Runtime:
         self.state=state;self.raw=configuration.get('explanations',{});config_error=None
         try:self.config=Config.parse(configuration)
         except Exception as exc:self.config=Config();self.raw={};config_error=type(exc).__name__
+        if self.config.delivery=='published':
+            # Published-result work is invoked by normal Cron, not model state.
+            self.config=Config()
         self.input_stage='eml_output' if configuration.get('eml',{}).get('enabled') else ('native_ml_universe' if state.USE_ML_VALUES else 'model_features')
         self.model_metadata={'input_stage':self.input_stage,'ml':configuration.get('ml',{}),'eml':configuration.get('eml',{}),'source':{k:v for k,v in self.raw.get('source',{}).items() if k in ('adapter','dataset','label_ru','fields','mode_definitions')}}
         self.gate=gate;self.log=log or (lambda *a:None);self.task=None;self.ready=False

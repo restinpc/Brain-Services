@@ -33,7 +33,7 @@ class Queue:
         document=json.loads(encoded);identity=decision_identity(document)
         document['signal']['decision_fingerprint']=identity
         key=signal_key(document['signal']);sha=digest(document)
-        if type(port) is not int or not 1024<=port<=65535:raise EvidenceError('invalid evidence service port')
+        if type(port) is not int or not (1024<=port<=65535 or (port==0 and document['signal'].get('published_history_id'))):raise EvidenceError('invalid evidence service port')
         async with self.engine.begin() as conn:
             await conn.execute(text('INSERT INTO '+TABLE+' (signal_key,trade_history_id,service_port,identity_sha256,evidence_sha256,evidence,status,next_attempt_at) VALUES (:key,:id,:port,:identity,:sha,:raw,\'pending\',UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE signal_key=signal_key'),
                 {'key':key,'id':trade_history_id,'port':port,'identity':identity,'sha':sha,'raw':canonical(document).decode()})
@@ -50,7 +50,9 @@ class Queue:
             rows=(await conn.execute(text('SELECT id,explanation_evidence FROM brain.brain_trade_history WHERE explanation_port=:port AND explanation_pending=1 ORDER BY id LIMIT :limit'),{'port':port,'limit':min(16,max(1,limit))})).all()
         for history_id,raw in rows:
             try:
-                key=await self.enqueue(json.loads(raw),port,trade_history_id=history_id);pending=0
+                document=json.loads(raw)
+                if port==0:document['signal']['published_history_id']=int(history_id)
+                key=await self.enqueue(document,port,trade_history_id=history_id);pending=0
             except (ValueError,TypeError,KeyError):
                 key=None;pending=2
             # Canonical commit precedes local acknowledgement. A lost response

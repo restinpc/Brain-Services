@@ -1,6 +1,7 @@
 # Presentation-only options. Does not change the model's training config hash.
 [explanations]
 enabled = false
+delivery = "published"
 max_records = 100000
 max_bytes = 1048576
 max_factors = 15

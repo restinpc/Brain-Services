@@ -61,6 +61,7 @@ def informative_source(cells):
 @dataclass(frozen=True)
 class Config:
     enabled: bool = False
+    delivery: str = "runtime"
     capture_mode: str = "final"
     max_factors: int = 15
     max_records: int = 20000
@@ -79,6 +80,7 @@ class Config:
             raise EvidenceError('unknown explanation options: '+','.join(sorted(unknown)))
         for key in ('source','catalog','store','generation','market_context'):
             if key in raw and not isinstance(raw[key],dict):raise EvidenceError(key+' must be a table')
+        if raw.get('delivery','runtime') not in ('runtime','published'):raise EvidenceError('invalid explanation delivery')
         targets=raw.get('generation',{}).get('target_signal_ids')
         if targets is not None and (not isinstance(targets,list) or not targets or any(type(x) is not int or not 1<=x<=2147483647 for x in targets)):
             raise EvidenceError('invalid explanation rollout targets')
@@ -114,6 +116,10 @@ def config_identity(value):
 
 def signal_key(signal):
     """Same logical decision on B1-B4; never a node's AUTO_INCREMENT id."""
+    published=signal.get('published_history_id')
+    if published is not None:
+        if type(published) is not int or published<1:raise EvidenceError('invalid published result id')
+        return digest(['B1-published-signal-v1',published])
     required = ('pair','day','model','signal_id','bar_date','generation','score')
     if any(k not in signal for k in required):
         raise EvidenceError('incomplete signal identity')

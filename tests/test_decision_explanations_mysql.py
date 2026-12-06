@@ -41,6 +41,19 @@ class MySQLTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(text('INSERT INTO brain.brain_trade_history (explanation_evidence,explanation_port,explanation_pending) VALUES (:raw,8942,1)'),{'raw':canonical(evidence).decode()})
         return evidence
 
+    async def test_published_rows_are_distinct_and_retry_is_idempotent(self):
+        await self.seed(2)
+        async with self.engine.begin() as conn:
+            await conn.execute(text('UPDATE brain.brain_trade_history SET explanation_port=0'))
+        queue=Queue(self.engine,writer=True)
+        await asyncio.gather(queue.ingest(0),queue.ingest(0))
+        async with self.engine.connect() as conn:
+            self.assertEqual(2,(await conn.execute(text('SELECT COUNT(*) FROM brain.brain_signal_explanation'))).scalar())
+        job=await queue.claim(0)
+        self.assertIsNotNone(job['evidence']['signal']['published_history_id'])
+        self.assertTrue(await queue.complete(job,{'text':'Saved publication comment'}))
+        self.assertEqual(0,await queue.ingest(0))
+
     async def test_immutable_artifact(self):
         store=ArtifactStore(self.engine,writer=True)
         key=await store.put('test','same',{'one':1});self.assertEqual({'one':1},await store.get(key))
