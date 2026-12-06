@@ -26,9 +26,16 @@ class GdeltLegacyStorageTests(unittest.TestCase):
         for column in ('feature_inputs','raw_payload'):
             sink=writer.NewsSink(SimpleNamespace(table_name='news_'+column,recent_hours=0,replay=False,batch_size=128))
             sink.conn=db;sink.ensure_table()
+            c.execute('SHOW CREATE TABLE '+sink.table)
+            self.assertIn("COMPRESSION='lz4'",c.fetchone()[1])
             if column=='raw_payload':
                 c.execute('ALTER TABLE '+sink.table+' RENAME COLUMN feature_inputs TO raw_payload')
+                # Existing tables are migrated explicitly by the operator;
+                # normal parser startup must never force their compression.
+                c.execute("ALTER TABLE "+sink.table+" COMPRESSION='none'")
                 sink.ensure_table()
+                c.execute('SHOW CREATE TABLE '+sink.table)
+                self.assertIn("COMPRESSION='none'",c.fetchone()[1])
             self.assertEqual(sink.payload_column,column)
             sink.save_rows(rows);sink.save_rows(rows)
             c.execute('SELECT record_key,`'+column+'`,feature_parse_errors FROM '+sink.table)

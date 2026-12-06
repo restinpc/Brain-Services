@@ -290,7 +290,7 @@ class NewsSink:
                 INDEX idx_published (published_at), INDEX idx_observed (observed_at),
                 INDEX idx_event (event_id(128)), INDEX idx_story (story_id(128)),
                 INDEX idx_publication (publication_id(128))
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMPRESSION='lz4'""")
             self.ensure_extended_columns(cur)
             cur.execute(f"""CREATE TABLE IF NOT EXISTS `{self.state}` (
                 unit_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
