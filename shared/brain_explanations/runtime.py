@@ -19,6 +19,24 @@ from .pipeline import generate
 from .transport import Ollama, admission, Busy
 
 
+def representative_rows(dataset,spec):
+    """Bound only the explanatory catalog, never the model's dataset/history."""
+    limit=spec.get('representatives_per_group')
+    if limit is None:return [dict(row) for row in dataset]
+    if type(limit) is not int or not 1<=limit<=16:raise EvidenceError('invalid representative limit')
+    import heapq
+    groups={};field=spec.get('context_field','event_type');date=spec.get('event_field','date')
+    for ordinal,row in enumerate(dataset):
+        if row.get(date) is None:continue
+        group=str(row.get(field) or '').lower().strip()
+        if not group:continue
+        at=timestamp(row[date],spec.get('timezone','UTC'))
+        heap=groups.setdefault(group,[]);entry=(at,ordinal,row)
+        if len(heap)<limit:heapq.heappush(heap,entry)
+        elif entry[:2]>heap[0][:2]:heapq.heapreplace(heap,entry)
+    return [dict(row) for heap in groups.values() for _,_,row in sorted(heap)]
+
+
 class Runtime:
     def __init__(self,state,configuration,gate,log=None):
         self.state=state;self.raw=configuration.get('explanations',{});config_error=None
@@ -310,7 +328,7 @@ class Runtime:
             revision=s.snapshot_cache_revision
             # Freeze scalar row dictionaries only. No DB work holds the model
             # state lease; source corrections publish a new generation later.
-            dataset=await asyncio.to_thread(lambda:[dict(row) for row in s.dataset])
+            dataset=await asyncio.to_thread(representative_rows,s.dataset,spec)
             contexts={k:dict(v) for k,v in (s.ctx_index or {}).items()}
         from .projection import hydrate
         dataset=await hydrate(dataset,spec,{'vlad':s.engine_vlad,'brain':s.engine_brain,'super':s.engine_super})
@@ -511,7 +529,7 @@ class Runtime:
                 except EvidenceError as exc:item['training_history_status']=type(exc).__name__
             # Source-population replay is explicitly not original ML membership.
             try:
-                if features and item['lineage_status']=='verified' and all('group' in f for f in features):
+                if features and item['lineage_status']=='verified' and not catalog.spec.get('representatives_per_group') and all('group' in f for f in features):
                     item['population_ref']=digest([catalog.version,[(f['group'],f['shift']) for f in features]])
                     table='brain_rates_'+signal['instrument'].lower().replace('/','_')+('_day' if signal['day'] else '')
                     index=self.history.get(table)

@@ -50,3 +50,14 @@ def test_non_target_predict_is_rejected_before_any_database_io():
         with pytest.raises(EvidenceError,match='rollout targets'):
             await queue.enqueue({'signal':{'signal_id':7}},8942)
     asyncio.run(run())
+
+
+def test_representative_catalog_is_bounded_recent_and_not_the_model_dataset():
+    from brain_explanations.runtime import representative_rows
+    rows=[{'id':i,'date':'2026-01-%02dT00:00:00Z'%(i+1),'event_type':str(i%2)} for i in range(20)]
+    spec={'context_field':'event_type','event_field':'date','timezone':'UTC','representatives_per_group':2}
+    selected=representative_rows(list(reversed(rows)),spec)
+    assert {r['id'] for r in selected}=={16,17,18,19}
+    selected[0]['date']='changed'
+    assert rows[16]['date']=='2026-01-17T00:00:00Z'
+    assert len(rows)==20
