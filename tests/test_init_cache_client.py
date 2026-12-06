@@ -80,8 +80,9 @@ def proxy_scope(data):
     coordinator = Coordinator()
     state = SimpleNamespace(cache_upstream_url='http://B1:9102/',
                             runtime_coordinator=coordinator)
-    scope = actual(['_proxy_values_to_brain1'],
+    scope = actual(['_retry_service_admission', '_proxy_values_to_brain1'],
                    os=SimpleNamespace(getenv=lambda key, default=None: default),
+                   _time=SimpleNamespace(monotonic=lambda: 0.0),
                    _requests=SimpleNamespace(get=get))
     return state, scope, get, response
 

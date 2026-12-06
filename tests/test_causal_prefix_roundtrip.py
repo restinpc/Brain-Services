@@ -13,8 +13,9 @@ from unittest.mock import patch
 
 # Linux-only service locking is not reached by this unit; keep the test runnable
 # on Windows while replacing that import boundary, never production code.
-sys.modules.setdefault("fcntl", types.SimpleNamespace(flock=lambda *a, **k: None,
-    LOCK_EX=1, LOCK_NB=2, LOCK_UN=8))
+if sys.platform=='win32':
+    sys.modules.setdefault("fcntl", types.SimpleNamespace(flock=lambda *a, **k: None,
+        LOCK_EX=1, LOCK_NB=2, LOCK_UN=8))
 sys.modules.setdefault("dotenv", types.SimpleNamespace(load_dotenv=lambda *a, **k: None))
 sys.modules.setdefault("requests", types.SimpleNamespace(post=lambda *a, **k: None))
 
@@ -124,11 +125,11 @@ param_range=["P0"]
                 model.MODEL_INIT_READINESS=readiness
             sys.modules[model.__name__]=model
 
-            def capture_install(app,sid,plan,compute,cache_read,peers,prepare=None):
-                captured.update(plan=plan,compute=compute,cache_read=cache_read,prepare=prepare)
+            def capture_install(app,sid,plan,compute,cache_read,prepare_cache=None):
+                captured.update(plan=plan,compute=compute,cache_read=cache_read,prepare=prepare_cache)
             original_install_framework=si.install_framework
             def capture_framework(app,state,module,values,*args,**kwargs):
-                captured.update(state=state,values=values,fill_worker=kwargs.get("fill_worker") or args[-1])
+                captured.update(state=state,values=values,start_fill=kwargs.get("start_fill") or args[-1])
                 return original_install_framework(app,state,module,values,*args,**kwargs)
             with patch.object(si,"install",capture_install), \
                  patch.object(si,"install_framework",capture_framework), \
@@ -193,8 +194,11 @@ param_range=["P0"]
                     snapshot=capture(model,s,initial_plan["tasks"],lambda *_:table)
                     self.assertTrue(still_current(snapshot,s))
                     self.assertFalse(snapshot.rates[(1,0)][0].flags.writeable)
-                await captured["fill_worker"]([1],[0],dates[0].strftime("%Y-%m-%d %H:%M:%S"),
-                    dates[-1].strftime("%Y-%m-%d %H:%M:%S"),[0],["P0"],8)
+                started=await captured["start_fill"]('1','0',dates[0].strftime("%Y-%m-%d %H:%M:%S"),
+                    dates[-1].strftime("%Y-%m-%d %H:%M:%S"),8)
+                self.assertEqual(started['status'],'ok')
+                await s.fill_task
+                self.assertEqual(s.fill_status['errors'],0)
                 task={"type":0,"var":0,"param":"P0","pair":1,"day":0,
                     "date":dates[1].strftime("%Y-%m-%d %H:%M:%S")}
                 init_hit=await captured["cache_read"](task)
