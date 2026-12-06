@@ -32,7 +32,7 @@ class Queue:
         key=signal_key(document['signal']);sha=digest(document)
         if type(port) is not int or not 1024<=port<=65535:raise EvidenceError('invalid evidence service port')
         async with self.engine.begin() as conn:
-            await conn.execute(text('INSERT IGNORE INTO '+TABLE+' (signal_key,trade_history_id,service_port,identity_sha256,evidence_sha256,evidence,status,next_attempt_at) VALUES (:key,:id,:port,:identity,:sha,:raw,\'pending\',UTC_TIMESTAMP(6))'),
+            await conn.execute(text('INSERT INTO '+TABLE+' (signal_key,trade_history_id,service_port,identity_sha256,evidence_sha256,evidence,status,next_attempt_at) VALUES (:key,:id,:port,:identity,:sha,:raw,\'pending\',UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE signal_key=signal_key'),
                 {'key':key,'id':trade_history_id,'port':port,'identity':identity,'sha':sha,'raw':canonical(document).decode()})
             saved=(await conn.execute(text('SELECT identity_sha256,service_port FROM '+TABLE+' WHERE signal_key=:key'),{'key':key})).first()
             if not saved or saved[0]!=identity or saved[1]!=port:raise EvidenceError('decision identity collision')
