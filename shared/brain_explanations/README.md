@@ -67,3 +67,47 @@ Predict uses the same typed queue with a nullable trade link, through the local
 the current factor policy. The authenticated PHP page `explanation_predict`
 uses CSRF-protected POST and never opens a trade. Existing installations must
 apply the nullable-link migration explicitly; no startup DDL is performed.
+
+
+## OpenRouter / аналитический черновик (локальное согласование)
+
+Адаптер `openrouter_transport.OpenRouter` использует ту же фоновую задачу и
+существующее хранилище receipts. Он не подключается к оценке новостей Brain LLM.
+Секрет берётся только из переменной окружения; заголовки авторизации не входят в
+receipts. Для локального Windows-теста ключ хранится отдельно через DPAPI.
+
+Пример локального override (активация production требует отдельного согласования):
+
+```toml
+[explanations.generation]
+provider = "openrouter" # "ollama" сохраняется как альтернатива
+mode = "analyst"
+model = "deepseek/deepseek-v4.1-flash-1017"
+api_key_env = "OPENROUTER_API_KEY"
+reasoning_effort = "high"
+max_tokens = 8192 # общий выход, включая reasoning
+timeout_seconds = 120
+max_request_usd = 0.10
+queue_admission_verified = false # существующий операторский gate не обходится
+```
+
+`data_collection=deny` и `zdr=true` обязательны внутри адаптера. Автоматического
+ослабления, смены модели или HTTP-retry нет. Стоимость из `usage.cost`, usage,
+провайдер и время сохраняются в штатном receipt. Ограничение стоимости запроса
+рассчитывается консервативно по UTF-8-объёму текста и верхним тарифам маршрута.
+Совокупный бюджет эксперимента $0.50 дополнительно резервирует локальный runner;
+это не общий многопроцессный биллинг production.
+
+`analyst.prepare` автоматически сохраняет 10+5, полный/отобранный баланс,
+исходные строки, роли примеров, дедуплицированную статистику и дополнительный фон.
+Семантические сведения и статистика используются, когда уже приложены к evidence;
+отсутствие необязательных метрик не блокирует запрос. Ручные переводы и готовый
+программный текст в запрос не входят. Содержательные провайдерские статистики
+аналогов должны быть сохранены самим расчётом; адаптер их не восстанавливает и
+не заменяет статистикой обучения Core.
+
+Режим `llm_analyst_draft` имеет `publication_ready=false`: это черновик для
+согласования, не доказанная семантическая проверка свободного анализа.
+Существующий строгий редактор и программный fallback остаются прежними.
+Для сравнения GPT-OSS допускает ограниченный per-request `num_ctx` до 32768 и
+`max_request_bytes` до 262144; стандартные 8192/49152 не изменены.

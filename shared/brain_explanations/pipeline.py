@@ -44,6 +44,13 @@ def generate(evidence, transport=None, *, editorial=True):
             'validation':{'accepted':True,'reason':'verified_fallback'},'llm':None}
     if preparation_error:result['validation']['preparation_error']=preparation_error
     if transport is None:return result
+    if getattr(transport,'purpose',None)=='analyst':
+        from .analyst import generate as analyze
+        try:return analyze(evidence,transport)
+        except Exception as exc:
+            result['validation']={'accepted':False,'reason':type(exc).__name__,'fallback_used':True}
+            if hasattr(exc,'receipt'):result['llm']=exc.receipt
+            return result
     if editorial:
         from .editorial import edit, VERSION
         try:

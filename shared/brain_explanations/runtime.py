@@ -25,6 +25,7 @@ class Runtime:
         try:self.config=Config.parse(configuration)
         except Exception as exc:self.config=Config();self.raw={};config_error=type(exc).__name__
         self.input_stage='eml_output' if configuration.get('eml',{}).get('enabled') else ('native_ml_universe' if state.USE_ML_VALUES else 'model_features')
+        self.model_metadata={'input_stage':self.input_stage,'ml':configuration.get('ml',{}),'eml':configuration.get('eml',{}),'source':{k:v for k,v in self.raw.get('source',{}).items() if k in ('adapter','dataset','label_ru','fields','mode_definitions')}}
         self.gate=gate;self.log=log or (lambda *a:None);self.task=None;self.ready=False
         self.catalog=None;self.root=None;self.revision=None;self.receipts=OrderedDict();self.history={}
         self.pending_training=asyncio.Queue(maxsize=self.config.max_pending);self.training_keys={}
@@ -547,7 +548,7 @@ class Runtime:
             except EvidenceError as exc:item['history_status']=str(exc)[:96]
             components.append(item)
         context=await self.market_context(signal,document,provider)
-        return {**raw,'signal':signal,'components':components,'catalog_version':catalog.version,'market_context':context}
+        return {**raw,'signal':signal,'components':components,'catalog_version':catalog.version,'market_context':context,'model_metadata':raw.get('model_metadata') or {**self.model_metadata,'request_parameters':provider.get('request')}}
 
     async def training_reactions(self,item,training,matches,signal,provider):
         """Price markouts on exact prepared-record dates, explicitly in-sample.
@@ -593,7 +594,7 @@ class Runtime:
             ends=[at for offset in range(49) if (at:=hour-timedelta(hours=offset)) in prices and prices[at].available_at<=cutoff]
             if ends:
                 end=max(ends);last=prices[end]
-                for hours in (6,24):
+                for hours in (1,6,24):
                     first=prices.get(end-timedelta(hours=hours))
                     if first and first.available_at<=cutoff:
                         change=(last.value/first.value-1)*100
@@ -696,7 +697,18 @@ class Runtime:
                         url=os.getenv('BRAIN_OLLAMA_URL','http://192.168.188.192:11434')
                         generation=self.raw.get('generation',{})
                         self.status['generation_enabled']=generation.get('queue_admission_verified') is True
-                        self.transport=Ollama(url,expected_digest=generation.get('model_digest')) if self.status['generation_enabled'] else None
+                        self.transport=None
+                        if self.status['generation_enabled']:
+                            if generation.get('provider','ollama')=='openrouter':
+                                from .openrouter_transport import OpenRouter
+                                self.transport=OpenRouter(model=generation.get('model','deepseek/deepseek-v4.1-flash-1017'),
+                                    api_key_env=generation.get('api_key_env','OPENROUTER_API_KEY'),
+                                    max_tokens=generation.get('max_tokens',6000),timeout=generation.get('timeout_seconds',120),
+                                    max_request_usd=generation.get('max_request_usd',0.10),reasoning_effort=generation.get('reasoning_effort','low'))
+                            elif generation.get('provider','ollama')=='ollama':
+                                self.transport=Ollama(url,expected_digest=generation.get('model_digest'),num_ctx=generation.get('num_ctx',8192),max_request_bytes=generation.get('max_request_bytes',49152))
+                                if generation.get('mode')=='analyst':self.transport.purpose='analyst'
+                            else:raise EvidenceError('unknown explanation provider')
                         await self.recover()
                 if not self.state.cache_writer:
                     root,document=await self.store.latest('catalog-'+str(self.state.PORT))

@@ -32,7 +32,7 @@ def admission(path='/run/lock/brain-llm-one.lock'):
 
 
 class Ollama:
-    def __init__(self, url, *, model='gpt-oss:20b', timeout=75, max_response=1048576, lock_path='/run/lock/brain-llm-one.lock', expected_digest=None):
+    def __init__(self, url, *, model='gpt-oss:20b', timeout=75, max_response=1048576, lock_path='/run/lock/brain-llm-one.lock', expected_digest=None, num_ctx=8192, max_request_bytes=49152):
         parsed=urlparse(url)
         if parsed.scheme!='http' or parsed.path not in ('','/') or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise EvidenceError('Ollama must be an operator-configured HTTP origin')
@@ -40,6 +40,9 @@ class Ollama:
         self.url=url.rstrip('/')+'/api/chat';self.model=model;self.timeout=timeout;self.max_response=max_response;self.lock_path=lock_path
         self.origin=url.rstrip('/');self.expected_digest=expected_digest
         self._session_active=False
+        if type(num_ctx) is not int or not 8192<=num_ctx<=32768:raise EvidenceError('invalid context budget')
+        if type(max_request_bytes) is not int or not 49152<=max_request_bytes<=262144:raise EvidenceError('invalid request budget')
+        self.num_ctx=num_ctx;self.max_request_bytes=max_request_bytes
 
     @contextmanager
     def session(self):
@@ -63,12 +66,12 @@ class Ollama:
 
     def _generate_inner(self,request,audit):
         body={'model':self.model,'stream':True,'think':'low','format':request.get('format','json'),
-              'options':{'num_ctx':8192,'num_predict':1800,'temperature':0.15,'seed':17},
+              'options':{'num_ctx':self.num_ctx,'num_predict':1800,'temperature':0.15,'seed':17},
               'messages':[{'role':'system','content':request['system']},
                           {'role':'user','content':canonical(request['input']).decode()}]}
         encoded=canonical(body)
         audit['request']=body
-        if len(encoded)>49152:raise EvidenceError('LLM input budget')
+        if len(encoded)>self.max_request_bytes:raise EvidenceError('LLM input budget')
         # No proxy inherited from the worker environment; no redirect/HTTP fallback.
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self,*args,**kwargs):return None
