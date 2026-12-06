@@ -201,6 +201,7 @@ class Encoder:
     def __init__(self, context: Context, analog_index=None):
         self.ctx = context
         self.analog_index = analog_index
+        self._evidence_prefix = None
 
     def encode(self, param: str, type: int, var: int) -> dict[str,float]:
         if param not in PROFILES or type not in ALLOWED_TYPES or var not in ALLOWED_VARS:
@@ -211,6 +212,11 @@ class Encoder:
         # outcomes already known at the current cutoff. Without it fail closed.
         if type == 1 and 'news' in PROFILES[param] and self.analog_index is None:
             raise ContractError('TYPE1_CAUSAL_ANALOG_INDEX_NOT_CONNECTED')
+        try:
+            from brain_explanations.provenance import active
+            self._evidence_prefix = f'M100.{param}.t{type}.v{var}.' if active() else None
+        except ImportError:
+            self._evidence_prefix = None
         out: dict[str,float]={}
         groups=PROFILES[param]
         for group in groups:
@@ -243,7 +249,15 @@ class Encoder:
             x=self.ctx.feature(name)
             if x is None: continue
             scale=0.003 if 'return_' in name else 0.006 if 'volatility' in name else 0.01
-            self._put(out,_score_code('PRICE.'+name.rsplit('.',1)[-1],x,scale))
+            encoded = _score_code('PRICE.'+name.rsplit('.',1)[-1],x,scale)
+            self._put(out,encoded)
+            if self._evidence_prefix:
+                from brain_explanations.provenance import native_feature
+                for code in encoded:
+                    native_feature(self._evidence_prefix+code,
+                        [{'field_name':name,'value':x,'available_at':self.ctx.cutoff.isoformat()}],
+                        at=self.ctx.cutoff.isoformat(),dataset_version=self.ctx.dataset_version,
+                        expression={'operation':'native_score_code','scale':scale})
         if type in (1,3,4):
             r1=self.ctx.feature('price.return_1h');r3=self.ctx.feature('price.return_3h')
             if r1 is not None and r3 is not None:
@@ -276,6 +290,14 @@ class Encoder:
             # Train-only per-indicator robust scalers are required before
             # meaningful magnitude comparisons and production weight training.
             out[f'MACRO.level_{k}.{"pos" if x>0 else "neg" if x<0 else "flat"}']=1.0
+            if self._evidence_prefix:
+                from brain_explanations.provenance import native_feature
+                code=f'MACRO.level_{k}.{"pos" if x>0 else "neg" if x<0 else "flat"}'
+                native_feature(self._evidence_prefix+code,
+                    [{'field_name':name,'value':x,'measurement_role':'context_value_not_consensus_surprise',
+                      'available_at':self.ctx.cutoff.isoformat()}],
+                    at=self.ctx.cutoff.isoformat(),dataset_version=self.ctx.dataset_version,
+                    expression='native_series_sign')
         rich=self.ctx.rich.get('macro') or {}
         if not isinstance(rich, dict):raise ContractError('RICH_MACRO_NOT_OBJECT')
         releases=rich.get('releases',[])
@@ -375,6 +397,12 @@ class Encoder:
         if type in (2,3,4):
             for bucket,val in sorted(counts.items()):
                 out[f'NEWS.event_bucket_{bucket}']=min(1.,val/3.0)
+                if self._evidence_prefix:
+                    from brain_explanations.provenance import native_feature
+                    native_feature(self._evidence_prefix+f'NEWS.event_bucket_{bucket}',
+                        [e for age,ident,e in chosen if _digest_bucket(ident,32)==bucket],
+                        at=self.ctx.cutoff.isoformat(),dataset_version=self.ctx.dataset_version,
+                        expression='all_native_bucket_contributors')
         # Encode the quality hypothesis in distinct bounded active codes. This
         # remains meaningful if downstream native ML ignores numeric magnitudes.
         if var == 7 and chosen:

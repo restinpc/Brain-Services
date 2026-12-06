@@ -147,6 +147,7 @@ class InitCacheClientTests(unittest.IsolatedAsyncioTestCase):
         for name in ('engine_vlad', 'engine_brain', 'engine_super', 'engine_cache'):
             setattr(state, name, SimpleNamespace(dispose=AsyncMock()))
         scope.update(s=state, custom_snapshot=object(),
+                     _explanations=SimpleNamespace(start=Mock(), close=AsyncMock()),
                      asyncio=SimpleNamespace(create_task=forbidden),
                      _bg_reload=forbidden, _bg_dynamic_dataset=forbidden,
                      _bg_dynamic_rates=forbidden, _bg_dynamic_aux=forbidden,
