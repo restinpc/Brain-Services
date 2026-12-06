@@ -228,12 +228,15 @@ class NewsSink:
     После сбоя блок читается заново: уникальный hash делает повтор безопасным.
     В JSONL намеренно нет checkpoint: повторный запуск добавляет строки ещё раз.
     """
+    payload_column = "raw_payload"  # Legacy callers without ensure_table.
+
     def __init__(self, args):
         self.args = args
         self.conn = None
         self.out = None
         self.table = args.table_name
         self.state = self.table + "_state"
+        self.payload_column = "raw_payload"
 
     def __enter__(self):
         if self.args.jsonl:
@@ -271,7 +274,7 @@ class NewsSink:
                 published_at DATETIME(6), observed_at DATETIME(6), updated_at DATETIME(6),
                 event_date DATE, date_iso DATE,
                 entities JSON NOT NULL, themes JSON NOT NULL, relationships JSON NOT NULL,
-                raw_payload JSON NOT NULL,
+                feature_inputs JSON NOT NULL,
                 loaded_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
                 UNIQUE KEY uq_record (record_key), INDEX idx_date (date_iso),
                 INDEX idx_published (published_at), INDEX idx_observed (observed_at),
@@ -291,6 +294,10 @@ class NewsSink:
         cur.execute("SELECT COLUMN_NAME FROM information_schema.COLUMNS "
                     "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (self.table,))
         existing = {item[0] for item in cur.fetchall()}
+        payload_columns = existing & {"raw_payload", "feature_inputs"}
+        if len(payload_columns) != 1:
+            raise RuntimeError("GDELT_FEATURE_INPUT_SCHEMA_AMBIGUOUS")
+        self.payload_column = payload_columns.pop()
         additions = [f"ADD COLUMN `{name}` {definition}" for name, definition in EXTENDED_COLUMNS.items()
                      if name not in existing]
         cur.execute("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
@@ -313,6 +320,17 @@ class NewsSink:
             cur.execute(f"SELECT 1 FROM `{self.state}` WHERE unit_key=%s", (digest(unit),))
             return cur.fetchone() is not None
 
+    def row_values(self, row):
+        values = []
+        for column in DB_COLUMNS:
+            value = row.get(column)
+            if column == "raw_payload" and self.payload_column == "feature_inputs":
+                # Preserve all consumed fallbacks even for incomplete auxiliary
+                # parsing. Typed fields and feature_parse_errors stay unchanged.
+                value = feature_payload(row["record_type"], value)
+            values.append(json_text(value) if column in JSON_COLUMNS and value is not None else value)
+        return tuple(values)
+
     def save_rows(self, rows):
         if self.out:
             for row in rows:
@@ -323,14 +341,13 @@ class NewsSink:
             rows = self.append_recent_rows(rows)
             if not rows:
                 return
-        sql = (f"INSERT INTO `{self.table}` ({','.join('`'+c+'`' for c in DB_COLUMNS)}) "
+        columns = [self.payload_column if c == "raw_payload" else c for c in DB_COLUMNS]
+        sql = (f"INSERT INTO `{self.table}` ({','.join('`'+c+'`' for c in columns)}) "
                f"VALUES ({','.join(['%s'] * len(DB_COLUMNS))}) "
                "ON DUPLICATE KEY UPDATE " + ",".join(
                    f"`{c}`=VALUES(`{c}`)" for c in DB_COLUMNS if c not in {"record_key", "raw_payload"}))
         # Replays refresh derived fields; original loaded_at and raw identity are unchanged.
-        values = [tuple(json_text(row[c]) if c in JSON_COLUMNS and row.get(c) is not None
-                        else row.get(c) for c in DB_COLUMNS)
-                  for row in rows]
+        values = [self.row_values(row) for row in rows]
         acquired = False
         lock_started = time.monotonic()
         with self.conn.cursor() as cur:
@@ -421,10 +438,10 @@ class NewsSink:
                             revisions.append(row)
                             break
                 if new:
-                    sql = (f"INSERT INTO `{self.table}` ({','.join('`'+c+'`' for c in DB_COLUMNS)}) "
+                    insert_columns = [self.payload_column if c == "raw_payload" else c for c in DB_COLUMNS]
+                    sql = (f"INSERT INTO `{self.table}` ({','.join('`'+c+'`' for c in insert_columns)}) "
                            f"VALUES ({','.join(['%s'] * len(DB_COLUMNS))})")
-                    values = [tuple(json_text(row[c]) if c in JSON_COLUMNS and row.get(c) is not None
-                                    else row.get(c) for c in DB_COLUMNS) for row in new]
+                    values = [self.row_values(row) for row in new]
                     # Plain INSERT: duplicate races and invalid data fail visibly.
                     cur.executemany(sql, values)
             self.conn.commit()

@@ -57,6 +57,27 @@ class GdeltSourceLockTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GdeltPayloadProjectionTests(unittest.TestCase):
+    def test_feature_input_schema_keeps_reader_projection_identical(self):
+        old = gdelt._build_source_page_sql("news", "1=1", "available_at", has_cursor=True)
+        new = gdelt._build_source_page_sql("news", "1=1", "available_at", has_cursor=True,
+                                          payload_column="feature_inputs")
+        self.assertEqual(new.replace("JSON_EXTRACT(feature_inputs,", "JSON_EXTRACT(raw_payload,"), old)
+        with self.assertRaises(ValueError):
+            gdelt._build_source_page_sql("news", "1=1", "available_at", has_cursor=False,
+                                         payload_column="unexpected")
+
+    def test_new_storage_never_writes_full_auxiliary_raw_but_keeps_feature_inputs(self):
+        store = object.__new__(writer.NewsSink)
+        store.payload_column = "feature_inputs"
+        raw = {"Confidence": "75", "MentionDocTone": "-0.0", "unused_blob": "x"*10000}
+        row = writer.record("gdelt", "mention", raw,
+                            feature_parse_errors=[{"column": "unused_blob", "error": "invalid"}])
+        values = dict(zip(writer.DB_COLUMNS, store.row_values(row)))
+        self.assertEqual(json.loads(values["raw_payload"]),
+                         {"Confidence": "75", "MentionDocTone": "-0.0"})
+        self.assertEqual(json.loads(values["feature_parse_errors"]), row["feature_parse_errors"])
+        self.assertEqual(values["record_key"], writer.digest(["gdelt", "mention", raw]))
+
     def test_query_uses_type_specific_projection_instead_of_full_payload(self):
         sql = gdelt.RAW_PAYLOAD_PROJECTION_SQL
         self.assertIn("JSON_OBJECT", sql)

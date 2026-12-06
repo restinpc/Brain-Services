@@ -377,7 +377,12 @@ async def _release_gdelt_snapshot_lock(conn):
         raise RuntimeError("GDELT_SOURCE_SNAPSHOT_LOCK_RELEASE_FAILED")
 
 
-def _build_source_page_sql(source, conditions, order_expression, *, has_cursor):
+def _build_source_page_sql(source, conditions, order_expression, *, has_cursor,
+                           payload_column="raw_payload"):
+    if payload_column not in ("raw_payload", "feature_inputs"):
+        raise ValueError("Invalid GDELT feature input column")
+    projection = RAW_PAYLOAD_PROJECTION_SQL.replace(
+        "JSON_EXTRACT(raw_payload,", "JSON_EXTRACT(" + payload_column + ",")
     cursor = ""
     if has_cursor:
         cursor = (
@@ -391,7 +396,7 @@ def _build_source_page_sql(source, conditions, order_expression, *, has_cursor):
     return f"""
         SELECT id, record_key, provider, record_type, publication_id, event_id,
                available_at, loaded_at, themes, v2_themes, v2_tone,
-               {RAW_PAYLOAD_PROJECTION_SQL}, {order_expression} AS _sort_at
+               {projection}, {order_expression} AS _sort_at
         FROM {tick}{source}{tick}{index_hint}
         WHERE {conditions} AND id <= :max_id{cursor}
         ORDER BY _sort_at, id
@@ -470,6 +475,15 @@ async def enrich_dataset(engine_vlad, engine_brain):
                         text(f"SELECT COALESCE(MAX(id), 0) FROM {tick}{source}{tick}")
                     )
                     max_id = int(high_water_result.scalar_one())
+                    columns = await conn.execute(text(
+                        "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:source "
+                        "AND COLUMN_NAME IN ('feature_inputs','raw_payload')"
+                    ), {"source": source})
+                    payload_columns = {r[0] for r in columns.fetchall()}
+                    if len(payload_columns) != 1:
+                        raise RuntimeError("GDELT_FEATURE_INPUT_SCHEMA_AMBIGUOUS")
+                    payload_column = payload_columns.pop()
                     await conn.commit()
                     cursor_time = None
                     cursor_id = None
@@ -477,7 +491,8 @@ async def enrich_dataset(engine_vlad, engine_brain):
                     while True:
                         has_cursor = cursor_time is not None
                         query = text(_build_source_page_sql(
-                            source, conditions, order, has_cursor=has_cursor
+                            source, conditions, order, has_cursor=has_cursor,
+                            payload_column=payload_column
                         ))
                         params = {
                             "max_id": max_id,
