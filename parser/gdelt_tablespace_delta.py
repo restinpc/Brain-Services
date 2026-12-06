@@ -7,9 +7,39 @@ Keep it across all receivers and rollback. ROW replication does not execute
 source triggers on replicas; receiver reconciliation reads its own old table.
 """
 import hashlib
+import re
 
 from gdelt_payload_compaction import projection_sql
 from innodb_page_maintenance import qualified_table
+
+
+def iter_changed_ids(expected, actual):
+    """Merge ordered native row hashes; retain additions, revisions and deletes.
+
+    A rolling, bounded-transaction scan is not a snapshot by itself. The caller
+    must install capture before scanning and union ALL captured IDs after the
+    final writer fence/replica drain, including late commits below its cursor.
+    Hashes must come from the same native MySQL expression and timezone.
+    """
+    def checked(rows):
+        previous=0
+        for ident,digest in rows:
+            if type(ident) is not int or not previous<ident<2**64:
+                raise ValueError("STRICTLY_ORDERED_POSITIVE_IDS_REQUIRED")
+            if not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
+                raise ValueError("NATIVE_SHA256_REQUIRED")
+            previous=ident
+            yield ident,digest
+    left,right=iter(checked(expected)),iter(checked(actual))
+    a,b=next(left,None),next(right,None)
+    while a is not None or b is not None:
+        if b is None or (a is not None and a[0]<b[0]):
+            yield a[0];a=next(left,None)
+        elif a is None or b[0]<a[0]:
+            yield b[0];b=next(right,None)
+        else:
+            if a[1]!=b[1]:yield a[0]
+            a,b=next(left,None),next(right,None)
 
 
 def _session(conn):

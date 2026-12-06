@@ -5,6 +5,50 @@ import unittest
 
 @unittest.skipUnless(os.environ.get("BRAIN_TD08_LAB_TEST")=="1","private MySQL fixture required")
 class GdeltTablespaceDeltaTests(unittest.TestCase):
+    def test_current_restore_overlay_and_full_raw_inverse(self):
+        import hashlib,json,sys,uuid
+        from pathlib import Path
+        import pymysql
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"parser"))
+        import gdelt_tablespace_delta as m
+        db=pymysql.connect(unix_socket='/home/brain-td08-lab/mysql.sock',user='root',autocommit=True,charset='utf8mb4')
+        c=db.cursor();c.execute('SET SESSION sql_log_bin=0');c.execute("SET time_zone='+03:00'")
+        def guard():
+            c.execute('SELECT @@server_id,@@datadir,@@skip_networking,@@log_bin')
+            self.assertEqual(c.fetchone(),(8808,'/home/brain-td08-lab/data-v2/',1,0))
+        guard();schema='td08_gdelt_inverse_'+uuid.uuid4().hex[:12]
+        c.execute('CREATE DATABASE '+schema)
+        base,current,inverse=[schema+'.'+n for n in ('baseline','current','inverse')]
+        for name in (base,current,inverse):
+            c.execute('CREATE TABLE '+name+' LIKE td08_gdelt_tts_fixture_v1.sasha_gdelt_news')
+        for name in (base,current):
+            c.execute('INSERT INTO '+name+' SELECT * FROM td08_gdelt_tts_fixture_v1.sasha_gdelt_news')
+        fixture=json.loads(Path('/tmp/brain-td08-gdelt-tts-fixture-source-v1.json').read_text())
+        def fp(name):
+            c.execute('SELECT '+fixture['projection_sql']+' FROM '+name+' ORDER BY id')
+            rows=c.fetchall()
+            return len(rows),hashlib.sha256(b''.join(r[0].encode()+b'\n' for r in rows)).hexdigest()
+        before=fp(base);self.assertEqual(before,(92,fixture['all33_sha256']))
+        c.execute('SELECT id FROM '+base+' ORDER BY id');ids=[r[0] for r in c.fetchall()]
+        revised,deleted,newid=ids[-1],ids[1],max(ids)+100
+        c.execute('UPDATE '+current+" s SET headline='TD08_CURRENT_RESTORE',raw_payload=("+m.projection_sql()+') WHERE id=%s',(revised,))
+        c.execute('DELETE FROM '+current+' WHERE id=%s',(deleted,))
+        c.execute('SHOW COLUMNS FROM '+current);columns=[r[0] for r in c.fetchall()]
+        values=[str(newid) if k=='id' else "SHA2('TD08_INVERSE_NEW_ROW',256)" if k=='record_key' else '`'+k+'`' for k in columns]
+        c.execute('INSERT INTO '+current+' SELECT '+','.join(values)+' FROM '+current+' WHERE id=%s',(ids[2],))
+        changed=[revised,deleted,newid]
+        # Preserve the FULL old rows, not projected inputs, before materializing
+        # the current point in the already restored full baseline.
+        m.sync_ids(db,base,inverse,changed,compact=False,guard=guard)
+        m.sync_ids(db,current,base,changed,compact=False,guard=guard)
+        self.assertEqual(fp(base),fp(current));self.assertNotEqual(fp(base),before)
+        # The same immutable base can then validate the next node's delta;
+        # restoring the inverse must recover unused RAW and typed GCAM too.
+        m.sync_ids(db,inverse,base,changed,compact=False,guard=guard)
+        self.assertEqual(fp(base),before)
+        print('TD08_CURRENT_RESTORE_AND_FULL_RAW_INVERSE_PASS '+schema,flush=True)
+        db.close()
+
     def test_native_changes_replay_interruption_and_trigger_rebind(self):
         import hashlib,json,sys,uuid
         from pathlib import Path
