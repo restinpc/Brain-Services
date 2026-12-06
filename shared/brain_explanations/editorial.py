@@ -229,6 +229,10 @@ def validate_draft(draft,subjects):
             ident=digest(claim)
             if ident in seen:raise EvidenceError('duplicate editorial claim')
             seen.add(ident);claims.append({'claim_id':ident,**claim});roles.append((subject['alignment'],claim['kind']))
+    ancillary=False
+    for alignment,kind in roles:
+        if alignment=='ancillary':ancillary=True
+        elif ancillary:raise EvidenceError('market background must follow model explanation')
     if not claims or roles[0][1] not in ('basis','example'):raise EvidenceError('comment must start with model basis')
     if not any(a=='supports' and k in ('basis','interpretation') for a,k in roles):raise EvidenceError('supporting decision basis omitted')
     if any(x['alignment']=='opposes' for x in subjects) and not any(a=='opposes' and k in ('basis','interpretation') for a,k in roles):raise EvidenceError('editorial opposition omitted')

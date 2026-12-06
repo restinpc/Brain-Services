@@ -107,7 +107,7 @@ async def read_snapshot(engine,*,per_source=128):
                 FROM (SELECT id,url,title,text FROM brain.brain_{press}_news ORDER BY id DESC LIMIT :limit) n
                 JOIN brain.brain_news_publication_time t ON t.source=:press AND t.news_id=n.id
                 JOIN brain.brain_llm l ON l.press=:press AND l.news_id=n.id
-                WHERE t.publication_precision='EXACT'
+                WHERE t.publication_precision='EXACT' AND t.published_at_utc IS NOT NULL
                 AND l.model IN (:m0,:m1,:m2) AND l.currency IN ('usd','eur','btc','eth')"""
             found=(await conn.execute(text(query),{'press':press,'limit':min(256,max(1,per_source)),
                        **{'m'+str(i):m for i,m in enumerate(MODELS)}})).mappings().all()
