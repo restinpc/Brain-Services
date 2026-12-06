@@ -128,7 +128,7 @@ param_range=["P0"]
                 captured.update(plan=plan,compute=compute,cache_read=cache_read,prepare=prepare_cache)
             original_install_framework=si.install_framework
             def capture_framework(app,state,module,values,*args,**kwargs):
-                captured.update(state=state,values=values,fill_worker=kwargs.get("fill_worker") or args[-1])
+                captured.update(state=state,values=values,start_fill=kwargs.get("start_fill") or args[-1])
                 return original_install_framework(app,state,module,values,*args,**kwargs)
             with patch.object(si,"install",capture_install), \
                  patch.object(si,"install_framework",capture_framework), \
@@ -193,8 +193,11 @@ param_range=["P0"]
                     snapshot=capture(model,s,initial_plan["tasks"],lambda *_:table)
                     self.assertTrue(still_current(snapshot,s))
                     self.assertFalse(snapshot.rates[(1,0)][0].flags.writeable)
-                await captured["fill_worker"]([1],[0],dates[0].strftime("%Y-%m-%d %H:%M:%S"),
-                    dates[-1].strftime("%Y-%m-%d %H:%M:%S"),[0],["P0"],8)
+                started=await captured["start_fill"]('1','0',dates[0].strftime("%Y-%m-%d %H:%M:%S"),
+                    dates[-1].strftime("%Y-%m-%d %H:%M:%S"),8)
+                self.assertEqual(started['status'],'ok')
+                await s.fill_task
+                self.assertEqual(s.fill_status['errors'],0)
                 task={"type":0,"var":0,"param":"P0","pair":1,"day":0,
                     "date":dates[1].strftime("%Y-%m-%d %H:%M:%S")}
                 init_hit=await captured["cache_read"](task)

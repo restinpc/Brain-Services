@@ -117,6 +117,7 @@ StateCheckpoints(DIRECTORY,min_free_bytes=0).get_or_build(['parallel'],build)
 
     def test_unsafe_directory_rejected(self):
         unsafe=self.root/'unsafe';unsafe.mkdir(mode=0o755)
+        unsafe.chmod(0o755)  # The test must also exercise unsafe mode under umask 077.
         with self.assertRaisesRegex(RuntimeError,'Unsafe EML checkpoint directory'):
             StateCheckpoints(unsafe,min_free_bytes=0).get_or_build(self.key,lambda:self.state)
 
