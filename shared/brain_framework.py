@@ -2725,8 +2725,19 @@ async def _proxy_values_to_brain1(
         "_cache_hop": 1,
     }
 
+    deadline = _time.monotonic() + read_timeout
+
     def _request():
-        response = _requests.get(url, params=params, timeout=(connect_timeout, read_timeout))
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT")
+        try:
+            response = _requests.get(url, params=params, timeout=(
+                min(connect_timeout, remaining), min(read_timeout, remaining)))
+        except _requests.exceptions.ConnectTimeout as exc:
+            raise RuntimeError("CACHE_UPSTREAM_CONNECT_TIMEOUT") from exc
+        except _requests.exceptions.ReadTimeout as exc:
+            raise RuntimeError("CACHE_UPSTREAM_READ_TIMEOUT") from exc
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict) or data.get("status") != "ok":
@@ -2742,7 +2753,20 @@ async def _proxy_values_to_brain1(
     coordinator = s.runtime_coordinator
     if coordinator is None:
         raise RuntimeError("runtime coordinator is not initialized")
-    return await coordinator.run_proxy(_request)
+    # Only an explicit pre-compute rejection is safe to retry. A read timeout
+    # may leave work running on B1. Back off outside the proxy executor/slot.
+    delay = 0.25
+    while True:
+        try:
+            return await coordinator.run_proxy(_request)
+        except RuntimeError as exc:
+            if not str(exc).startswith("SERVICE_BUSY model="):
+                raise
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT")
+        await asyncio.sleep(min(delay, remaining))
+        delay = min(delay * 2, 2.0)
 
 
 def _params_hash(params: dict) -> str:

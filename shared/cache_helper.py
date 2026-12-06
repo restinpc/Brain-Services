@@ -342,8 +342,8 @@ async def _cache_set(
                 log.warning(f"cache_set InternalError attempt {attempt}, retry: {e}")
                 await asyncio.sleep(0.05 * attempt)
             else:
-                log.warning(f"cache_set outer error: {e}")
-                return
+                log.warning("cache_set retry exhausted: %s", type(e).__name__)
+                raise
         except OperationalError as e:
             orig_args = getattr(e.orig, "args", (None,))
             err_code  = orig_args[0] if orig_args else None
@@ -355,11 +355,11 @@ async def _cache_set(
                 )
                 await asyncio.sleep(delay)
             else:
-                log.debug(f"cache_set (ok if duplicate): {e}")
-                return
+                log.warning("cache_set failed: %s", type(e).__name__)
+                raise
         except Exception as e:
-            log.debug(f"cache_set (ok if duplicate): {e}")
-            return
+            log.warning("cache_set failed: %s", type(e).__name__)
+            raise
 
 
 async def cached_values(
@@ -420,6 +420,13 @@ async def cached_values(
         return ok_response(cached)
 
     async def _miss_once() -> dict:
+        # A previous leader may have committed between our first read and
+        # admission. Recheck the exact key, including negative-cache TTL.
+        latest = await _cache_get(engine_vlad, service_url, pair, day, date_val, p_hash,
+                                  table_name=table_name)
+        checked = time.monotonic() - _EMPTY_CHECKED.get(flight_key, float("-inf")) < _EMPTY_RECHECK_SECONDS
+        if latest is not None and (latest or checked):
+            return ok_response(latest)
         # 2. MISS на proxy-only ноде: локальный model() запрещён.
         if not compute_on_miss:
             if miss_fn is None:
