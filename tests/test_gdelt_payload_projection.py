@@ -57,6 +57,31 @@ class GdeltSourceLockTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GdeltPayloadProjectionTests(unittest.TestCase):
+    def test_jsonl_uses_the_same_compact_policy_without_mutating_identity(self):
+        import io
+        store = object.__new__(writer.NewsSink)
+        store.out = io.StringIO()
+        raw = {"Confidence": "75", "MentionDocTone": "-0.0", "unused_blob": "not-retained"}
+        row = writer.record("gdelt", "mention", raw,
+                            feature_parse_errors=[{"column": "auxiliary", "error": "invalid"}])
+        store.save_rows([row])
+        saved = json.loads(store.out.getvalue())
+        self.assertEqual(saved["raw_payload"], {"Confidence": "75", "MentionDocTone": "-0.0"})
+        self.assertEqual(saved["feature_parse_errors"], row["feature_parse_errors"])
+        self.assertEqual(saved["record_key"], writer.digest(["gdelt", "mention", raw]))
+        self.assertEqual(row["raw_payload"], raw)
+
+    def test_jsonl_rejects_undecodable_input_before_persisting_source(self):
+        import io
+        store = object.__new__(writer.NewsSink)
+        store.out = io.StringIO()
+        row = writer.record("gdelt", "event", {"_encoding_errors": {"1": "private-original-bytes"}})
+        with self.assertRaisesRegex(ValueError, "GDELT_INPUT_ENCODING_INVALID") as raised:
+            store.save_rows([row])
+        self.assertIn(row["record_key"], str(raised.exception))
+        self.assertNotIn("private-original-bytes", str(raised.exception))
+        self.assertEqual(store.out.getvalue(), "")
+
     def test_feature_input_schema_keeps_reader_projection_identical(self):
         old = gdelt._build_source_page_sql("news", "1=1", "available_at", has_cursor=True)
         new = gdelt._build_source_page_sql("news", "1=1", "available_at", has_cursor=True,
