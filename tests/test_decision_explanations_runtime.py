@@ -74,6 +74,18 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             'terms':1,'trace_reconciled':True,
             'components':[{'kind':'input','key':'1','contribution':-2.0,'lineage_status':'verified','features':{'1':'2_1_0'}}]}
 
+    async def test_news_snapshot_shared_across_models_without_reclassification(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from brain_explanations.news import KIND
+        sample={'schema':KIND,'observed_at':datetime.now(timezone.utc).isoformat(),'rows':[]}
+        read=AsyncMock(return_value=sample)
+        other=Runtime(self.state,self.config,Gate());other.store=self.runtime.store
+        with patch('brain_explanations.news.read_snapshot',read):
+            await asyncio.gather(self.runtime.refresh_news(),other.refresh_news())
+        self.assertEqual(1,read.await_count)
+        self.assertEqual(self.runtime.news_snapshot,other.news_snapshot)
+
     async def test_persistent_final_receipt_survives_memory_eviction(self):
         from brain_explanations.provenance import final_request
         runtime=await self.published();raw=self.raw(runtime);request=raw['provider']['request']

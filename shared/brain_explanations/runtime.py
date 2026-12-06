@@ -667,6 +667,15 @@ class Runtime:
             try:await self.capture_store.put('training-membership',identity,document)
             finally:self.pending_training.task_done()
 
+    async def refresh_news(self):
+        # Reuse the Framework's cancellation-safe, canonical MySQL pipeline
+        # lock. Other model processes recheck the same 60s artifact under it.
+        from brain_framework import _run_serialized_dataset_pipeline
+        from .news import refresh
+        async def operation():return await refresh(self.store,self.state.engine_super)
+        self.news_snapshot,_=await _run_serialized_dataset_pipeline(
+            self.state.engine_super,'brain:llm:news-snapshot:v1',operation,'brain_llm')
+
     async def run(self):
         while True:
             try:
@@ -704,8 +713,7 @@ class Runtime:
                     await asyncio.sleep(10);continue
                 if self.raw.get('market_context',{}).get('brain_llm_news') is True:
                     try:
-                        from .news import refresh
-                        self.news_snapshot,_=await refresh(self.store,self.state.engine_super)
+                        await self.refresh_news()
                     except Exception as exc:self.status['news_error']=type(exc).__name__
                 await self.refresh_prices()
                 await self.publish_catalog()

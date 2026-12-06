@@ -39,6 +39,7 @@ training_observations — реакции на датах реальных обу
 "text":"одно или два связанных предложения"}]}]}. Каждый факт привяжи к одному субъекту.
 Допустимые kind: basis, example, statistics, interpretation, market_context.
 Новостной фон brain_llm_news помести в конце комментария отдельно от оснований решения.
+Ожидание повышения ставки в новости не означает, что ставка уже повышена.
 Оценки LLM — мнения о влиянии на валюты, не доказанная реакция рынка и не факт причинности.
 Передай смысл новости по-русски; не скрывай разногласия оценок, если описываешь направление фона.
 Сохрани значимое противоположное влияние. Если оснований мало, пиши короче.'''
@@ -126,6 +127,14 @@ def compact(subjects,max_bytes=18000):
     # Keep all selected factors. Compact source prose, never silently drop terms.
     subjects=json.loads(canonical(subjects))
     for subject in subjects:
+        context=subject.get('context',{})
+        if context.get('kind')=='brain_llm_news':
+            cells=context.get('source',{}).get('cells',{})
+            subject['context']={'kind':'brain_llm_news','published_at':context['published_at'],
+                'source':{'cells':{k:(v[:700] if k=='text' else v) for k,v in cells.items() if k in ('title','text','publisher')},
+                          'event_at':context['published_at']},
+                'assessment':{k:context['assessment'][k] for k in ('direction','agreement_class')},
+                'direct_decision_link':False}
         subject['sources']=subject['sources'][:2]
         subject['history']=[h for h in subject['history'] if h['horizon_hours'] in (1,6,24)][:3]
         refs={subject['evidence_ref']}|{s['source_ref'] for s in subject['sources']}|{h['evidence_ref'] for h in subject['history']}
