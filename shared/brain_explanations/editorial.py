@@ -37,7 +37,7 @@ training_observations — реакции на датах реальных обу
 Ответ ТОЛЬКО JSON: {"paragraphs":[{"claims":[{"subject_ref":"точный идентификатор",
 "kind":"basis","evidence_refs":["id"],
 "text":"одно или два связанных предложения"}]}]}. Каждый факт привяжи к одному субъекту.
-Ссылки источников, статистики и описаний раскрыты в общих словарях sources, history, labels.
+Ссылки источников, статистики и описаний раскрыты в общих словарях sources, history, labels; history.data_ref раскрывается в statistics.
 Допустимые kind: basis, example, statistics, interpretation, market_context.
 Новостной фон brain_llm_news помести в конце комментария отдельно от оснований решения.
 Ожидание повышения ставки в новости не означает, что ставка уже повышена.
@@ -130,7 +130,7 @@ def wire_subjects(subjects):
     Full evidence stays saved. Only already-verified prompt fields are packed;
     every generated alias is resolved back before factual validation.
     """
-    encoded={};decoded={};banks={'sources':{},'history':{},'labels':{}};out=[]
+    encoded={};decoded={};banks={'sources':{},'history':{},'statistics':{},'labels':{}};out=[];stat_ids={}
     def ref(value,prefix):
         if value not in encoded:
             key=prefix+str(len(encoded)+1);encoded[value]=key;decoded[key]=value
@@ -150,7 +150,10 @@ def wire_subjects(subjects):
         for stat in sub['history']:
             key=ref(stat['evidence_ref'],'H')
             data={k:v for k,v in stat.items() if k not in ('subject_ref','evidence_ref','artifact_ref','training_ref','cutoff','latest_outcome_at')}
-            banks['history'][key]=data;item['history'].append(key)
+            signature=digest(data)
+            if signature not in stat_ids:
+                stat_ids[signature]='D'+str(len(stat_ids)+1);banks['statistics'][stat_ids[signature]]=data
+            banks['history'][key]={'data_ref':stat_ids[signature]};item['history'].append(key)
         if sub.get('feature_groups'):item['feature_groups']=[{'source_refs':[ref(x,'R') for x in group['source_refs']]} for group in sub['feature_groups']]
         if 'context' in sub:item['context']=sub['context']
         # Preserve unexpected semantic extension fields rather than silently
