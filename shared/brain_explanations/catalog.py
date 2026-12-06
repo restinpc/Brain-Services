@@ -8,7 +8,7 @@ from collections import defaultdict
 from datetime import datetime, date, time, timezone
 from zoneinfo import ZoneInfo
 import re
-from .contracts import EvidenceError, canonical, digest, number, utc
+from .contracts import EvidenceError, canonical, digest, number, utc, informative_source
 
 
 def timestamp(value, zone):
@@ -133,7 +133,8 @@ class Catalog:
         refs=[ref for ref in self.groups.get(group,[]) if utc(self.rows[ref]['event_at'])<=cutoff and utc(self.rows[ref]['available_at'])<=known
               and (not spec.get('verify_membership') or self.rows[ref]['cells'].get('source_membership_status')=='verified_frozen_transform')]
         if not refs:return None
-        examples=[self.rows[ref] for ref in sorted(refs,key=lambda r:self.rows[r]['event_at'],reverse=True)[:max_examples]]
+        examples=[self.rows[ref] for ref in sorted(refs,key=lambda r:self.rows[r]['event_at'],reverse=True)
+                  if informative_source(self.rows[ref]['cells'])][:max_examples]
         label=None
         if ctx:label=ctx.get('description_ru') or ctx.get('text_ru')
         if not label and adapter=='numeric_delta':

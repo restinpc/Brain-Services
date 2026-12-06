@@ -542,7 +542,8 @@ class Runtime:
                             matched=[catalog.rows[ref] for ref in joint['source_refs'] if ref in catalog.rows]
                             item['joint_examples']=[{**joint,'role':'retrospective_source_intersection_not_training',
                                                      'sources':matched}]
-                            if matched:item['examples']=matched
+                            # Retrospective witnesses remain in joint_examples. They
+                            # must not replace the independently selected source examples.
             except EvidenceError as exc:item['history_status']=str(exc)[:96]
             components.append(item)
         context=await self.market_context(signal,document,provider)

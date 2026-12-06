@@ -44,6 +44,20 @@ def russian_text(value):
     return value.strip()
 
 
+def informative_source(cells):
+    """Reject empty live-update placeholders, never filter by financial topic."""
+    if not any(k in cells for k in ('title','text','body')):
+        return True  # Numeric/calendar records have their own fields.
+    def plain(value):
+        return re.sub(r'\s+', ' ', re.sub(r'<[^>]*>', ' ', str(value or ''))).strip()
+    title=plain(cells.get('title'))
+    body=plain(cells.get('text') or cells.get('body'))
+    placeholder=r"(?:.{0,8}here(?:['’]s|s| is)? the latest|the latest|live updates?|breaking news|read more|последние новости|обновления)[.!…\s]*"
+    meaningful_body=bool(body and not re.fullmatch(placeholder,body,re.I))
+    meaningful_title=bool(title and not re.fullmatch(placeholder,title,re.I))
+    return meaningful_body or meaningful_title
+
+
 @dataclass(frozen=True)
 class Config:
     enabled: bool = False
