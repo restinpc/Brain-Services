@@ -21,7 +21,7 @@ class ProxyIncidentTests(unittest.IsolatedAsyncioTestCase):
         exec(compile(ast.Module(body=[node],type_ignores=[]),'actual-coordinator','exec'),scope)
         coordinator=scope['_RuntimeCoordinator'](102,model_limit=1)
         state=SimpleNamespace(runtime_coordinator=coordinator)
-        run=actual(['_retry_service_admission','_run_model_offloop'],s=state,asyncio=asyncio,_time=time,os=os)['_run_model_offloop']
+        run=actual(['_retry_service_admission','_run_model_offloop'],s=state,asyncio=asyncio,_time=time,os=os,_explanations=SimpleNamespace(config=SimpleNamespace(enabled=False)))['_run_model_offloop']
         calls=[]
         def compute(key):
             calls.append(key);time.sleep(.12);return {'factor':key+.5}
@@ -37,7 +37,7 @@ class ProxyIncidentTests(unittest.IsolatedAsyncioTestCase):
     async def test_direct_owner_does_not_repeat_a_failed_compute(self):
         from unittest.mock import AsyncMock
         coordinator=SimpleNamespace(run_model=AsyncMock(side_effect=RuntimeError('solver failed')))
-        run=actual(['_retry_service_admission','_run_model_offloop'],s=SimpleNamespace(runtime_coordinator=coordinator),asyncio=asyncio,_time=time,os=SimpleNamespace(getenv=lambda k,d=None:d))['_run_model_offloop']
+        run=actual(['_retry_service_admission','_run_model_offloop'],s=SimpleNamespace(runtime_coordinator=coordinator),asyncio=asyncio,_time=time,os=SimpleNamespace(getenv=lambda k,d=None:d),_explanations=SimpleNamespace(config=SimpleNamespace(enabled=False)))['_run_model_offloop']
         with self.assertRaisesRegex(RuntimeError,'solver failed'):await run(lambda:None)
         coordinator.run_model.assert_awaited_once()
 
