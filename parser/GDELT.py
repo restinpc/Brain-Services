@@ -325,6 +325,12 @@ class NewsSink:
         for column in DB_COLUMNS:
             value = row.get(column)
             if column == "raw_payload" and self.payload_column == "feature_inputs":
+                if isinstance(value, dict) and value.get("_encoding_errors"):
+                    # The compact schema cannot retain undecodable source bytes.
+                    # Do not silently drop them or checkpoint an altered input.
+                    raise ValueError("GDELT_INPUT_ENCODING_INVALID record_key="
+                                     + str(row.get("record_key"))[:64]
+                                     + " source_sha256=" + digest(value))
                 # Preserve all consumed fallbacks even for incomplete auxiliary
                 # parsing. Typed fields and feature_parse_errors stay unchanged.
                 value = feature_payload(row["record_type"], value)

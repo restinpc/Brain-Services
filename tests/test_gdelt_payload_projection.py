@@ -78,6 +78,17 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
         self.assertEqual(json.loads(values["feature_parse_errors"]), row["feature_parse_errors"])
         self.assertEqual(values["record_key"], writer.digest(["gdelt", "mention", raw]))
 
+    def test_compact_schema_rejects_undecodable_input_without_losing_source_bytes(self):
+        store = object.__new__(writer.NewsSink)
+        store.payload_column = "feature_inputs"
+        raw = {"_encoding_errors": {"1": "private-original-bytes"}}
+        row = writer.record("gdelt", "event", raw)
+        with self.assertRaisesRegex(ValueError, "GDELT_INPUT_ENCODING_INVALID") as raised:
+            store.row_values(row)
+        self.assertIn(row["record_key"], str(raised.exception))
+        self.assertNotIn("private-original-bytes", str(raised.exception))
+        self.assertEqual(row["raw_payload"], raw)
+
     def test_query_uses_type_specific_projection_instead_of_full_payload(self):
         sql = gdelt.RAW_PAYLOAD_PROJECTION_SQL
         self.assertIn("JSON_OBJECT", sql)
