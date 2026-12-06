@@ -61,3 +61,30 @@ def test_representative_catalog_is_bounded_recent_and_not_the_model_dataset():
     selected[0]['date']='changed'
     assert rows[16]['date']=='2026-01-17T00:00:00Z'
     assert len(rows)==20
+
+
+def test_schema_children_do_not_require_a_nonexistent_trade_outbox():
+    async def run(writer):
+        seen=[]
+        class Conn:
+            async def execute(self, query):
+                sql=str(query);seen.append(sql)
+                if 'FROM brain.brain_trade_history' in sql:
+                    raise EvidenceError('canonical trade history missing')
+                value='YES' if 'IS_NULLABLE' in sql else 0
+                return SimpleNamespace(scalar=lambda:value)
+        class Engine:
+            @asynccontextmanager
+            async def connect(self):yield Conn()
+        r=Runtime.__new__(Runtime)
+        r.state=SimpleNamespace(cache_writer=writer,engine_super=Engine(),engine_brain=Engine())
+        r.core_model_id=None
+        if writer:
+            with pytest.raises(EvidenceError,match='trade history missing'):
+                await r.check_schema()
+        else:
+            await r.check_schema()
+            assert r.local_outbox is False
+            assert not any('FROM brain.brain_trade_history' in q for q in seen)
+    asyncio.run(run(False))
+    asyncio.run(run(True))

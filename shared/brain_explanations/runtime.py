@@ -241,7 +241,11 @@ class Runtime:
             nullable=(await conn.execute(text("SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='brain' AND TABLE_NAME='brain_signal_explanation' AND COLUMN_NAME='trade_history_id'"))).scalar()
             if nullable!='YES':raise EvidenceError('optional Predict trade-link migration is required')
         async with self.state.engine_brain.connect() as conn:
-            await conn.execute(text('SELECT explanation_pending,explanation_port FROM brain.brain_trade_history LIMIT 0'))
+            # Trade history is canonical B1-only; children may submit Predict
+            # evidence without a local trade outbox. Missing B1 history is fatal.
+            self.local_outbox=bool((await conn.execute(text("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='brain' AND TABLE_NAME='brain_trade_history'"))).scalar())
+            if self.local_outbox or self.state.cache_writer:
+                await conn.execute(text('SELECT explanation_pending,explanation_port FROM brain.brain_trade_history LIMIT 0'))
             if self.core_model_id is not None:
                 # Do not advertise a manifest until same-write cache provenance
                 # is supported locally. No DDL or schema repair at startup.
@@ -778,7 +782,8 @@ class Runtime:
                         from .news import KIND
                         self.news_snapshot,_=await self.store.latest(KIND)
                     await self.flush_training();await self.flush_native();await self.flush_linear();await self.flush_receipts()
-                    await self.queue.ingest(int(self.state.PORT),self.config.max_pending)
+                    if self.local_outbox:
+                        await self.queue.ingest(int(self.state.PORT),self.config.max_pending)
                     await asyncio.sleep(10);continue
                 if self.raw.get('market_context',{}).get('brain_llm_news') is True:
                     try:
