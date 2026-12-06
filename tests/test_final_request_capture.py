@@ -2,6 +2,9 @@
 import asyncio
 from types import SimpleNamespace
 import pytest
+import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"shared"))
 from brain_explanations.contracts import Config, EvidenceError
 from brain_explanations.provenance import final_request, final_requested, active, emit
 from brain_explanations.runtime import Runtime

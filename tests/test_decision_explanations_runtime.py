@@ -74,6 +74,22 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             'terms':1,'trace_reconciled':True,
             'components':[{'kind':'input','key':'1','contribution':-2.0,'lineage_status':'verified','features':{'1':'2_1_0'}}]}
 
+    async def test_persistent_final_receipt_survives_memory_eviction(self):
+        from brain_explanations.provenance import final_request
+        runtime=await self.published();raw=self.raw(runtime);request=raw['provider']['request']
+        response={'payLoad':{'2_1_0':1.0}}
+        await runtime.flush_native();await runtime.flush_linear();await runtime.flush_receipts()
+        runtime.receipts.clear()
+        @final_request
+        async def hit(_explain=False):return await runtime.attach_saved(copy.deepcopy(response),request)
+        self.assertNotIn('explanation',await hit())
+        got=await hit(_explain=True)
+        self.assertEqual(raw['provider'],got['explanation'])
+        response['payLoad']['2_1_0']=2.0
+        self.assertNotIn('explanation',await hit(_explain=True))
+        runtime.root='0'*64
+        self.assertNotIn('explanation',await hit(_explain=True))
+
     async def test_complete_saved_pipeline_and_repeat(self):
         runtime=await self.published();raw=self.raw(runtime)
         async with self.engine.begin() as conn:

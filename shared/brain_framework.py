@@ -6998,7 +6998,7 @@ def build_app(model_module) -> FastAPI:
                     payload, date, 1 if day == 1 else 0, type
                 )
                 if _explanations.config.enabled:
-                    _explanations.attach(resp, [pair, day, str(date), type, var, str(param)])
+                    await _explanations.attach_saved(resp, [pair, day, str(date), type, var, str(param)])
                 return resp
 
             if s.dynamic_cache_stale:
@@ -7008,6 +7008,8 @@ def build_app(model_module) -> FastAPI:
                     "cache administration path before serving cached /values."
                 )
             resp = await _cached_snapshot_values(pair, day, date, type, var, param)
+            if _explanations.config.enabled:
+                await _explanations.attach_saved(resp, [pair, day, str(date), type, var, str(param)])
             payload = resp.get("payLoad") or {}
             resp["details"] = _build_narrative(payload, date, 1 if day == 1 else 0, type)
             return resp

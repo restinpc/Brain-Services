@@ -28,6 +28,7 @@ class Runtime:
         self.gate=gate;self.log=log or (lambda *a:None);self.task=None;self.ready=False
         self.catalog=None;self.root=None;self.revision=None;self.receipts=OrderedDict();self.history={}
         self.pending_training=asyncio.Queue(maxsize=self.config.max_pending);self.training_keys={}
+        self.pending_receipts=asyncio.Queue(maxsize=self.config.max_pending)
         self.rate_tokens={}
         self.price_chunks={};self.news_snapshot=None
         self.core_model_id=None
@@ -85,6 +86,8 @@ class Runtime:
                 self.pending_native.put_nowait((identity,events,digest(payload)))
                 self.receipts[key]['native_witness']=artifact
                 if received:self.receipts[key]['native_captured_at']=max(received)
+            if not self.pending_receipts.full():
+                self.pending_receipts.put_nowait(json.loads(canonical(self.receipts[key])))
             self.receipts.move_to_end(key)
             while len(self.receipts)>128:self.receipts.popitem(last=False)
         except Exception:pass
@@ -96,6 +99,33 @@ class Runtime:
             if manifest:response['explanation']=manifest
         except Exception:pass
         return response
+
+    async def attach_saved(self,response,request):
+        """Final cache hits reuse captured receipts; never reconstruct old traces."""
+        self.attach(response,request)
+        from .provenance import final_requested
+        if not final_requested() or not self.ready or 'explanation' in response:return response
+        try:
+            identity=digest([self.root,request,digest(response.get('payLoad') or {})])
+            manifest=await self.store.get(digest(['provider-receipt',identity]))
+            if (manifest and manifest.get('generation')==self.root
+                and manifest.get('parameters_hash')==self.parameters_hash
+                and manifest.get('payload_sha256')==digest(response.get('payLoad') or {})
+                and manifest.get('request')==request):response['explanation']=manifest
+        except Exception:pass
+        return response
+
+    async def flush_receipts(self):
+        while not self.pending_receipts.empty():
+            manifest=self.pending_receipts.get_nowait()
+            try:
+                identity=digest([manifest['generation'],manifest['request'],manifest['payload_sha256']])
+                key=digest(['provider-receipt',identity])
+                # The first completed capture is immutable. A refreshed news
+                # snapshot must not rewrite a cached calculation's provenance.
+                if await self.capture_store.get(key) is None:
+                    await self.capture_store.put('provider-receipt',identity,manifest)
+            finally:self.pending_receipts.task_done()
 
     def install_capture(self,model_module):
         if self.config.enabled:
@@ -669,7 +699,7 @@ class Runtime:
                     if self.raw.get('market_context',{}).get('brain_llm_news') is True:
                         from .news import KIND
                         self.news_snapshot,_=await self.store.latest(KIND)
-                    await self.flush_training();await self.flush_native();await self.flush_linear()
+                    await self.flush_training();await self.flush_native();await self.flush_linear();await self.flush_receipts()
                     await self.queue.ingest(int(self.state.PORT),self.config.max_pending)
                     await asyncio.sleep(10);continue
                 if self.raw.get('market_context',{}).get('brain_llm_news') is True:
@@ -680,7 +710,7 @@ class Runtime:
                 await self.refresh_prices()
                 await self.publish_catalog()
                 await self.flush_training()
-                await self.flush_native();await self.flush_linear()
+                await self.flush_native();await self.flush_linear();await self.flush_receipts()
                 await self.one()
                 self.status['last_error']=None
             except asyncio.CancelledError:raise
