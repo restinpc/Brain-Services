@@ -40,4 +40,38 @@ class Model34HistoryTests(unittest.TestCase):
         self.assertEqual(body['status'],'error')
         self.assertIn('missing history table',body['error'])
 
+
+
+class Model34ContextSchemaTests(unittest.TestCase):
+    def test_preload_reads_canonical_context_columns(self):
+        tree=ast.parse((ROOT/'34'/'server.py').read_text(encoding='utf-8-sig'))
+        fn=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='preload_all_data')
+        row=dict(instrument='EURUSD',rate_change_dir='UP',trend_dir='ABOVE',momentum_dir='UP',vol_zone='HIGH',bb_zone='MID',occurrence_count=7)
+        class Rows:
+            def __init__(self, rows): self.rows=rows
+            def fetchall(self): return self.rows
+            def mappings(self): return self
+            def all(self): return self.rows
+        class DB(Connection):
+            async def execute(self, query, *args):
+                query=str(query)
+                if 'FROM vlad_market_tech_context_idx' in query:
+                    if 'SELECT weight_code' in query: raise RuntimeError('Unknown column weight_code')
+                    return Rows([row])
+                return Rows([])
+        async def service_url(*args): return 'http://fixture'
+        async def ensure(*args): pass
+        from collections import defaultdict
+        from datetime import datetime
+        scope=dict(engine_vlad=DB(),engine_brain=DB(),engine_super=DB(),text=lambda x:x,
+                   SERVICE_ID=34,NODE_NAME='fixture',log=lambda *a,**kw:None,datetime=datetime,
+                   INSTRUMENT_COLUMNS={},load_service_url=service_url,ensure_cache_table=ensure,
+                   GLOBAL_WEIGHT_CODES=[],_MKT_SORTED_DATES=[],GLOBAL_MKT_OBS_DTS=defaultdict(set))
+        for name in ['GLOBAL_MKT_BY_INSTR','GLOBAL_MKT_CONTEXT','GLOBAL_MKT_CTX_HIST','GLOBAL_CTX_INDEX',
+                     'GLOBAL_RATES','GLOBAL_EXTREMUMS','GLOBAL_CANDLE_RANGES','GLOBAL_AVG_RANGE','GLOBAL_LAST_CANDLES','NP_RATES']:
+            scope[name]={}
+        exec(compile(ast.Module(body=[fn],type_ignores=[]),'<actual Model34 preload>','exec'),scope)
+        asyncio.run(scope['preload_all_data']())
+        self.assertEqual(scope['GLOBAL_CTX_INDEX'],{('EURUSD','UP','ABOVE','UP','HIGH','MID'):{'occurrence_count':7}})
+
 if __name__=='__main__': unittest.main()

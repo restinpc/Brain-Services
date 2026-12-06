@@ -289,26 +289,14 @@ async def preload_all_data():
 
             # Индекс контекстов
             res = await conn.execute(text("""
-                SELECT weight_code, occurrence_count FROM vlad_market_tech_context_idx
+                SELECT instrument, rate_change_dir, trend_dir, momentum_dir,
+                       vol_zone, bb_zone, occurrence_count
+                FROM vlad_market_tech_context_idx
             """))
             for r in res.mappings().all():
-                weight_code = r["weight_code"]
-                parts = weight_code.split("_")
-                if len(parts) >= 6:
-                    try:
-                        instr_id = int(parts[0])
-                        instr_name = {v: k for k, v in INSTRUMENT_MAP.items()}.get(instr_id, "UNKNOWN")
-                        rcd = {v: k for k, v in RATE_CHANGE_MAP.items()}.get(int(parts[1]), "UNKNOWN")
-                        td = {v: k for k, v in TREND_MAP.items()}.get(int(parts[2]), "UNKNOWN")
-                        md = {v: k for k, v in MOMENTUM_MAP.items()}.get(int(parts[3]), "UNKNOWN")
-                        vol = {v: k for k, v in VOL_MAP.items()}.get(int(parts[4]), "UNKNOWN")
-                        bb = {v: k for k, v in BB_MAP.items()}.get(int(parts[5]), "UNKNOWN")
-                        ctx_key = (instr_name, rcd, td, md, vol, bb)
-                        GLOBAL_CTX_INDEX[ctx_key] = {
-                            "occurrence_count": int(r["occurrence_count"])
-                        }
-                    except (ValueError, IndexError):
-                        pass
+                ctx_key = (r["instrument"], r["rate_change_dir"], r["trend_dir"],
+                           r["momentum_dir"], r["vol_zone"], r["bb_zone"])
+                GLOBAL_CTX_INDEX[ctx_key] = {"occurrence_count": int(r["occurrence_count"])}
         log(f"  Market weights: {len(GLOBAL_WEIGHT_CODES)}, contexts: {len(GLOBAL_CTX_INDEX)}",
             NODE_NAME)
     except Exception as e:
