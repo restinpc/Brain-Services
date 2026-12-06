@@ -52,6 +52,7 @@ def main():
     p.add_argument('--upstream')
     p.add_argument('--socket')
     p.add_argument('--datadir')
+    p.add_argument('--table',default='incident_values102')
     a=p.parse_args();a.directory.mkdir(parents=True,exist_ok=True)
     os.environ['TZ']='UTC';time.tzset()
     if a.role=='reference':
@@ -81,6 +82,8 @@ def main():
         if not a.socket or not a.datadir or not a.socket.startswith('/tmp/')or not a.datadir.startswith('/tmp/'):
             raise RuntimeError('Explicit isolated socket/datadir required')
         import cache_helper as ch
+        import re
+        if not re.fullmatch(r'incident_values102(?:_[a-z0-9]+)?',a.table):raise ValueError('Isolated fixture table required')
         from sqlalchemy import event,text
         from sqlalchemy.ext.asyncio import create_async_engine
         from sqlalchemy.engine import URL
@@ -101,14 +104,14 @@ def main():
         async def cached_snapshot(pair,day,date,calc_type,calc_var,param):
             return await ch.cached_values(engine,state.service_url,pair,day,date,
                 dict(type=calc_type,var=calc_var,param=param,__dataset_snapshot='incident-fixture-source-v1'),
-                lambda:call_model(pair,day,date,calc_type,calc_var,param),table_name='incident_values102')
+                lambda:call_model(pair,day,date,calc_type,calc_var,param),table_name=a.table)
         scope.update(_call_model=call_model,_cached_snapshot_values=cached_snapshot)
         async def startup():
             async with engine.connect() as conn:
                 r=(await conn.execute(text('SELECT @@datadir d,@@socket s,@@port p,@@skip_networking n,@@version v'))).mappings().one()
                 assert r['d']==a.datadir and r['s']==a.socket and r['p']==0 and r['n']==1 and r['v'].startswith('8.4.')
-            await ch.ensure_cache_table(engine,'incident_values102')
-            async with engine.connect() as conn:assert(await conn.execute(text('SELECT COUNT(*) FROM incident_values102'))).scalar()==0,'Cold fixture must start empty'
+            await ch.ensure_cache_table(engine,a.table)
+            async with engine.connect() as conn:assert(await conn.execute(text('SELECT COUNT(*) FROM '+a.table))).scalar()==0,'Cold fixture must start empty'
     else:
         async def startup():
             if not a.upstream:raise ValueError('Proxy requires explicit fixture owner URL')

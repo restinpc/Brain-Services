@@ -13,8 +13,9 @@ from unittest.mock import patch
 
 # Linux-only service locking is not reached by this unit; keep the test runnable
 # on Windows while replacing that import boundary, never production code.
-sys.modules.setdefault("fcntl", types.SimpleNamespace(flock=lambda *a, **k: None,
-    LOCK_EX=1, LOCK_NB=2, LOCK_UN=8))
+if sys.platform=='win32':
+    sys.modules.setdefault("fcntl", types.SimpleNamespace(flock=lambda *a, **k: None,
+        LOCK_EX=1, LOCK_NB=2, LOCK_UN=8))
 sys.modules.setdefault("dotenv", types.SimpleNamespace(load_dotenv=lambda *a, **k: None))
 sys.modules.setdefault("requests", types.SimpleNamespace(post=lambda *a, **k: None))
 
