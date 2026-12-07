@@ -1068,26 +1068,6 @@ _FILL_EXECUTOR = _cf.ThreadPoolExecutor(
     thread_name_prefix="fill_worker",
 )
 
-# Dedicated single-worker executor for synchronous batch_model().
-# Keeps batch_model off the FastAPI asyncio event loop while preserving
-# the previous effective one-at-a-time execution order.
-_BATCH_MODEL_EXECUTOR = _cf.ThreadPoolExecutor(
-    max_workers=1,
-    thread_name_prefix="batch_model",
-)
-
-
-async def _run_batch_model_offloop(fn, **kwargs):
-    loop = asyncio.get_running_loop()
-    from contextvars import copy_context
-    context = copy_context()
-    return await loop.run_in_executor(
-        _BATCH_MODEL_EXECUTOR,
-        lambda: context.run(fn, **kwargs),
-    )
-
-
-
 class _AsyncRWGate:
     """Writer-preferring asyncio RW gate for shared framework state.
 
@@ -1263,6 +1243,7 @@ class _RuntimeCoordinator:
             thread_name_prefix=f"proxy_{self.service_id}",
         )
         self.model_sem = asyncio.Semaphore(self.model_limit)
+        self._model_slot_owners = set()
         self.model_admission_sem = asyncio.Semaphore(self.model_admission_limit)
         self.proxy_sem = asyncio.Semaphore(self.proxy_limit)
         self.model_active = 0
@@ -1283,17 +1264,7 @@ class _RuntimeCoordinator:
             acquired = True
             setattr(self, waiting_attr, max(0, getattr(self, waiting_attr) - 1))
             setattr(self, active_attr, getattr(self, active_attr) + 1)
-            loop = asyncio.get_running_loop()
-            fut = loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
-            try:
-                return await asyncio.shield(fut)
-            except asyncio.CancelledError:
-                # The worker thread cannot be cancelled safely. Keep the slot and
-                # state accounting until it really finishes, then propagate cancel.
-                try:
-                    await asyncio.shield(fut)
-                finally:
-                    raise
+            return await self._run_worker(executor, fn, *args, **kwargs)
         finally:
             if acquired:
                 setattr(self, active_attr, max(0, getattr(self, active_attr) - 1))
@@ -1301,10 +1272,30 @@ class _RuntimeCoordinator:
             else:
                 setattr(self, waiting_attr, max(0, getattr(self, waiting_attr) - 1))
 
-    async def run_model(self, fn, *args, **kwargs):
-        # Bound accepted work before it reaches the executor. Local Brain PHP
-        # callers use the same advertised capacity and therefore normally never
-        # hit this rejection path; it protects direct/remote callers as well.
+    async def _run_worker(self, executor, fn, *args, **kwargs):
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            # Cancellation cannot stop a running native thread. Even repeated
+            # cancellation must not release its slot or pinned snapshot early.
+            while not fut.done():
+                try:
+                    await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not fut.cancelled():
+                fut.exception()  # retrieve any worker failure before propagating cancel
+            raise
+
+    async def acquire_model_slot(self):
+        """Reserve capacity before acquiring a snapshot; reenter in the same task."""
+        task = asyncio.current_task()
+        if task in self._model_slot_owners:
+            return False
         if self.model_admission_sem.locked():
             self.model_rejected += 1
             raise RuntimeError(
@@ -1313,12 +1304,31 @@ class _RuntimeCoordinator:
                 f"limit={self.model_limit} queue={self.model_queue_limit}"
             )
         await self.model_admission_sem.acquire()
+        self.model_waiting += 1
         try:
-            return await self._run_bounded(
-                self.model_sem, self.model_executor, "model", fn, *args, **kwargs
-            )
-        finally:
+            await self.model_sem.acquire()
+        except BaseException:
             self.model_admission_sem.release()
+            raise
+        finally:
+            self.model_waiting -= 1
+        self._model_slot_owners.add(task)
+        self.model_active += 1
+        return True
+
+    def release_model_slot(self, acquired):
+        if acquired:
+            self._model_slot_owners.remove(asyncio.current_task())
+            self.model_active -= 1
+            self.model_sem.release()
+            self.model_admission_sem.release()
+
+    async def run_model(self, fn, *args, **kwargs):
+        acquired = await self.acquire_model_slot()
+        try:
+            return await self._run_worker(self.model_executor, fn, *args, **kwargs)
+        finally:
+            self.release_model_slot(acquired)
 
     async def run_proxy(self, fn, *args, **kwargs):
         return await self._run_bounded(
@@ -2752,7 +2762,7 @@ async def _proxy_values_to_brain1(
     # its deadline comfortably below the PHP -> service request deadline so the
     # service has time to serialize a useful JSON error instead of the caller
     # receiving "0 bytes received" at the exact same deadline.
-    read_timeout = max(1.0, float(os.getenv("CACHE_UPSTREAM_TIMEOUT", "480")))
+    read_timeout = max(1.0, float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "480"))))
     url = f"{s.cache_upstream_url.rstrip('/')}/values"
     params = {
         "pair": pair, "day": day, "date": date,
@@ -3617,6 +3627,8 @@ def build_app(model_module) -> FastAPI:
     s.RATES_TABLE = _get("rates", "table", "RATES_TABLE", "RATES_TABLE", "brain_rates_eur_usd")
 
     # ── Кеш ───────────────────────────────────────────────────────────────────
+    s.CACHE_UPSTREAM_TIMEOUT = max(1.0, float(_get(
+        "cache", "upstream_timeout", "CACHE_UPSTREAM_TIMEOUT", "CACHE_UPSTREAM_TIMEOUT", 480)))
     s.CACHE_DATE_FROM  =      _get("cache", "date_from",        "CACHE_DATE_FROM",  "", "2025-01-15")
     s.CACHE_FRESH_LAG_DAYS = max(0, int(_get("cache", "fresh_lag_days", "CACHE_FRESH_LAG_DAYS", "", 14)))
     s.CACHE_LEGACY_COMPATIBLE = _config_bool(
@@ -3836,7 +3848,7 @@ def build_app(model_module) -> FastAPI:
         coordinator = s.runtime_coordinator
         if coordinator is None:
             raise RuntimeError("runtime coordinator is not initialized")
-        deadline = _time.monotonic() + max(1.0, float(os.getenv("CACHE_UPSTREAM_TIMEOUT", "480")))
+        deadline = _time.monotonic() + max(1.0, float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "480"))))
         operation = lambda: coordinator.run_model(fn, *args, **kwargs)
         if _explanations.config.enabled:
             from contextvars import copy_context
@@ -3845,8 +3857,29 @@ def build_app(model_module) -> FastAPI:
             operation = lambda: coordinator.run_model(context.run, partial(fn, *args, **kwargs))
         return await _retry_service_admission(operation, deadline)
 
+    async def _run_batch_model_offloop(fn, **kwargs):
+        # Batch and ordinary model calls share the existing compute capacity.
+        from contextvars import copy_context
+        from functools import partial
+        return await _run_model_offloop(copy_context().run, partial(fn, **kwargs))
+
+    @asynccontextmanager
+    async def _model_read_slot():
+        # Admission precedes the read lease. Retry only before accepting work;
+        # nested model/provider calls reuse the reservation of this asyncio task.
+        coordinator = s.runtime_coordinator
+        if coordinator is None:
+            raise RuntimeError("runtime coordinator is not initialized")
+        deadline = _time.monotonic() + max(1.0, float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "480"))))
+        acquired = await _retry_service_admission(coordinator.acquire_model_slot, deadline)
+        try:
+            async with _model_state_gate.read():
+                yield
+        finally:
+            coordinator.release_model_slot(acquired)
+
     async def _run_model_guarded(fn, *args, **kwargs):
-        async with _model_state_gate.read():
+        async with _model_read_slot():
             return await _run_model_offloop(fn, *args, **kwargs)
 
     async def _run_live_singleflight(key: tuple, factory):
@@ -3913,7 +3946,7 @@ def build_app(model_module) -> FastAPI:
             target_date = _parse_date(date_str)
             if target_date is not None:
                 await _refresh_rates(_rates_table(pair, day), s)
-        async with _model_state_gate.read():
+        async with _model_read_slot():
             return await _call_raw_model_impl(
                 pair, day, date_str, calc_type=calc_type, calc_var=calc_var,
                 param=param, _skip_refresh=True,
@@ -4034,60 +4067,70 @@ def build_app(model_module) -> FastAPI:
             return r or {}
 
         # ── ML-РЕЖИМ ─────────────────────────────────────────────────────────
+        # Prewarm lazily, inside ReverseStore's existing cold-sequence lock.
+        # Eager prewarm before maybe_retrain can enqueue the same batch for
+        # every concurrent request even when its sequence will be a ready hit.
+        prewarm_attempted = False
+
+        async def _prewarm_provider():
+            if s.batch_model_fn is not None:
+                try:
+                    _provider_rates = np_r or s.np_simple_rates
+                    _provider_forward = calc_type in (1, 3, 4)
+                    _provider_seq = (
+                        rl.collect_extremums_forward(
+                            _provider_rates, target_date,
+                            limit=s.ML_EXTREMUM_LIMIT, extremum_interval=calc_var,
+                        )
+                        if _provider_forward else
+                        rl.collect_extremums_back(
+                            _provider_rates, target_date,
+                            limit=s.ML_EXTREMUM_LIMIT, extremum_interval=calc_var,
+                        )
+                    )
+                    _provider_model_tag = f"{pair}_{day}_{calc_type}_{calc_var}_{param}"
+                    _provider_seq_tuple = tuple(
+                        (int(ext_dt.timestamp()), sign)
+                        for ext_dt, sign in _provider_seq
+                    )
+                    # maybe_retrain skips active_codes_at entirely when its complete
+                    # sequence cache is already present; avoid prewarming that hit.
+                    if (
+                        _provider_seq
+                        and rl._seq_codes_cache.get(
+                            (_provider_model_tag, _provider_seq_tuple)
+                        ) is None
+                    ):
+                        await _prewarm_ml_active_cache(
+                            pair, day, [(calc_type, calc_var, param)],
+                            _state=s,
+                            exact_ext_dates=[ext_dt for ext_dt, _ in _provider_seq],
+                            request_context=True,
+                        )
+                except Exception as _prewarm_exc:
+                    # Provider fallback below remains authoritative on any batch error.
+                    log(f"   ML batch prewarm {target_date}: {_prewarm_exc}",
+                        s.NODE_NAME, level="warning")
+
         async def _active_codes_at(ext_dt: datetime) -> list[str]:
+            nonlocal prewarm_attempted
             ts  = int(ext_dt.timestamp())
             key = (pair, day, ts, calc_type, calc_var, param)
             cached = s._ml_active_cache.get(key)
             if cached is not None:
                 return cached
+            if not prewarm_attempted:
+                prewarm_attempted = True
+                await _prewarm_provider()
+                cached = s._ml_active_cache.get(key)
+                if cached is not None:
+                    return cached
             # A failed provider is not a successful empty universe.
             # Memoize only successfully computed codes, including legitimate [].
             model_result = await _run_model_offloop(_model_at, ext_dt)
             codes = list(model_result.keys())
             s._ml_active_cache[key] = codes
             return codes
-
-        # Reuse the existing batch_model/prewarm path for precisely the
-        # ordered provider dates ReverseStore will request below. The batch
-        # model computes the same all-slot cube, so adjacent slot calls reuse it.
-        if s.batch_model_fn is not None:
-            try:
-                _provider_rates = np_r or s.np_simple_rates
-                _provider_forward = calc_type in (1, 3, 4)
-                _provider_seq = (
-                    rl.collect_extremums_forward(
-                        _provider_rates, target_date,
-                        limit=s.ML_EXTREMUM_LIMIT, extremum_interval=calc_var,
-                    )
-                    if _provider_forward else
-                    rl.collect_extremums_back(
-                        _provider_rates, target_date,
-                        limit=s.ML_EXTREMUM_LIMIT, extremum_interval=calc_var,
-                    )
-                )
-                _provider_model_tag = f"{pair}_{day}_{calc_type}_{calc_var}_{param}"
-                _provider_seq_tuple = tuple(
-                    (int(ext_dt.timestamp()), sign)
-                    for ext_dt, sign in _provider_seq
-                )
-                # maybe_retrain skips active_codes_at entirely when its complete
-                # sequence cache is already present; avoid prewarming that hit.
-                if (
-                    _provider_seq
-                    and rl._seq_codes_cache.get(
-                        (_provider_model_tag, _provider_seq_tuple)
-                    ) is None
-                ):
-                    await _prewarm_ml_active_cache(
-                        pair, day, [(calc_type, calc_var, param)],
-                        _state=s,
-                        exact_ext_dates=[ext_dt for ext_dt, _ in _provider_seq],
-                        request_context=True,
-                    )
-            except Exception as _prewarm_exc:
-                # Provider fallback below remains authoritative on any batch error.
-                log(f"   ML batch prewarm {target_date}: {_prewarm_exc}",
-                    s.NODE_NAME, level="warning")
 
         params_hash = _params_hash({
             "type": calc_type, "var": calc_var, "param": param,
@@ -4125,7 +4168,7 @@ def build_app(model_module) -> FastAPI:
             target_date = _parse_date(date_str)
             if target_date is not None:
                 await _refresh_rates(_rates_table(pair, day), s)
-        async with _model_state_gate.read():
+        async with _model_read_slot():
             current_revision = (
                 _calculate_snapshot_cache_revision(s, asof=_snapshot_asof)
                 if _snapshot_asof is not None and s.DATASET_SNAPSHOT_IDENTITY == 'causal_prefix'
@@ -6752,7 +6795,6 @@ def build_app(model_module) -> FastAPI:
         _remove_capacity_file()
         if s.runtime_coordinator is not None:
             s.runtime_coordinator.shutdown()
-        _BATCH_MODEL_EXECUTOR.shutdown(wait=False, cancel_futures=True)
         for eng in (s.engine_vlad, s.engine_brain, s.engine_super, s.engine_cache):
             try:
                 await eng.dispose()
@@ -6811,6 +6853,7 @@ def build_app(model_module) -> FastAPI:
                 "cache_storage":      "SUPER_*",
                 "cache_table":        s.cache_table,
                 "cache_upstream":     s.cache_upstream_url if not s.compute_worker else None,
+                "cache_upstream_timeout": s.CACHE_UPSTREAM_TIMEOUT,
                 "last_reload":        s.last_reload.isoformat() if s.last_reload else None,
                 "last_rebuild":       s.last_rebuild.isoformat() if s.last_rebuild else None,
                 "dynamic_dataset":      dict(s.dynamic_status),
@@ -7001,7 +7044,7 @@ def build_app(model_module) -> FastAPI:
             target_date = _parse_date(date)
             if target_date is not None:
                 await _refresh_rates(_rates_table(pair, day), s)
-            async with _model_state_gate.read():
+            async with _model_read_slot():
                 if s.dynamic_cache_stale:
                     raise RuntimeError('HISTORICAL_CACHE_STALE: invalidate historical cache before serving /values')
                 async def compute():

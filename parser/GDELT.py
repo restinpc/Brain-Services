@@ -76,6 +76,16 @@ def feature_payload(kind, raw):
     return {key: raw[key] for key in FEATURE_PAYLOAD_FIELDS[kind] if key in raw}
 
 
+def storage_inputs(row):
+    """One compact-input policy for database writes and explicit JSONL export."""
+    raw = row.get("raw_payload")
+    if isinstance(raw, dict) and raw.get("_encoding_errors"):
+        raise ValueError("GDELT_INPUT_ENCODING_INVALID record_key="
+                         + str(row.get("record_key"))[:64]
+                         + " source_sha256=" + digest(raw))
+    return feature_payload(row["record_type"], raw)
+
+
 def without_materialized_gkg_fields(payload, row):
     """Remove only fallbacks already covered by the typed reader inputs.
 
@@ -280,7 +290,7 @@ class NewsSink:
                 INDEX idx_published (published_at), INDEX idx_observed (observed_at),
                 INDEX idx_event (event_id(128)), INDEX idx_story (story_id(128)),
                 INDEX idx_publication (publication_id(128))
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMPRESSION='lz4'""")
             self.ensure_extended_columns(cur)
             cur.execute(f"""CREATE TABLE IF NOT EXISTS `{self.state}` (
                 unit_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
@@ -324,23 +334,20 @@ class NewsSink:
         values = []
         for column in DB_COLUMNS:
             value = row.get(column)
-            if column == "raw_payload" and self.payload_column == "feature_inputs":
-                if isinstance(value, dict) and value.get("_encoding_errors"):
-                    # The compact schema cannot retain undecodable source bytes.
-                    # Do not silently drop them or checkpoint an altered input.
-                    raise ValueError("GDELT_INPUT_ENCODING_INVALID record_key="
-                                     + str(row.get("record_key"))[:64]
-                                     + " source_sha256=" + digest(value))
-                # Preserve all consumed fallbacks even for incomplete auxiliary
-                # parsing. Typed fields and feature_parse_errors stay unchanged.
-                value = feature_payload(row["record_type"], value)
+            if column == "raw_payload":
+                # The legacy column name can remain during an online physical
+                # swap, so already loaded readers keep their SQL contract.
+                # Storage policy must not depend on that physical column name.
+                # Typed fields and feature_parse_errors stay unchanged.
+                value = storage_inputs(row)
             values.append(json_text(value) if column in JSON_COLUMNS and value is not None else value)
         return tuple(values)
 
     def save_rows(self, rows):
         if self.out:
             for row in rows:
-                self.out.write(json_text(dict(row, loaded_at=utc_now())) + "\n")
+                self.out.write(json_text(dict(row, raw_payload=storage_inputs(row),
+                                              loaded_at=utc_now())) + "\n")
             self.out.flush()
             return
         if getattr(getattr(self, "args", None), "recent_hours", 0):

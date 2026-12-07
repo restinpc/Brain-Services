@@ -1603,7 +1603,10 @@ def batch_model(
         # This cache belongs only to this batch's pinned dataset/rates snapshot.
         # Extending original row-order sums keeps every FP64 operation unchanged.
         prefixes = {}
-        for dt in dates:
+        # ReverseStore may request newest-first providers. Reuse the existing
+        # monotone prefix internally; the public mapping retains caller order.
+        compute_dates = sorted(dates) if all(dt.tzinfo is None for dt in dates) else dates
+        for dt in compute_dates:
             for slot, value in _compute_all_slots_for_date(dataset, dt, di, prefixes).items():
                 cube[slot][dt] = value
         return cube
