@@ -5,6 +5,7 @@ import os
 import time
 import urllib.request
 import urllib.error
+from urllib.parse import urlparse
 from .contracts import EvidenceError, canonical
 from .transport import GenerationFailed
 
@@ -51,7 +52,13 @@ class OpenRouter:
         audit={'request':body,'request_cost_ceiling_usd':ceiling,'version':request['version']}
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self,*args,**kwargs):return None
-        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        # Use the explicitly configured Brain egress; never inherit unrelated proxies.
+        proxy=os.environ.get('OPENROUTER_HTTPS_PROXY','').strip()
+        if proxy:
+            parsed=urlparse(proxy)
+            if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment:
+                raise EvidenceError('invalid OpenRouter proxy origin')
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({'https':proxy} if proxy else {}),NoRedirect())
         req=urllib.request.Request('https://openrouter.ai/api/v1/chat/completions',
              data=canonical(body),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
         start=time.perf_counter()

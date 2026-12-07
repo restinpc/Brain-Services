@@ -121,3 +121,32 @@ def test_declared_rate_units_hidden_source_fields_and_news_points():
     assert d['additional_news'][0]['ratings']['model']['eur']=='-6 баллов'
     assert d['additional_news'][0]['assessment']['edges']['model']=='-14 баллов'
     assert e==before
+
+
+@pytest.mark.parametrize('proxy', ['', 'http://10.10.11.1:3128'])
+def test_explicit_openrouter_proxy_preserves_request_and_privacy(monkeypatch,proxy):
+    monkeypatch.setenv('OPENROUTER_API_KEY','unit-test-key')
+    monkeypatch.setenv('OPENROUTER_HTTPS_PROXY',proxy)
+    monkeypatch.setenv('HTTPS_PROXY','http://unrelated.invalid:9999')
+    handlers=[];requests=[]
+    class Endpoint:
+        def open(self,request,timeout):
+            requests.append(request)
+            return io.BytesIO(json.dumps({'choices':[{'finish_reason':'stop','message':{'content':'{"comment":"A grounded comment"}'}}]}).encode())
+    def opener(*args):
+        handlers.extend(args);return Endpoint()
+    monkeypatch.setattr('urllib.request.build_opener',opener)
+    answer,receipt=OpenRouter().generate({'version':'unit','system':'s','input':{}})
+    assert handlers[0].proxies==({'https':proxy} if proxy else {})
+    body=json.loads(requests[0].data)
+    assert body['provider']['zdr'] is True and body['provider']['data_collection']=='deny'
+    assert len(requests)==1 and 'unrelated.invalid' not in json.dumps(receipt)
+    assert proxy not in json.dumps(receipt) if proxy else True
+
+
+def test_invalid_proxy_does_not_send_or_expose_credentials(monkeypatch):
+    monkeypatch.setenv('OPENROUTER_API_KEY','unit-test-key')
+    monkeypatch.setenv('OPENROUTER_HTTPS_PROXY','http://secret:password@example.invalid:3128')
+    monkeypatch.setattr('urllib.request.build_opener',lambda *a:pytest.fail('must not send'))
+    with pytest.raises(EvidenceError,match='invalid OpenRouter proxy origin'):
+        OpenRouter().generate({'version':'unit','system':'s','input':{}})
