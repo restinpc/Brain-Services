@@ -54,3 +54,13 @@ def test_semantics_only_read_selected_dataset_groups_without_a_live_catalog():
     assert not result['components'][0]['history']
     assert any('LIMIT 3' in s for s in calls)
     assert not any('GROUP BY' in s for s in calls)
+
+
+def test_direct_cli_entrypoint_does_not_shadow_stdlib_queue():
+    import os,subprocess,sys,tempfile
+    from pathlib import Path
+    script=Path(__file__).resolve().parents[1]/'shared/brain_explanations/published.py'
+    with tempfile.TemporaryDirectory() as folder:
+        command="import runpy;runpy.run_path("+repr(str(script))+",run_name='entrypoint_import_test')"
+        result=subprocess.run([sys.executable,'-c',command],cwd=folder,capture_output=True,text=True)
+    assert result.returncode==0,result.stderr

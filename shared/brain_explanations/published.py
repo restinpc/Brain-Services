@@ -10,7 +10,10 @@ import sys
 from types import SimpleNamespace
 
 if __package__ in (None, ''):
-    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    # Direct CLI launch must not shadow stdlib queue with our queue.py.
+    here=Path(__file__).resolve().parent
+    sys.path=[p for p in sys.path if Path(p or '.').resolve()!=here]
+    sys.path.insert(0,str(here.parent))
     __package__='brain_explanations'
 
 from .contracts import digest, utc, select_components, EvidenceError
