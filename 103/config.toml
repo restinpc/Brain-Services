@@ -1,0 +1,46 @@
+# Service configuration for sasha_fred_vixcls model.
+
+[service]
+id = 103
+port = 8967
+name = "brain-sasha_fred_vixcls-s103"
+text = "VIX context model"
+
+[rates]
+table = "brain_rates_eur_usd"
+
+[cache]
+date_from = "2025-01-01"
+var_range = [0, 1, 2, 3]
+types_range = [0, 1, 2]
+shift_window = 30
+rebuild_interval = 7200
+
+[dataset]
+parser_table = "sasha_fred_vixcls"
+enriched_table = "sasha_fred_vixcls_enriched"
+index_fields = ["event_type"]
+date_field = "available_at"
+engine = "vlad"
+query = """
+SELECT id, date_iso, date_dt, available_at AS date, available_at AS event_time, available_at, value,
+       pct_change AS raw_pct_change, relative_pct_change AS pct_change,
+       level_percentile, event_type
+FROM sasha_fred_vixcls_enriched
+WHERE available_at IS NOT NULL
+ORDER BY available_at
+"""
+
+[model]
+history_window = 252
+min_history = 30
+
+[ctx]
+key_columns = ["id"]
+
+[ml]
+enabled = false
+target_precision = 0.95
+max_iter = 20
+step = 0.10
+extremum_limit = 50
