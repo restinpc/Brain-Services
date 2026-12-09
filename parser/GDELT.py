@@ -1,6 +1,6 @@
 """GDELT 2.0 Events/Mentions/GKG → MySQL, архив с 2015-02-19.
 
-python parsers/GDELT.py sasha_gdelt_news --start 2019-01-01 --end 2019-01-02
+python parser/GDELT.py sasha_gdelt_news --start 2019-01-01 --end 2019-01-02
 Даты отбора — время архивного 15-минутного пакета, а не публикации.
 Самостоятельный файл: служебный код и схема БД включены в этот скрипт.
 Зависимости: pip install requests python-dotenv mysql-connector-python
@@ -22,7 +22,8 @@ import sys
 import tempfile
 import time
 import zipfile
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -84,8 +85,8 @@ def argument_parser(description):
                                ("user", "DB_USER", None), ("password", "DB_PASSWORD", None),
                                ("database", "DB_NAME", None)]:
         parser.add_argument(name, nargs="?", default=os.getenv(env, default))
-    parser.add_argument("--start", default="2019-01-01", help="UTC, включительно; по умолчанию 2019-01-01")
-    parser.add_argument("--end", default=utc_now().date().isoformat(), help="UTC, исключительно; по умолчанию начало сегодня")
+    parser.add_argument("--start", help="UTC, включительно; для истории по умолчанию 2019-01-01")
+    parser.add_argument("--end", help="UTC, исключительно; для истории по умолчанию начало сегодня")
     parser.add_argument("--batch-size", type=int, default=500)
     parser.add_argument("--max-units", type=int, default=0, help="Максимум новых файлов/интервалов; 0 = все")
     parser.add_argument("--jsonl", type=Path, help="Писать JSONL вместо MySQL (без checkpoint, режим append)")
@@ -97,8 +98,8 @@ def validate_args(args):
     # Оставляем место для суффикса _state (MySQL: максимум 64 символа).
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,57}", args.table_name):
         raise ValueError("Имя таблицы: 1–58 латинских букв, цифр или _, первая не цифра")
-    args.start = timestamp(args.start)
-    args.end = timestamp(args.end)
+    args.start = timestamp(args.start if args.start is not None else "2019-01-01")
+    args.end = timestamp(args.end if args.end is not None else utc_now().date().isoformat())
     if args.start >= args.end:
         raise ValueError("--start должен быть меньше --end")
     if args.batch_size < 1 or args.max_units < 0:
@@ -153,12 +154,32 @@ EXTENDED_COLUMNS = {
 }
 GDELT_SOURCE_LOCK = "brain:sasha_gdelt_news:model100-snapshot-v1"
 GDELT_SOURCE_LOCK_TIMEOUT_SECONDS = 300
+RECENT_MAX_EXECUTION_TIME_MS = 1000
+RECENT_BUDGET_SECONDS = 600
+DEFAULT_RECENT_HOURS = 2
+DEFAULT_STREAMS = "export,mentions,gkg"
 
 DB_COLUMNS = ("record_key", "provider", "record_type", "publication_id", "event_id", "story_id",
            "headline", "full_text", "source", "source_url", "published_at", "observed_at",
            "updated_at", "event_date", "date_iso", "entities", "themes", "relationships", "raw_payload",
            *EXTENDED_COLUMNS)
 JSON_COLUMNS = {"entities", "themes", "relationships", "raw_payload", *GKG_FEATURE_COLUMNS}
+
+
+def db_phase_error(phase, started, exc):
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    errno = getattr(exc, "errno", None)
+    return RuntimeError(f"GDELT_DB_PHASE={phase} elapsed_ms={elapsed_ms} "
+                        f"cause={type(exc).__name__} mysql_errno={errno}")
+
+
+def recent_budget_remaining(args):
+    if getattr(args, "recent_deadline", None) is None:
+        return GDELT_SOURCE_LOCK_TIMEOUT_SECONDS
+    remaining = args.recent_deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("GDELT recent stage budget exceeded; partial state retained")
+    return remaining
 
 
 class NewsSink:
@@ -173,6 +194,7 @@ class NewsSink:
         self.out = None
         self.table = args.table_name
         self.state = self.table + "_state"
+        self.active = True
 
     def __enter__(self):
         if self.args.jsonl:
@@ -187,7 +209,12 @@ class NewsSink:
                 charset="utf8mb4", time_zone="+00:00", use_pure=True, autocommit=False,
                 connection_timeout=20)
             try:
-                self.ensure_table()
+                if getattr(self.args, "recent_hours", 0):
+                    self.active = self.acquire_recent_lock()
+                    if self.active:
+                        configure_recent_session(self.conn)
+                if self.active:
+                    self.ensure_table()
             except BaseException:
                 self.conn.close()
                 raise
@@ -198,6 +225,17 @@ class NewsSink:
             self.conn.close()
         if self.out:
             self.out.close()
+
+    def acquire_recent_lock(self):
+        identity = digest([self.args.database.casefold(), self.table.casefold()])
+        lock = f"brain:gdelt:recent:{identity[:44]}"
+        # Hold the lock on this connection until the run exits.
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(%s, 0)", (lock,))
+            result, = cur.fetchone()
+        if result is None:
+            raise RuntimeError("GDELT: MySQL не смог установить блокировку свежей выгрузки")
+        return result == 1
 
     def ensure_table(self):
         with self.conn.cursor() as cur:
@@ -253,6 +291,7 @@ class NewsSink:
             return cur.fetchone() is not None
 
     def save_rows(self, rows):
+        remaining = recent_budget_remaining(self.args)
         if self.out:
             for row in rows:
                 self.out.write(json_text(dict(row, loaded_at=utc_now())) + "\n")
@@ -267,17 +306,43 @@ class NewsSink:
                         else row.get(c) for c in DB_COLUMNS)
                   for row in rows]
         acquired = False
+        lock_started = time.monotonic()
         with self.conn.cursor() as cur:
-            cur.execute("SELECT GET_LOCK(%s, %s)",
-                        (GDELT_SOURCE_LOCK, GDELT_SOURCE_LOCK_TIMEOUT_SECONDS))
-            result = cur.fetchone()
+            try:
+                if getattr(getattr(self, "args", None), "recent_hours", 0):
+                    # Preserve the 1s guard for normal SELECTs. The advisory
+                    # lock's existing bounded wait governs only GET_LOCK.
+                    cur.execute("SET SESSION MAX_EXECUTION_TIME=0")
+                    try:
+                        cur.execute("SELECT GET_LOCK(%s, %s)",
+                                    (GDELT_SOURCE_LOCK, min(GDELT_SOURCE_LOCK_TIMEOUT_SECONDS, int(remaining))))
+                        result = cur.fetchone()
+                    finally:
+                        try:
+                            cur.execute(f"SET SESSION MAX_EXECUTION_TIME={RECENT_MAX_EXECUTION_TIME_MS}")
+                        except Exception:
+                            # Closing the connection also releases a GET_LOCK if
+                            # the reset failed after the lock had been acquired.
+                            self.conn.close()
+                            self.conn = None
+                            raise
+                else:
+                    cur.execute("SELECT GET_LOCK(%s, %s)",
+                                (GDELT_SOURCE_LOCK, GDELT_SOURCE_LOCK_TIMEOUT_SECONDS))
+                    result = cur.fetchone()
+            except Exception as exc:
+                raise db_phase_error("lock_acquire", lock_started, exc) from exc
             acquired = bool(result and result[0] == 1)
         if not acquired:
             raise RuntimeError("GDELT_SOURCE_SNAPSHOT_LOCK_TIMEOUT")
         try:
+            upsert_started = time.monotonic()
             with self.conn.cursor() as cur:
                 cur.executemany(sql, values)
             self.conn.commit()
+        except Exception as exc:
+            self.conn.rollback()
+            raise db_phase_error("upsert", upsert_started, exc) from exc
         except BaseException:
             self.conn.rollback()
             raise
@@ -311,6 +376,7 @@ class NewsSink:
                 batch = []
         if batch:
             self.save_rows(batch)
+        recent_budget_remaining(self.args)
         if self.conn:
             with self.conn.cursor() as cur:
                 cur.execute(f"INSERT INTO `{self.state}` (unit_key,unit_name,rows_read) VALUES (%s,%s,%s) "
@@ -564,6 +630,34 @@ def verify_file(path, entry):
         raise ValueError("GDELT: размер или MD5 скачанного архива не совпадает с манифестом")
 
 
+def download_recent_index(session, target, start):
+    range_size = 512 * 1024
+    expected_range = f"bytes=-{range_size}"
+    with session.get(MANIFEST, headers={"Range": expected_range, "Accept-Encoding": "identity"},
+                     stream=True, timeout=(20, 60)) as response:
+        if response.status_code != 206:
+            return False
+        bounds = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+        if not bounds:
+            return False
+        first_byte, last_byte, length = map(int, bounds.groups())
+        received_size = last_byte - first_byte + 1
+        if last_byte != length - 1 or not 0 < received_size <= range_size:
+            return False
+        content = response.content
+        if len(content) != received_size:
+            return False
+        lines = content.splitlines()
+    if first_byte:
+        # A suffix range can start in the middle of a line.
+        lines = lines[1:]
+    first = next(manifest_entries((line.decode("utf-8") for line in lines), datetime.min, datetime.max, COLUMNS), None)
+    if first is None or timestamp(first["stamp"]) > start:
+        return False
+    target.write_bytes(b"\n".join(lines) + b"\n")
+    return True
+
+
 def process(args, sink):
     selected = 0
     processed = 0
@@ -585,8 +679,9 @@ def process(args, sink):
                 print(f"GDELT: кэш обновлён ({index.stat().st_size:,} байт)", flush=True)
         if index is None:
             index = Path(temp) / "masterfilelist.txt"
-            print("GDELT: скачивание индекса архивов masterfilelist.txt", flush=True)
-            download(session, MANIFEST, index)
+            if not (args.recent_hours and download_recent_index(session, index, args.start)):
+                print("GDELT: скачивание индекса архивов masterfilelist.txt", flush=True)
+                download(session, MANIFEST, index)
             print(f"GDELT: индекс скачан ({index.stat().st_size:,} байт)", flush=True)
         with index.open(encoding="utf-8") as lines:
             entries = manifest_entries(lines, args.start, args.end, args.streams.split(","))
@@ -598,6 +693,7 @@ def process(args, sink):
                         raise ValueError("GDELT recent manifest exceeds bounded window")
                 entries = sorted(recent_entries, key=lambda item: item["stamp"], reverse=True)
             for entry in entries:
+                recent_budget_remaining(args)
                 selected += 1
                 # Re-read v1 checkpoints once to backfill the new derived fields in place.
                 unit = [CHECKPOINT_VERSION, entry["url"], entry["md5"]]
@@ -628,39 +724,60 @@ def expand_registered_argument(argv):
     return argv
 
 
+def configure_recent_session(connection):
+    """Bound ordinary SELECTs and metadata waits for the recent lane."""
+    with connection.cursor() as cur:
+        cur.execute(f"SET SESSION MAX_EXECUTION_TIME={RECENT_MAX_EXECUTION_TIME_MS},"
+                    "lock_wait_timeout=2,innodb_lock_wait_timeout=2")
+
+
+@contextmanager
+def recent_time_budget(args):
+    if not args.recent_hours:
+        yield
+        return
+    args.recent_deadline = time.monotonic() + RECENT_BUDGET_SECONDS
+    # Unix can also interrupt a blocking operation at the deadline.
+    import signal
+    if not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def budget_expired(*_):
+        raise TimeoutError("GDELT recent stage budget exceeded; partial state retained")
+
+    handler = signal.signal(signal.SIGALRM, budget_expired)
+    signal.alarm(RECENT_BUDGET_SECONDS)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, handler)
+
+
 def main():
     parser = argument_parser("GDELT 2.0 архив → MySQL")
-    parser.add_argument("--streams", default="export,mentions,gkg", help="export,mentions,gkg или их подмножество")
+    parser.add_argument("--streams", default=DEFAULT_STREAMS, help="export,mentions,gkg или их подмножество")
     parser.add_argument("--manifest-file", type=Path, help="Локальный masterfilelist вместо загрузки индекса")
     parser.add_argument("--manifest-cache", type=Path, help="Кэш masterfilelist для коротких повторных запусков")
     parser.add_argument("--manifest-cache-max-age", type=int, default=10800,
                         help="Максимальный возраст кэша в секундах")
     parser.add_argument("--archive-dir", type=Path, help="Локальные ZIP вместо HTTP (для повторного импорта)")
-    parser.add_argument("--recent-hours", type=int, default=0, help="Bounded recent UTC window; historical checkpoints retained")
+    parser.add_argument("--recent-hours", type=int,
+                        help="Свежие пакеты GKG в окне UTC. Для sasha_gdelt_news без дат по умолчанию 2 часа")
     # parser.php shell-quotes the whole registry `argument` value as one argv
     # item. Expand only that exact launcher shape; ordinary CLI calls already
     # arrive as individual argv entries and remain untouched.
-    sys.argv[:] = expand_registered_argument(sys.argv)
-    args = parser.parse_args()
-    recent_lock = None
+    args = parser.parse_args(expand_registered_argument(sys.argv)[1:])
+    if args.recent_hours is None:
+        historical = any((args.start, args.end, args.replay, args.jsonl, args.manifest_file, args.archive_dir))
+        use_recent = args.table_name == "sasha_gdelt_news" and not historical and args.streams == DEFAULT_STREAMS
+        args.recent_hours = DEFAULT_RECENT_HOURS if use_recent else 0
     if args.recent_hours:
         if not 1 <= args.recent_hours <= 48 or args.replay or args.jsonl or args.manifest_file or args.archive_dir:
             parser.error("recent mode requires 1..48 hours and no replay/alternate input")
         if args.manifest_cache_max_age < 0 or args.manifest_cache_max_age > 86400:
             parser.error("manifest cache age must be 0..86400 seconds")
-        import fcntl
-        from datetime import timedelta
-        recent_lock = open("/run/lock/brain-gdelt-current.lock", "a")
-        try:
-            fcntl.flock(recent_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("GDELT: already running", flush=True)
-            return
-        import signal
-        def budget_expired(signum, frame):
-            raise TimeoutError("GDELT recent stage budget exceeded; partial state retained")
-        signal.signal(signal.SIGALRM, budget_expired)
-        signal.alarm(600)
         # GDELT posts 15-minute batches a few minutes after each interval.
         # Keep a 30-minute publication buffer so the live lane never requests
         # a manifest-listed file before it is available; the rolling window
@@ -676,11 +793,11 @@ def main():
         parser.error("GDELT 2.0 поддерживается с 2015-02-19")
     if not set(args.streams.split(",")) <= COLUMNS.keys():
         parser.error("Допустимые streams: export,mentions,gkg")
-    with NewsSink(args) as sink:
+    with recent_time_budget(args), NewsSink(args) as sink:
+        if not sink.active:
+            print("GDELT: свежая выгрузка уже запущена для этой таблицы", flush=True)
+            return
         print(f"GDELT: таблица {args.table_name}; период {args.start} — {args.end} UTC", flush=True)
-        if args.recent_hours:
-            with sink.conn.cursor() as cur:
-                cur.execute("SET SESSION MAX_EXECUTION_TIME=1000,lock_wait_timeout=2,innodb_lock_wait_timeout=2")
         process(args, sink)
 
 
