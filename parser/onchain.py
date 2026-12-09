@@ -1,16 +1,18 @@
 """Дневные ряды BTC и Ethereum Mainnet для MySQL.
 
 Запуск:
-  python parsers/onchain.py public
-  python parsers/onchain.py all --dry-run
-  python parsers/onchain.py sasha_onchain_eth_daily_gas_used --start 2020-01-01
+  python parser/onchain.py public
+  python parser/onchain.py all --dry-run
+  python parser/onchain.py sasha_onchain_eth_daily_gas_used --start 2020-01-01
 
 Вместо public/all можно указать имя таблицы. После имени принимаются
 необязательные host port user password database. По умолчанию используются
 DB_HOST, DB_PORT, DB_USER, DB_PASSWORD и DB_NAME из .env.
 
-Публичные данные предоставляют Blockchain.com, growthepie и DefiLlama.
-Для расчётов из сырых блоков нужны google-cloud-bigquery, проект
+Публичные данные предоставляют Blockchain.com, mempool.space, growthepie,
+DefiLlama, Blockchair и Eita.
+Пропуски в дневных графиках BTC восстанавливаются по блокам за нужные дни UTC.
+Для уникальных BTC-адресов на входах и необязательной ранней истории нужны google-cloud-bigquery, проект
 ONCHAIN_BQ_PROJECT (или GOOGLE_CLOUD_PROJECT) и Google Application Default
 Credentials (например, gcloud auth application-default login).
 ONCHAIN_BQ_MAX_BYTES ограничивает суммарный объём за запуск
@@ -35,8 +37,12 @@ from urllib3.util.retry import Retry
 
 
 ONE_DAY = timedelta(days=1)
+SATOSHIS_PER_BTC = 100_000_000
+WEI_PER_ETH = 10**18
 BTC_GENESIS = date(2009, 1, 3)
 ETH_GENESIS = date(2015, 7, 30)
+ETH_LONDON = date(2021, 8, 5)
+ETH_DENCUN = date(2024, 3, 13)
 BLOCKCHAIN_TX_START = date(2009, 1, 17)
 GROWTHEPIE_START = date(2020, 1, 1)
 DEFILLAMA_START = date(2015, 8, 7)
@@ -45,6 +51,9 @@ BTC_FIELDS = {
     "output-volume": "volume_btc",
     "transaction-fees": "fee_btc",
 }
+ETH_PUBLIC_BLOCK_FEEDS = {"blockchair_gas", "eita_burn"}
+BLOCKCHAIR_ETH_BLOCKS = "https://api.blockchair.com/ethereum/blocks"
+EITA_DAILY_FEES = "https://live.eita.run:2225/eth/v1/f1/daily/range"
 
 
 @dataclass(frozen=True)
@@ -92,12 +101,12 @@ DATASETS = {
         "BTC daily unique addresses of spent outputs with a single address (BigQuery)",
     ),
     "sasha_onchain_eth_daily_gas_used": Series(
-        "eth_blocks", "gas_used", ETH_GENESIS,
-        "Ethereum daily execution gas used (BigQuery)",
+        "blockchair_gas", "gas_used", ETH_GENESIS,
+        "Ethereum daily execution gas used (Blockchair; fallback BigQuery)",
     ),
     "sasha_onchain_eth_daily_eth_burned": Series(
-        "eth_blocks", "eth_burned", ETH_GENESIS,
-        "Ethereum daily EIP-1559 execution base fees burned in ETH (BigQuery)",
+        "eita_burn", "eth_burned", ETH_GENESIS,
+        "Ethereum daily EIP-1559 execution base fees burned in ETH (Eita and Blockchair; fallback BigQuery)",
     ),
 }
 
@@ -161,17 +170,21 @@ class BigQuerySource:
         if key in self.cache:
             return self.cache[key]
         if not self.project:
-            raise RuntimeError("Для BigQuery задайте ONCHAIN_BQ_PROJECT и настройте Google ADC")
+            raise RuntimeError("BIGQUERY_PROJECT_REQUIRED: задайте ONCHAIN_BQ_PROJECT или GOOGLE_CLOUD_PROJECT")
         try:
+            from google.auth.exceptions import DefaultCredentialsError
             from google.cloud import bigquery
         except ImportError as exc:
-            raise RuntimeError("Установите пакет google-cloud-bigquery") from exc
+            raise RuntimeError("BIGQUERY_DEPENDENCY_MISSING: установите google-cloud-bigquery") from exc
 
         if self.client is None:
             self.remaining_bytes = int(os.getenv("ONCHAIN_BQ_MAX_BYTES", str(1024**4)))
             if self.remaining_bytes <= 0:
                 raise ValueError("ONCHAIN_BQ_MAX_BYTES должен быть положительным числом байт")
-            self.client = bigquery.Client(project=self.project, location="US")
+            try:
+                self.client = bigquery.Client(project=self.project, location="US")
+            except DefaultCredentialsError as exc:
+                raise RuntimeError("BIGQUERY_ADC_REQUIRED: настройте Google Application Default Credentials") from exc
         if self.remaining_bytes <= 0:
             raise RuntimeError("Исчерпан лимит BigQuery за запуск")
 
@@ -210,11 +223,15 @@ class BigQuerySource:
             self.client.close()
 
 
-def get_json(http, url: str, params: dict | None = None) -> dict:
+def read_json(http, url: str, params: dict | None = None):
     response = http.get(url, params=params, timeout=(10, 30))
     if not response.ok:
         raise RuntimeError(f"{url} HTTP {response.status_code}")
-    data = response.json()
+    return response.json()
+
+
+def get_json(http, url: str, params: dict | None = None) -> dict:
+    data = read_json(http, url, params)
     if not isinstance(data, dict):
         raise RuntimeError(f"{url} вернул неожиданный JSON")
     return data
@@ -248,8 +265,133 @@ def fetch_public(http, dataset: Series, start: date, end: date):
         date_index, value_index = fields.index("unix"), fields.index("value")
         return ((utc_day(item[date_index] / 1000), item[value_index]) for item in daily["data"])
 
+    if dataset.feed == "blockchair_gas":
+        return fetch_ethereum_gas(http, start, end)
+    if dataset.feed == "eita_burn":
+        return fetch_ethereum_burn(http, start, end)
+
     data = get_json(http, "https://api.llama.fi/summary/fees/ethereum", {"dataType": field})
     return ((utc_day(timestamp), value) for timestamp, value in data["totalDataChart"])
+
+
+def fetch_ethereum_gas(http, start: date, end: date):
+    while start < end:
+        stop = min(end, date(start.year + 1, 1, 1))
+        data = get_json(http, BLOCKCHAIR_ETH_BLOCKS, {
+            "q": f"time({start} 00:00:00..{stop - ONE_DAY} 23:59:59)",
+            "a": "date,sum(gas_used)",
+            "limit": 366,
+            "s": "date(asc)",
+        })
+        for row in data["data"]:
+            yield date.fromisoformat(row["date"]), row["sum(gas_used)"]
+        start = stop
+
+
+def execution_burn_from_blocks(http, day: date, first: int, last: int) -> int:
+    # Обычный ответ Blockchair ограничен 100 блоками на страницу.
+    start_height = first
+    total_wei = 0
+    while start_height <= last:
+        end_height = min(start_height + 99, last)
+        data = get_json(http, BLOCKCHAIR_ETH_BLOCKS, {
+            "q": f"id({start_height}..{end_height})",
+            "s": "id(asc)",
+            "limit": end_height - start_height + 1,
+        })
+        rows = data["data"]
+        if [row["id"] for row in rows] != list(range(start_height, end_height + 1)):
+            raise ValueError(f"Неполный список блоков Ethereum за {day}: {start_height}–{end_height}")
+        for row in rows:
+            if date.fromisoformat(row["time"][:10]) != day:
+                raise ValueError(f"Блок Ethereum {row['id']} находится вне {day} UTC")
+            gas, base_fee = int(row["gas_used"]), int(row["base_fee_per_gas"])
+            if gas < 0 or base_fee < 0:
+                raise ValueError(f"Некорректные данные блока Ethereum {row['id']}")
+            total_wei += gas * base_fee
+        start_height = end_height + 1
+    return total_wei
+
+
+def fetch_ethereum_burn(http, start: date, end: date):
+    records = read_json(http, EITA_DAILY_FEES, {"limit": 10000})
+    if not isinstance(records, list):
+        raise ValueError("Eita вернул неожиданный дневной ряд Ethereum")
+    for row in records:
+        day = date.fromisoformat(row["day"])
+        if not start <= day < end:
+            continue
+        # До London базовой комиссии еще не было, в том числе в день запуска сети.
+        if day < ETH_LONDON:
+            yield day, 0
+            continue
+        if row["status"] != "final" or not row["complete"]:
+            continue
+        blob_fees = row["blob_fees"]
+        if day >= ETH_DENCUN and blob_fees is None and row["blob_txs"]:
+            first, last = int(row["first_block"]), int(row["last_block"])
+            if first < 0 or last < first or last - first + 1 != row["blocks"]:
+                raise ValueError(f"Не подтверждены границы блоков Ethereum за {day}")
+            print(f" Eita не разделил комиссии за {day}, считаем execution burn по блокам", flush=True)
+            yield day, execution_burn_from_blocks(http, day, first, last) / WEI_PER_ETH
+            continue
+        yield day, (int(row["burned"]) - int(blob_fees or 0)) / WEI_PER_ETH
+
+
+def bitcoin_block_totals(http, day: date) -> dict[str, float]:
+    start = int(datetime.combine(day, datetime.min.time(), timezone.utc).timestamp())
+    stop = start + 86400
+    feed = read_json(http, f"https://blockchain.info/blocks/{stop * 1000}", {"format": "json"})
+    headers = feed if isinstance(feed, list) else feed["blocks"]
+    by_height = {}
+    for header in headers:
+        if not start <= header["time"] < stop or header.get("main_chain") is False:
+            continue
+        height = header["height"]
+        if height in by_height and by_height[height]["hash"] != header["hash"]:
+            raise ValueError(f"Два разных блока BTC на высоте {height} за {day}")
+        by_height[height] = header
+    if not by_height:
+        raise ValueError(f"Список блоков BTC за {day} пуст")
+
+    # Соседние блоки подтверждают границы суток, а хеши — ту же цепочку.
+    low, high = max(0, min(by_height) - 1), max(by_height) + 1
+    needed = set(range(low, high + 1))
+    matched = set()
+    tx_count = fees = outputs = 0
+    while needed:
+        highest = max(needed)
+        batch = read_json(http, f"https://mempool.space/api/v1/blocks/{highest}")
+        if not isinstance(batch, list):
+            raise ValueError(f"mempool.space вернул неожиданный список блоков на высоте {highest}")
+        for block in batch:
+            height = block["height"]
+            if height not in needed:
+                continue
+            needed.remove(height)
+            header = by_height.get(height)
+            in_day = start <= block["timestamp"] < stop
+            if in_day != (header is not None) or block.get("stale"):
+                raise ValueError(f"Источники расходятся по блокам BTC за {day} на высоте {height}")
+            if not in_day:
+                continue
+            if block["id"] != header["hash"] or block["timestamp"] != header["time"]:
+                raise ValueError(f"Параметры блока BTC на высоте {height} расходятся")
+            extras = block["extras"]
+            values = (block["tx_count"], extras["totalFees"], extras["totalOutputAmt"], extras["reward"])
+            if not all(type(value) is int and value >= 0 for value in values):
+                raise ValueError(f"Неполная статистика блока BTC на высоте {height}")
+            tx_count += values[0]
+            fees += values[1]
+            outputs += values[2] + values[3]
+            matched.add(height)
+        if highest in needed:
+            raise ValueError(f"В пакете mempool.space отсутствует блок BTC на высоте {highest}")
+
+    if matched != by_height.keys():
+        raise ValueError(f"Не удалось подтвердить все блоки BTC за {day}")
+    return {"tx_count": tx_count, "fee_btc": fees / SATOSHIS_PER_BTC,
+            "volume_btc": outputs / SATOSHIS_PER_BTC}
 
 
 def select_rows(points, start: date, end: date) -> list[tuple[date, float]]:
@@ -296,6 +438,23 @@ class MySQLStorage:
             """, rows)
             conn.commit()
 
+    def known_dates(self, table: str, start: date, end: date) -> set[date]:
+        with mysql.connector.connect(**self.config) as conn, conn.cursor() as cursor:
+            try:
+                cursor.execute(f"SELECT date_iso FROM `{table}` WHERE date_iso >= %s AND date_iso < %s",
+                               (start, end))
+                return {row[0] for row in cursor}
+            except mysql.connector.Error as exc:
+                if exc.errno != ER_NO_SUCH_TABLE:
+                    raise
+                return set()
+
+
+def missing_dates(present, start, end):
+    return [day for offset in range((end - start).days)
+            if (day := start + timedelta(days=offset)) not in present]
+
+
 
 def report_window(rows: list[tuple[date, float]], start: date, end: date):
     if rows:
@@ -306,29 +465,62 @@ def report_window(rows: list[tuple[date, float]], start: date, end: date):
         print(f" Источник не вернул строк за [{start}, {end}) (UTC)", flush=True)
 
 
-def fill_btc_gaps(table, dataset, bq, storage, rows, start, end):
-    present = {day for day, _ in rows}
-    requested_days = (start + timedelta(days=offset) for offset in range((end - start).days))
-    missing = [day for day in requested_days if day not in present]
+def fill_btc_gaps(table, dataset, http, bq, storage, present, start, end, block_cache):
+    missing = missing_dates(present, start, end)
     if not missing:
         return
     first, stop = missing[0], missing[-1] + ONE_DAY
-    print(f" Blockchain.com пропустил {len(missing)} дней в [{first}, {stop}) (UTC)", flush=True)
-    if not bq.project:
-        return
-    records = bq.fetch("btc_transactions", first, stop)
+    print(f" Найдено пропусков BTC: {len(missing)} в [{first}, {stop}) (UTC)", flush=True)
+    field = BTC_FIELDS[dataset.field]
+    recovered = []
+    pending = []
+    for day in missing:
+        try:
+            if day not in block_cache:
+                block_cache[day] = bitcoin_block_totals(http, day)
+            recovered.append((day, block_cache[day][field]))
+        except (KeyError, TypeError, ValueError, RuntimeError, requests.RequestException) as exc:
+            print(f" Восстановление BTC за {day}: {exc}", flush=True)
+            pending.append(day)
+    print(f" По блокам BTC восстановлено {len(recovered)} из {len(missing)} дней", flush=True)
+    if recovered and storage:
+        storage.save(table, dataset.description, recovered)
+
+    if pending and bq.project:
+        records = bq.fetch("btc_transactions", pending[0], pending[-1] + ONE_DAY)
+        if records is None:
+            return  # BigQuery dry-run: выполнена оценка вместо запроса данных.
+        pending_set = set(pending)
+        fallback = select_rows(((row["day"], row[field]) for row in records if row["day"] in pending_set),
+                               pending[0], pending[-1] + ONE_DAY)
+        if fallback and storage:
+            storage.save(table, dataset.description, fallback)
+        pending_set.difference_update(day for day, _ in fallback)
+        pending = sorted(pending_set)
+    if pending:
+        sample = ", ".join(day.isoformat() for day in pending[:12])
+        raise RuntimeError(f"PARTIAL_SOURCE_FETCH:BLOCKCHAIN_HISTORY_GAPS:{len(pending)} — {sample}")
+
+
+def ethereum_block_rows(dataset, http, bq, start, end):
+    try:
+        rows = select_rows(fetch_public(http, dataset, start, end), start, end)
+        missing = missing_dates({day for day, _ in rows}, start, end)
+        if missing:
+            raise RuntimeError(f"PARTIAL_SOURCE_FETCH:ETH_BLOCK_HISTORY_GAPS:{len(missing)} — "
+                               f"первый пропуск {missing[0]}")
+        return rows
+    except (KeyError, TypeError, ValueError, RuntimeError, requests.RequestException) as exc:
+        if not bq.project:
+            raise
+        print(f" Публичный источник Ethereum: {exc}. Пробуем BigQuery", flush=True)
+    records = bq.fetch("eth_blocks", start, end)
     if records is not None:
-        missing_days = set(missing)
-        field = BTC_FIELDS[dataset.field]
-        points = ((row["day"], row[field]) for row in records if row["day"] in missing_days)
-        recovered = select_rows(points, first, stop)
-        print(f" BigQuery вернул {len(recovered)} из {len(missing)} пропущенных дней", flush=True)
-        if recovered and storage:
-            storage.save(table, dataset.description, recovered)
-            print(f" Сохранено строк: {len(recovered)}", flush=True)
+        return select_rows(((row["day"], row[dataset.field]) for row in records), start, end)
+    return None
 
 
-def process(table: str, dataset: Series, args, end: date, http, bq: BigQuerySource, storage):
+def process(table: str, dataset: Series, args, end: date, http, bq: BigQuerySource, storage, block_cache):
     oldest, latest = storage.date_bounds(table) if storage else (None, None)
     # Повторно читаем два последних сохранённых дня при уточнении данных источником.
     start = args.start or (latest - ONE_DAY if latest else dataset.first_day)
@@ -345,21 +537,30 @@ def process(table: str, dataset: Series, args, end: date, http, bq: BigQuerySour
 
     if not windows:
         print(" Запрошенный период вне дат источника", flush=True)
+    public_dates = set()
     for feed, field, start, stop in windows:
-        if feed in QUERIES:
+        if feed in ETH_PUBLIC_BLOCK_FEEDS:
+            rows = ethereum_block_rows(dataset, http, bq, start, stop)
+        elif feed in QUERIES:
             records = bq.fetch(feed, start, stop)
             if records is None:
                 continue
-            points = ((row["day"], row[field]) for row in records)
+            rows = select_rows(((row["day"], row[field]) for row in records), start, stop)
         else:
-            points = fetch_public(http, dataset, start, stop)
-        rows = select_rows(points, start, stop)
+            rows = select_rows(fetch_public(http, dataset, start, stop), start, stop)
+        if rows is None:
+            continue
         report_window(rows, start, stop)
         if rows and storage:
             storage.save(table, dataset.description, rows)
             print(f" Сохранено строк: {len(rows)}", flush=True)
         if feed == "blockchain":
-            fill_btc_gaps(table, dataset, bq, storage, rows, start, stop)
+            public_dates.update(day for day, _ in rows)
+
+    if dataset.feed == "blockchain":
+        repair_start = max(dataset.first_day, args.start or min(start, oldest or start))
+        known = storage.known_dates(table, repair_start, end) if storage else public_dates
+        fill_btc_gaps(table, dataset, http, bq, storage, known, repair_start, end, block_cache)
 
 
 def main() -> int:
@@ -393,6 +594,7 @@ def main() -> int:
     project = os.getenv("ONCHAIN_BQ_PROJECT") or os.getenv("GOOGLE_CLOUD_PROJECT")
     bq = BigQuerySource(None if args.table_name == "public" else project, args.dry_run)
     targets = [args.table_name] if args.table_name in DATASETS else list(DATASETS)
+    block_cache = {}
     failures = 0
     try:
         with requests.Session() as http:
@@ -404,7 +606,7 @@ def main() -> int:
                 if args.table_name == "public" and dataset.feed in QUERIES:
                     continue
                 try:
-                    process(table, dataset, args, end, http, bq, storage)
+                    process(table, dataset, args, end, http, bq, storage, block_cache)
                 except Exception as exc:
                     print(f"{table} — {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                     failures += 1
