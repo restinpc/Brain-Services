@@ -29,6 +29,7 @@ SEC = "https://www.sec.gov"
 FACTS = "https://data.sec.gov/api/xbrl/companyfacts"
 CONCEPTS = "https://data.sec.gov/api/xbrl/companyconcept"
 FRAMES = "https://data.sec.gov/api/xbrl/frames"
+DEFAULT_FACT_CIKS = ("0001050446", "0001679788", "0000320193")
 MARKET_DATA = f"{SEC}/data-research/sec-markets-data"
 BULK = {
     "sasha_sec_form_13f": ("form-13f-data-sets", {"infotable.tsv"}),
@@ -140,12 +141,17 @@ def remote_index_rows(session, url, since, until):
         yield from parse_index(lines, url, since, until)
 
 
+def quarterly_index_url(year, quarter):
+    return f"{SEC}/Archives/edgar/full-index/{year}/QTR{quarter}/master.idx"
+
+
 def index_rows(session, since, until, local_file, daily=False):
     if local_file:
         with local_file.open(encoding="latin-1") as handle:
             yield from parse_index(handle, local_file.name, since, until)
         return
     if daily:
+        missing = {}
         day = since
         while day <= until:
             if day.weekday() < 5:
@@ -154,17 +160,21 @@ def index_rows(session, since, until, local_file, daily=False):
                 try:
                     yield from remote_index_rows(session, url, day, day)
                 except HTTPError as error:
-                    if error.response.status_code != 404:
+                    if error.response.status_code not in (403, 404):
                         raise
-                    print(f"SEC ещё не публиковала дневной индекс за {day} или этот день был нерабочим.",
-                          file=sys.stderr)
+                    missing.setdefault((day.year, quarter), set()).add(day)
+                    print(f"Дневной индекс SEC за {day}: HTTP {error.response.status_code}; "
+                          "проверяем квартальный индекс.", file=sys.stderr)
             day += timedelta(days=1)
+        for (year, quarter), days in missing.items():
+            for row in remote_index_rows(session, quarterly_index_url(year, quarter), min(days), max(days)):
+                if row[1] in days:
+                    yield row
         return
     quarter = (since.month - 1) // 3 + 1
     year = since.year
     while date(year, 3 * quarter - 2, 1) <= until:
-        url = f"{SEC}/Archives/edgar/full-index/{year}/QTR{quarter}/master.idx"
-        yield from remote_index_rows(session, url, since, until)
+        yield from remote_index_rows(session, quarterly_index_url(year, quarter), since, until)
         if quarter == 4:
             year, quarter = year + 1, 1
         else:
@@ -333,6 +343,12 @@ def store_rows(connection, table, rows, archive_id=""):
     return count
 
 
+def last_completed_frame(today):
+    quarter_start = date(today.year, (today.month - 1) // 3 * 3 + 1, 1)
+    previous = quarter_start - timedelta(days=1)
+    return f"CY{previous.year}Q{(previous.month + 2) // 3}I"
+
+
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("table_name", choices=TABLES)
@@ -344,7 +360,7 @@ def run(argv=None):
     parser.add_argument("--since", type=date.fromisoformat)
     parser.add_argument("--until", type=date.fromisoformat)
     parser.add_argument("--index-file", type=Path, help="Локальный master.idx")
-    parser.add_argument("--daily", action="store_true", help="Использовать дневные индексы SEC вместо квартальных")
+    parser.add_argument("--daily", action="store_true", help="Предпочитать дневные индексы SEC")
     parser.add_argument("--pages", type=int, default=0, help="Число страниц HTML-архива публикаций")
     parser.add_argument("--full-text", action="store_true", help="Загрузить тексты публикаций SEC")
     archive_group = parser.add_mutually_exclusive_group()
@@ -353,8 +369,14 @@ def run(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="Разобрать источник без MySQL")
     args = parser.parse_args(argv)
     table = args.table_name
+    today = date.today()
     if table == "sasha_sec_companyfacts" and not args.cik:
-        parser.error("Для sasha_sec_companyfacts укажите --cik")
+        args.cik = DEFAULT_FACT_CIKS
+        if args.since is None:
+            args.since = (args.until or today) - timedelta(days=90)
+    if table == "sasha_sec_xbrl_frames" and not args.tag and not args.frame and args.unit == "USD":
+        args.tag = ["us-gaap:Assets"]
+        args.frame = last_completed_frame(today)
     if any(not re.fullmatch(r"[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+", tag) for tag in args.tag):
         parser.error("--tag должен иметь вид таксономия:тег")
     tags = [tuple(tag.split(":", 1)) for tag in dict.fromkeys(args.tag)]
@@ -385,8 +407,8 @@ def run(argv=None):
         elif table == "sasha_sec_company_tickers":
             consume(ticker_rows(session))
         elif table == "sasha_sec_filing_index":
-            until = args.until or date.today()
-            since = args.since or (date(1994, 1, 1) if args.index_file else until - timedelta(days=3))
+            until = args.until or today
+            since = args.since or (date(1994, 1, 1) if args.index_file else until - timedelta(days=7))
             if until < since:
                 parser.error("--since позже конечной даты индекса")
             consume(index_rows(session, since, until, args.index_file, args.daily))

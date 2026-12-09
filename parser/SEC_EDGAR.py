@@ -14,7 +14,7 @@ import time
 import re
 import hashlib
 from contextlib import closing
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -139,6 +139,8 @@ def original_document_name(name):
     return rendered[1] if rendered else name
 
 # ── DATASETS (можно добавлять новые CIK) ─────────────────────────────────────
+COMPANY_FILINGS = "sasha_sec_company_filings"
+SCHEDULED_LOOKBACK_DAYS = 30
 DATASETS = {
     "sasha_sec_mstr_filings":      {"description": "MicroStrategy (BTC)",                     "cik": "0001050446"},
     "sasha_sec_coinbase_filings":  {"description": "Coinbase Global",                        "cik": "0001679788"},
@@ -149,7 +151,7 @@ DATASETS = {
 
 # ── СОЗДАНИЕ ТАБЛИЦЫ (с полным текстом и ключами) ────────────────────────────
 def ensure_table(c, table_name: str):
-    unique = "cik, accession_number" if table_name == "sasha_sec_company_filings" else "accession_number"
+    unique = "cik, accession_number" if table_name == COMPANY_FILINGS else "accession_number"
     c.execute(f"""
         CREATE TABLE IF NOT EXISTS `{table_name}` (
             id                INT AUTO_INCREMENT PRIMARY KEY,
@@ -461,23 +463,29 @@ def process(connection, session, args, ciks):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Публичные подачи SEC EDGAR → MySQL")
-    parser.add_argument("table_name", choices=(*DATASETS, "sasha_sec_company_filings"))
+    parser.add_argument("table_name", choices=(*DATASETS, COMPANY_FILINGS))
     add_db_arguments(parser)
     parser.add_argument("--cik", action="append", type=canonical_cik, help="CIK для sasha_sec_company_filings")
-    parser.add_argument("--since", type=date.fromisoformat)
+    parser.add_argument("--since", type=date.fromisoformat,
+                        help="Начальная дата. При запуске только с именем таблицы используются последние 30 дней")
     parser.add_argument("--recent-only", action="store_true", help="Использовать только filings.recent")
     parser.add_argument("--metadata-only", action="store_true")
     parser.add_argument("--attachments", action="store_true", help="Скачать приложения на диск вместе с --documents-dir")
     parser.add_argument("--documents-dir", type=Path, help="Сохранить оригинальные файлы, включая PDF и XML")
     parser.add_argument("--dry-run", action="store_true", help="Проверить метаданные без записи в MySQL")
     args = parser.parse_args(argv)
-    if (args.table_name == "sasha_sec_company_filings") != bool(args.cik):
-        parser.error("--cik обязателен для sasha_sec_company_filings и применяется только к этой таблице")
+    if args.cik and args.table_name != COMPANY_FILINGS:
+        parser.error("--cik применяется только к sasha_sec_company_filings")
     if args.metadata_only and (args.attachments or args.documents_dir):
         parser.error("--metadata-only несовместим с получением файлов")
     if args.attachments and args.documents_dir is None:
         parser.error("--attachments требует --documents-dir")
-    ciks = list(dict.fromkeys(args.cik or [DATASETS[args.table_name]["cik"]]))
+    if args.table_name == COMPANY_FILINGS:
+        ciks = list(dict.fromkeys(args.cik or (dataset["cik"] for dataset in DATASETS.values())))
+    else:
+        ciks = [DATASETS[args.table_name]["cik"]]
+    if not any((args.since, args.cik, args.recent_only, args.metadata_only, args.documents_dir)):
+        args.since = date.today() - timedelta(days=SCHEDULED_LOOKBACK_DAYS)
     with sec_session() as session:
         if args.dry_run:
             for cik in ciks:
