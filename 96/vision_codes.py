@@ -380,8 +380,15 @@ def _load_cells(conn, index_table: str, rates_table: str) -> tuple[np.ndarray, n
         if stamp is None:
             continue
         dates_ns[keep] = stamp
-        for column in range(width):
-            cells[keep, column] = _cell_int(row[column + 1])
+        values = row[1:width + 1]
+        # Native CV columns are VARCHAR(4). Decode their exact ASCII integers
+        # together; retain the legacy parser for NULLs and noncanonical cells.
+        if all(type(value) is str and len(value) == 4 and value.isascii() and value.isdigit()
+               for value in values):
+            cells[keep] = np.asarray(values, dtype=np.uint16)
+        else:
+            for column in range(width):
+                cells[keep, column] = _cell_int(values[column])
         keep += 1
     if keep != size:
         dates_ns = dates_ns[:keep]
