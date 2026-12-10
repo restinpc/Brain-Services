@@ -1,0 +1,8 @@
+# PHP input admission for the existing legacy service.
+# Calculation settings continue to come from model.py/server.py and the existing environment.
+
+[service]
+name = "brain-market-tech-microservice"
+
+[input_readiness]
+required_tables = ["vlad_market_history"]
