@@ -40,8 +40,9 @@ _HASH_DTYPE = np.uint64
 _FNV_OFFSET = np.uint64(14695981039346656037)
 _FNV_PRIME = np.uint64(1099511628211)
 
-# До 7 алгоритмов на текущий инструмент; чужие пары вытесняются первыми.
-_CACHE_LIMIT = 8
+# 7 algorithms x 3 pairs x 2 timeframes; retain the bounded working set.
+# Other instruments are still evicted first if the cache reaches this limit.
+_CACHE_LIMIT = 42
 _HISTORY_CHECK_SECONDS = 60.0
 
 
