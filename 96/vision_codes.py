@@ -528,6 +528,12 @@ def history_for(
         raise ValueError(f"Model 96 found no index table for algorithm={algorithm}, rates_table={rates_table}")
 
     key = (str(table), int(algorithm), int(max_depth))
+    # A ready immutable index must not wait behind another table's cold SQL
+    # load/build. Keep the same array identity and source-check age guards.
+    cached = _CACHE.get(key)
+    if (cached is not None and cached.dates is dates_ns and cached.t1 is t1
+            and time.monotonic() - cached.checked_at < _HISTORY_CHECK_SECONDS):
+        return cached.history
     # Hold the source arrays, not only their ids: appends replace arrays and a
     # reload may replace T1 without changing the timeline's size/endpoints.
     # Serialize the cold load so concurrent type/var workers share one index.
