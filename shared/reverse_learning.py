@@ -52,6 +52,7 @@ import hashlib
 import json as _json
 import os
 import random
+import threading
 import weakref
 from dataclasses import dataclass
 from datetime import datetime
@@ -59,6 +60,7 @@ from typing import Awaitable, Callable, Literal
 
 import numpy as np
 from sqlalchemy import text
+from common import auto_model_compute_limit
 
 try:
     from numba import njit as _njit
@@ -71,16 +73,15 @@ _NUMBA_ENABLED = (
 )
 
 # CPU-bound training should not block the FastAPI event loop.
-# Keep workers low: the keyed train lock deduplicates identical jobs, while this
-# executor controls CPU pressure for independent universes.
-# Stability first: Numba training must not run concurrently inside one service.
-# Keep this hard-limited even if an old node environment still exports a larger
-# RL_TRAIN_WORKERS value.
-_RL_TRAIN_WORKERS = 1
+# Independent seeded jobs own their arrays and RNG. Reuse the service CPU policy;
+# identical universes retain the existing keyed train lock and cache.
+_RL_TRAIN_WORKERS = auto_model_compute_limit()
 _RL_TRAIN_EXECUTOR = _cf.ThreadPoolExecutor(
     max_workers=_RL_TRAIN_WORKERS,
     thread_name_prefix="rl_train",
 )
+# The compatibility rng_seed=None API still consumes process-global random state.
+_RL_UNSEEDED_TRAIN_LOCK = threading.Lock()
 
 
 async def warmup_train_executor() -> int:
@@ -282,7 +283,7 @@ def _build_csr(records: list[ExtremumRecord], code_to_idx: dict[str, int]):
 
 
 if _NUMBA_ENABLED:
-    @_njit(cache=True)
+    @_njit(cache=True, nogil=True)
     def _precision_one_jit(weights_arr, rec_indices, start, end, sign):
         s_signed = 0.0
         s_abs = 0.0
@@ -297,7 +298,7 @@ if _NUMBA_ENABLED:
             return 0.0
         return (s_signed * sign) / s_abs
 
-    @_njit(cache=True)
+    @_njit(cache=True, nogil=True)
     def _total_precision_jit(weights_arr, offsets, rec_indices, signs, recency_weights,
                              start_rec, rec_count, metric_id):
         if rec_count <= 0:
@@ -334,7 +335,7 @@ if _NUMBA_ENABLED:
             )
         return s / rec_count
 
-    @_njit(cache=True)
+    @_njit(cache=True, nogil=True)
     def _mark_bad_jit(weights_arr, offsets, rec_indices, signs,
                       start_rec, rec_count, target, bad_flags):
         any_bad = False
@@ -349,7 +350,7 @@ if _NUMBA_ENABLED:
                 any_bad = True
         return any_bad
 
-    @_njit(cache=True)
+    @_njit(cache=True, nogil=True)
     def _directed_update_jit(weights_arr, offsets, rec_indices, signs, base_amps,
                              start_rec, rec_count, step, bad_flags):
         for j in range(rec_count):
@@ -375,7 +376,7 @@ if _NUMBA_ENABLED:
                     nw = tgt_sign * 0.01 * base_amp
                 weights_arr[idx] = nw
 
-    @_njit(cache=True)
+    @_njit(cache=True, nogil=True)
     def _noise_update_prefix_jit(weights_arr, active_count, noise_arr):
         for i in range(active_count):
             w = weights_arr[i]
@@ -1070,7 +1071,27 @@ async def _run_train_records(
         metric=metric,
         rng_seed=rng_seed,
     )
-    return await loop.run_in_executor(_RL_TRAIN_EXECUTOR, fn)
+    if rng_seed is None:
+        unseeded_fn = fn
+        def fn():
+            with _RL_UNSEEDED_TRAIN_LOCK:
+                return unseeded_fn()
+    future = loop.run_in_executor(_RL_TRAIN_EXECUTOR, fn)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # A running thread cannot be cancelled. Keep the caller's keyed lock
+        # owned until it exits, so another request cannot train that key in parallel.
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not future.cancelled():
+            future.exception()
+        raise
 
 
 async def train_prebuilt_records(
