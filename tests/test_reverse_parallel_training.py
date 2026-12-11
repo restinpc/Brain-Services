@@ -1,6 +1,7 @@
 """Real Numba/FP64 regression for seeded reverse training; no transport or database.
 
-BRAIN_TEST_REVERSE_BASELINE points to the exact pre-change module.
+BRAIN_TEST_REVERSE_BASELINE optionally supplies the pre-change module; otherwise
+the exact baseline commit is read from local Git without fetching.
 BRAIN_TEST_COMMON_FILE may point to the prerequisite common.py during integration.
 """
 import asyncio
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import pickle
 import random
+import subprocess
 import sys
 import tempfile
 import threading
@@ -38,8 +40,6 @@ common = types.ModuleType("common")
 common.os = os
 exec(compile(ast.fix_missing_locations(ast.Module(body=[policy], type_ignores=[])),
              str(common_path), "exec"), common.__dict__)
-_previous_common = sys.modules.get("common")
-sys.modules["common"] = common
 
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -48,12 +48,30 @@ def load(name, path):
     spec.loader.exec_module(module)
     return module
 
-old = load("reverse_parallel_baseline", os.environ["BRAIN_TEST_REVERSE_BASELINE"])
-new = load("reverse_parallel_candidate", SOURCE)
-if _previous_common is None:
-    sys.modules.pop("common", None)
-else:
-    sys.modules["common"] = _previous_common
+baseline = os.environ.get("BRAIN_TEST_REVERSE_BASELINE")
+if not baseline:
+    try:
+        result = subprocess.run(
+            ["git", "-c", "safe.directory=" + str(SOURCE.parent.parent),
+             "-C", str(SOURCE.parent.parent), "show",
+             "7c42263d7a1cf8391b22fc92a5c44e47b1535426:shared/reverse_learning.py"],
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+            capture_output=True, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise unittest.SkipTest("Exact offline reverse-learning baseline unavailable; "
+                                "set BRAIN_TEST_REVERSE_BASELINE") from exc
+    baseline = Path(_CACHE.name) / "reverse_learning_baseline.py"
+    baseline.write_bytes(result.stdout)
+old = load("reverse_parallel_baseline", baseline)
+_previous_common = sys.modules.get("common")
+sys.modules["common"] = common
+try:
+    new = load("reverse_parallel_candidate", SOURCE)
+finally:
+    if _previous_common is None:
+        sys.modules.pop("common", None)
+    else:
+        sys.modules["common"] = _previous_common
 assert old._NUMBA_ENABLED and new._NUMBA_ENABLED, "Actual Numba is required"
 
 def records(module, variant=0):
