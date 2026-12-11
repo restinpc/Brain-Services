@@ -19,7 +19,7 @@ shift_window = 12
 reload_interval = 3600
 upstream_timeout = 2700
 rebuild_interval = 7200
-# Two deterministic ML states may train concurrently; reverse_learning uses a process pool.
+# Bound ML states during background cache fill; ordinary requests use shared runtime admission.
 ml_workers = 2
 ml_batch_size = 2000
 # Stream batch_model in bounded chunks: fast progress without giant RAM spikes.
