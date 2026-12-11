@@ -3,6 +3,7 @@ import ast
 import asyncio
 from pathlib import Path
 import unittest
+from test_legacy_runtime_admission import framework
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,11 +24,12 @@ class Connection:
 class Model34HistoryTests(unittest.TestCase):
     def metadata(self, missing=False):
         tree=ast.parse((ROOT/'34'/'server.py').read_text(encoding='utf-8-sig'))
-        fn=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='get_metadata')
-        fn.decorator_list=[]
+        functions=[n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name in ('get_metadata','_get_metadata_unlocked')]
+        for fn in functions: fn.decorator_list=[]
         db=Connection(missing)
         scope=dict(engine_vlad=db,engine_brain=db,text=lambda x:x,SERVICE_ID=34,MODE='test',NODE_NAME='fixture',GLOBAL_CTX_INDEX={},GLOBAL_WEIGHT_CODES=[],GLOBAL_MKT_BY_INSTR={},LAST_RELOAD_TIME=None)
-        exec(compile(ast.Module(body=[fn],type_ignores=[]),'<actual Model34 metadata>','exec'),scope)
+        scope['_STATE_GATE']=framework()['_AsyncRWGate']()
+        exec(compile(ast.Module(body=functions,type_ignores=[]),'<actual Model34 metadata>','exec'),scope)
         return asyncio.run(scope['get_metadata']()),db.queries
 
     def test_existing_canonical_history_is_ready(self):
@@ -45,7 +47,7 @@ class Model34HistoryTests(unittest.TestCase):
 class Model34ContextSchemaTests(unittest.TestCase):
     def test_preload_reads_canonical_context_columns(self):
         tree=ast.parse((ROOT/'34'/'server.py').read_text(encoding='utf-8-sig'))
-        fn=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='preload_all_data')
+        functions=[n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name in ('preload_all_data','_preload_all_data_unlocked')]
         row=dict(instrument='EURUSD',rate_change_dir='UP',trend_dir='ABOVE',momentum_dir='UP',vol_zone='HIGH',bb_zone='MID',occurrence_count=7)
         class Rows:
             def __init__(self, rows): self.rows=rows
@@ -70,7 +72,8 @@ class Model34ContextSchemaTests(unittest.TestCase):
         for name in ['GLOBAL_MKT_BY_INSTR','GLOBAL_MKT_CONTEXT','GLOBAL_MKT_CTX_HIST','GLOBAL_CTX_INDEX',
                      'GLOBAL_RATES','GLOBAL_EXTREMUMS','GLOBAL_CANDLE_RANGES','GLOBAL_AVG_RANGE','GLOBAL_LAST_CANDLES','NP_RATES']:
             scope[name]={}
-        exec(compile(ast.Module(body=[fn],type_ignores=[]),'<actual Model34 preload>','exec'),scope)
+        scope['_STATE_GATE']=framework()['_AsyncRWGate']()
+        exec(compile(ast.Module(body=functions,type_ignores=[]),'<actual Model34 preload>','exec'),scope)
         asyncio.run(scope['preload_all_data']())
         self.assertEqual(scope['GLOBAL_CTX_INDEX'],{('EURUSD','UP','ABOVE','UP','HIGH','MID'):{'occurrence_count':7}})
 

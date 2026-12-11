@@ -5,6 +5,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared"))
 
 import uvicorn
 import asyncio
+import time
 import bisect
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -22,12 +23,37 @@ from common import (
     build_engines,
 )
 from cache_helper import ensure_cache_table, load_service_url, cached_values
+from brain_framework import (
+    _AsyncRWGate, _RuntimeCoordinator, _resolve_model_compute_limit,
+    _retry_service_admission,
+)
+from common import write_service_capacity, remove_service_capacity
 
 SERVICE_ID = 28
 NODE_NAME = os.getenv("NODE_NAME", "brain-investing-context-weights-microservice")
 PORT = 8892
 
+
+
 load_dotenv()
+
+# Use the same admission and cancellation-safe workers as Framework services.
+_MODEL_LIMIT, _MODEL_LIMIT_SOURCE = _resolve_model_compute_limit(sys.modules[__name__])
+_RUNTIME = _RuntimeCoordinator(SERVICE_ID, model_limit=_MODEL_LIMIT,
+                               model_limit_source=_MODEL_LIMIT_SOURCE)
+_STATE_GATE = _AsyncRWGate()
+
+
+async def _run_cpu(fn, *args, **kwargs):
+    # Retry only pre-compute admission, using the existing Framework budget.
+    deadline = time.monotonic() + max(1.0, float(os.getenv("CACHE_UPSTREAM_TIMEOUT", "480")))
+    acquired = await _retry_service_admission(_RUNTIME.acquire_model_slot, deadline)
+    try:
+        async with _STATE_GATE.read():
+            return await _RUNTIME.run_model(fn, *args, **kwargs)
+    finally:
+        _RUNTIME.release_model_slot(acquired)
+
 
 engine_vlad, engine_brain, engine_super = build_engines()
 
@@ -166,6 +192,10 @@ def compute_extremum_value(t_dates, calc_var, ext_set, candle_ranges, avg_range,
 
 
 async def preload_all_data():
+    async with _STATE_GATE.write():
+        return await _preload_all_data_unlocked()
+
+async def _preload_all_data_unlocked():
     global SERVICE_URL, LAST_RELOAD_TIME
     log(" FULL DATA RELOAD STARTED", NODE_NAME, force=True)
 
@@ -284,15 +314,26 @@ async def lifespan(app: FastAPI):
         log(f" Initial data load failed, server continues: {e}",
             NODE_NAME, level="error", force=True)
 
+    capacity_path = write_service_capacity(SERVICE_ID, PORT, _RUNTIME.model_limit,
+                                           model_queue_limit=_RUNTIME.model_queue_limit,
+                                           framework_version="legacy+shared-coordinator")
     task = asyncio.create_task(background_reload_data())
-    yield
-    task.cancel()
-
-    for _name, _eng in [("vlad", engine_vlad), ("brain", engine_brain), ("super", engine_super)]:
+    try:
+        yield
+    finally:
+        task.cancel()
         try:
-            await _eng.dispose()
-        except Exception as e:
-            log(f"Error disposing {_name}: {e}", NODE_NAME, level="error")
+            await task
+        except asyncio.CancelledError:
+            pass
+        remove_service_capacity(capacity_path)
+        _RUNTIME.shutdown()
+
+        for _name, _eng in [("vlad", engine_vlad), ("brain", engine_brain), ("super", engine_super)]:
+            try:
+                await _eng.dispose()
+            except Exception as e:
+                log(f"Error disposing {_name}: {e}", NODE_NAME, level="error")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -302,6 +343,13 @@ _LAST_RATES_REFRESH = {}
 
 
 async def _refresh_rates_if_needed(rates_table):
+    last = _LAST_RATES_REFRESH.get(rates_table)
+    if last and (datetime.now() - last).total_seconds() < 30:
+        return
+    async with _STATE_GATE.write():
+        return await _refresh_rates_unlocked(rates_table)
+
+async def _refresh_rates_unlocked(rates_table):
     """Если в RAM нет свечи за последний час — подгрузить из БД. Не чаще раз в 30 сек."""
     now = datetime.now()
     last = _LAST_RATES_REFRESH.get(rates_table)
@@ -335,6 +383,13 @@ async def _refresh_rates_if_needed(rates_table):
 
 
 async def calculate_pure_memory(pair, day, date_str, calc_type=0, calc_var=0):
+    if not parse_date_string(date_str):
+        return None
+    await _refresh_rates_if_needed(get_rates_table_name(pair, day))
+    return await _run_cpu(_calculate_pure_memory_cpu, pair, day, date_str,
+                          calc_type=calc_type, calc_var=calc_var)
+
+def _calculate_pure_memory_cpu(pair, day, date_str, calc_type=0, calc_var=0):
     target_date = parse_date_string(date_str)
     if not target_date:
         log(f" calculate_pure_memory: date parse failed | "
@@ -343,7 +398,6 @@ async def calculate_pure_memory(pair, day, date_str, calc_type=0, calc_var=0):
         return None
 
     rates_table = get_rates_table_name(pair, day)
-    await _refresh_rates_if_needed(rates_table)
     modification = get_modification_factor(pair)
     window = 12
     check_dates = (
@@ -419,6 +473,10 @@ async def calculate_pure_memory(pair, day, date_str, calc_type=0, calc_var=0):
 
 @app.get("/")
 async def get_metadata():
+    async with _STATE_GATE.read():
+        return await _get_metadata_unlocked()
+
+async def _get_metadata_unlocked():
     for t in ["vlad_investing_weights", "vlad_investing_event_context_idx",
               "version_microservice"]:
         try:
@@ -452,8 +510,12 @@ async def get_metadata():
 
 @app.get("/weights")
 async def get_weights():
+    async with _STATE_GATE.read():
+        return await _get_weights_unlocked()
+
+async def _get_weights_unlocked():
     try:
-        return ok_response(GLOBAL_WEIGHT_CODES)
+        return ok_response(list(GLOBAL_WEIGHT_CODES))
     except Exception as e:
         send_error_trace(e, node=NODE_NAME, script="get_weights")
         return err_response(str(e))

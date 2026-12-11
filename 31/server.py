@@ -4,6 +4,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared"))
 
 import uvicorn
 import asyncio
+import time
 import bisect
 import functools
 import numpy as np
@@ -24,16 +25,41 @@ from common import (
     build_engines,
 )
 from cache_helper import ensure_cache_table, load_service_url, cached_values
+from brain_framework import (
+    _AsyncRWGate, _RuntimeCoordinator, _resolve_model_compute_limit,
+    _retry_service_admission,
+)
+from common import write_service_capacity, remove_service_capacity
 
 SERVICE_ID = 31
 NODE_NAME  = os.getenv("NODE_NAME", "brain-market-weights-microservice")
 PORT       = 8894
 
+
+
+load_dotenv()
+
+# Use the same admission and cancellation-safe workers as Framework services.
+_MODEL_LIMIT, _MODEL_LIMIT_SOURCE = _resolve_model_compute_limit(sys.modules[__name__])
+_RUNTIME = _RuntimeCoordinator(SERVICE_ID, model_limit=_MODEL_LIMIT,
+                               model_limit_source=_MODEL_LIMIT_SOURCE)
+_STATE_GATE = _AsyncRWGate()
+
+
+async def _run_cpu(fn, *args, **kwargs):
+    # Retry only pre-compute admission, using the existing Framework budget.
+    deadline = time.monotonic() + max(1.0, float(os.getenv("CACHE_UPSTREAM_TIMEOUT", "480")))
+    acquired = await _retry_service_admission(_RUNTIME.acquire_model_slot, deadline)
+    try:
+        async with _STATE_GATE.read():
+            return await _RUNTIME.run_model(fn, *args, **kwargs)
+    finally:
+        _RUNTIME.release_model_slot(acquired)
+
+
 RATE_CHANGE_MAP = {"UNKNOWN": "X", "UP": "U", "DOWN": "D", "FLAT": "F"}
 TREND_MAP       = {"UNKNOWN": "X", "ABOVE": "A", "BELOW": "B", "AT": "T"}
 MOMENTUM_MAP    = {"UNKNOWN": "X", "UP": "U", "DOWN": "D", "FLAT": "F"}
-
-load_dotenv()
 
 engine_vlad, engine_brain, engine_super = build_engines()
 
@@ -218,6 +244,10 @@ def _build_numpy_arrays():
 
 
 async def preload_all_data():
+    async with _STATE_GATE.write():
+        return await _preload_all_data_unlocked()
+
+async def _preload_all_data_unlocked():
     global SERVICE_URL, LAST_RELOAD_TIME
     log(" MARKET FULL DATA RELOAD STARTED", NODE_NAME, force=True)
 
@@ -357,15 +387,26 @@ async def lifespan(app: FastAPI):
         log(f" Initial data load failed, server continues: {e}",
             NODE_NAME, level="error", force=True)
 
+    capacity_path = write_service_capacity(SERVICE_ID, PORT, _RUNTIME.model_limit,
+                                           model_queue_limit=_RUNTIME.model_queue_limit,
+                                           framework_version="legacy+shared-coordinator")
     task = asyncio.create_task(background_reload_data())
-    yield
-    task.cancel()
-
-    for _name, _eng in [("vlad", engine_vlad), ("brain", engine_brain), ("super", engine_super)]:
+    try:
+        yield
+    finally:
+        task.cancel()
         try:
-            await _eng.dispose()
-        except Exception as e:
-            log(f"Error disposing {_name}: {e}", NODE_NAME, level="error")
+            await task
+        except asyncio.CancelledError:
+            pass
+        remove_service_capacity(capacity_path)
+        _RUNTIME.shutdown()
+
+        for _name, _eng in [("vlad", engine_vlad), ("brain", engine_brain), ("super", engine_super)]:
+            try:
+                await _eng.dispose()
+            except Exception as e:
+                log(f"Error disposing {_name}: {e}", NODE_NAME, level="error")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -393,6 +434,13 @@ async def _safe_brain_invalidate(conn) -> None:
 
 
 async def _refresh_rates_if_needed(rates_table):
+    last = _LAST_RATES_REFRESH.get(rates_table)
+    if last and (datetime.now() - last).total_seconds() < 30:
+        return
+    async with _STATE_GATE.write():
+        return await _refresh_rates_unlocked(rates_table)
+
+async def _refresh_rates_unlocked(rates_table):
     """
     Если в RAM нет свечи за последний час — подгрузить из БД. Не чаще раз в 30 сек.
     При InternalError ("Packet sequence number wrong") инвалидирует соединение и
@@ -715,13 +763,19 @@ def _compute_cpu_only_py(pair, day, date_str, calc_type=0, calc_var=0):
 
 
 async def calculate_pure_memory(pair, day, date_str, calc_type=0, calc_var=0):
+    if not parse_date_string(date_str):
+        return None
+    await _refresh_rates_if_needed(get_rates_table_name(pair, day))
+    return await _run_cpu(_calculate_pure_memory_cpu, pair, day, date_str,
+                          calc_type=calc_type, calc_var=calc_var)
+
+def _calculate_pure_memory_cpu(pair, day, date_str, calc_type=0, calc_var=0):
     target_date = parse_date_string(date_str)
     if not target_date:
         return None
 
     rates_table  = get_rates_table_name(pair, day)
     # _refresh_rates_if_needed никогда не бросает — при ошибке просто пропускает обновление
-    await _refresh_rates_if_needed(rates_table)
     modification = get_modification_factor(pair)
     delta_unit   = timedelta(days=1) if day == 1 else timedelta(hours=1)
 
@@ -793,6 +847,10 @@ async def calculate_pure_memory(pair, day, date_str, calc_type=0, calc_var=0):
 
 @app.get("/")
 async def get_metadata():
+    async with _STATE_GATE.read():
+        return await _get_metadata_unlocked()
+
+async def _get_metadata_unlocked():
     for t in ["vlad_market_weights", "vlad_market_context_idx", "version_microservice"]:
         try:
             async with engine_vlad.connect() as conn:
@@ -825,8 +883,12 @@ async def get_metadata():
 
 @app.get("/weights")
 async def get_weights():
+    async with _STATE_GATE.read():
+        return await _get_weights_unlocked()
+
+async def _get_weights_unlocked():
     try:
-        return ok_response(GLOBAL_WEIGHT_CODES)
+        return ok_response(list(GLOBAL_WEIGHT_CODES))
     except Exception as e:
         send_error_trace(e, node=NODE_NAME, script="get_weights")
         return err_response(str(e))
@@ -844,7 +906,7 @@ async def get_values(
             # Async-часть: обновить свежие свечи если нужно
             await _refresh_rates_if_needed(rates_table)
             # CPU-часть: в thread pool — event loop НЕ блокируется
-            return await asyncio.to_thread(
+            return await _run_cpu(
                 functools.partial(_compute_cpu_only, pair, day, date,
                                   calc_type=type, calc_var=var)
             )
@@ -885,7 +947,7 @@ async def compute_values(
         # Async часть: обновить свечи если нужно (с 30-сек кешем — редко бьёт в БД)
         await _refresh_rates_if_needed(rates_table)
         # CPU часть: в thread pool чтобы не блокировать event loop
-        result = await asyncio.to_thread(
+        result = await _run_cpu(
             functools.partial(_compute_cpu_only, pair, day, date,
                               calc_type=type, calc_var=var)
         )
@@ -917,19 +979,21 @@ async def compute_batch(
     rates_table = get_rates_table_name(pair, day)
     await _refresh_rates_if_needed(rates_table)
 
-    async def _one(date_str: str) -> tuple[str, dict]:
+    # One HTTP batch owns one bounded slot and one immutable read generation.
+    return await _run_cpu(_compute_batch_cpu, pair, day, dates, type, var)
+
+
+def _compute_batch_cpu(pair, day, dates, calc_type, calc_var):
+    results = {}
+    for date_str in dates:
         try:
-            result = await asyncio.to_thread(
-                functools.partial(_compute_cpu_only, pair, day, date_str,
-                                  calc_type=type, calc_var=var)
-            )
-            return date_str, (result if result is not None else {})
+            result = _compute_cpu_only(pair, day, date_str,
+                                       calc_type=calc_type, calc_var=calc_var)
+            results[date_str] = result if result is not None else {}
         except Exception as e:
             log(f"   compute_batch error {date_str}: {e}", NODE_NAME, level="warning")
-            return date_str, {}
-
-    results = await asyncio.gather(*[_one(d) for d in dates])
-    return dict(results)
+            results[date_str] = {}
+    return results
 
 @app.post("/patch")
 async def patch_service():
