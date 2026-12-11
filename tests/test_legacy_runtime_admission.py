@@ -126,6 +126,39 @@ def math_fixture(model, day, *, source=None):
 
 
 class LegacyRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def test_launcher_one_process_is_independent_of_database_priority(self):
+        class NoDatabase:
+            def __getattribute__(self, name):
+                raise AssertionError('launcher must not query service workers or model priority')
+        for model in MODELS:
+            source = (ROOT/str(model)/'server.py').read_text(encoding='utf-8-sig')
+            tree = ast.parse(source)
+            main = next(node for node in tree.body if isinstance(node, ast.If)
+                        and ast.unparse(node.test) == "__name__ == '__main__'")
+            code = compile(ast.Module(body=main.body, type_ignores=[]), '<actual launcher>', 'exec')
+            for setting in (None, '0', '1'):
+                with self.subTest(model=model, setting=setting):
+                    calls = []
+                    env = {} if setting is None else dict(WORKERS=setting, WEB_CONCURRENCY=setting)
+                    ns = dict(os=os, engine_super=NoDatabase(), SERVICE_ID=model, PORT=8000+model,
+                              priority=10, MODE='PROD', NODE_NAME='fixture',
+                              log=lambda *a, **k: None,
+                              send_error_trace=lambda *a, **k: self.fail('unexpected launcher error'),
+                              uvicorn=SimpleNamespace(run=lambda *a, **k: calls.append((a, k))))
+                    with patch.dict(os.environ, env, clear=True):
+                        exec(code, ns)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][1]['workers'], 1)
+            for variable in ('WORKERS', 'WEB_CONCURRENCY'):
+                with self.subTest(model=model, conflict=variable):
+                    calls = []
+                    ns = dict(os=os, uvicorn=SimpleNamespace(run=lambda *a, **k: calls.append(k)))
+                    with patch.dict(os.environ, {variable: '10'}, clear=True):
+                        with self.assertRaisesRegex(RuntimeError,
+                                'LEGACY_SERVICE_SINGLE_PROCESS_REQUIRED: '+variable+'>1'):
+                            exec(code, ns)
+                    self.assertEqual(calls, [])
+
     async def test_batch_keeps_one_generation_and_one_slot_for_all_dates(self):
         for model in (31,34):
             with self.subTest(model=model):

@@ -29,7 +29,6 @@ from common import (
     MODE, IS_DEV,
     log, send_error_trace,
     ok_response, err_response,
-    resolve_workers,
     build_engines,
 )
 from cache_helper import ensure_cache_table, load_service_url, cached_values
@@ -821,14 +820,13 @@ async def patch_service():
 #  Entry point 
 
 if __name__ == "__main__":
-    import asyncio as _asyncio
-    async def _get_workers():
-        try:
-            return await resolve_workers(engine_super, SERVICE_ID, default=1)
-        except Exception as _e:
-            log(f"  resolve_workers unavailable ({_e}), using 1 worker", NODE_NAME, force=True)
-            return 1
-    _workers = _asyncio.run(_get_workers())
+    # One process owns the in-memory snapshot and its PID-bound capacity record.
+    # Model priority belongs to PHP scheduling, not OS process multiplication.
+    for _setting in ("WORKERS", "WEB_CONCURRENCY"):
+        _value = int(os.getenv(_setting, "0"))
+        if _value > 1:
+            raise RuntimeError(f"LEGACY_SERVICE_SINGLE_PROCESS_REQUIRED: {_setting}>1")
+    _workers = 1
     log(f"Starting with {_workers} worker(s) in {MODE} mode", NODE_NAME, force=True)
     try:
         uvicorn.run("server:app", host="0.0.0.0", port=PORT,
