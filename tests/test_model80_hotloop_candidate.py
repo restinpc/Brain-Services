@@ -104,10 +104,10 @@ class _ChangingOffset(tzinfo):
         return "TEST"
 
 
-def _module_for(source, baseline=False):
+def _module_for(source, baseline=False, extra_functions=()):
     tree = ast.parse(source)
     functions = [node for node in tree.body
-                 if isinstance(node, ast.FunctionDef) and node.name in _FUNCTION_NAMES]
+                 if isinstance(node, ast.FunctionDef) and node.name in _FUNCTION_NAMES.union(extra_functions)]
     if baseline:
         functions = [node for node in functions
                      if node.name not in {"_prepare_analog_metadata", "_aggregate_analogs_by_var"}]

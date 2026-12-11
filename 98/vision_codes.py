@@ -17,9 +17,11 @@ vision_codes.py — индекс CV-паттернов из таблиц brain_i
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date as date_cls, datetime
 from urllib.parse import quote_plus
@@ -40,8 +42,9 @@ _HASH_DTYPE = np.uint64
 _FNV_OFFSET = np.uint64(14695981039346656037)
 _FNV_PRIME = np.uint64(1099511628211)
 
-# До 7 алгоритмов на текущий инструмент; чужие пары вытесняются первыми.
-_CACHE_LIMIT = 8
+# 7 algorithms x 3 pairs x 2 timeframes; retain the bounded working set.
+# Other instruments are still evicted first if the cache reaches this limit.
+_CACHE_LIMIT = 42
 _HISTORY_CHECK_SECONDS = 60.0
 
 
@@ -55,6 +58,7 @@ class _CachedHistory:
 
 
 _CACHE: dict[tuple, _CachedHistory] = {}
+_INVALIDATE_SEQ = 0  # Diagnostic clear generation of this process, not dataset/rates.
 _CACHE_LOCK = threading.Lock()
 _ENGINE = None
 _ENGINE_LOCK = threading.Lock()
@@ -265,9 +269,10 @@ def engine():
 
 
 def invalidate() -> None:
-    global _TABLES
+    global _TABLES, _INVALIDATE_SEQ
     with _CACHE_LOCK:
         _CACHE.clear()
+        _INVALIDATE_SEQ += 1
     with _TABLES_LOCK:
         _TABLES = None
 
@@ -322,13 +327,13 @@ def index_table_name(algorithm: int, rates_table: str) -> str | None:
     return candidates[0]
 
 
-def _describe(conn, table: str) -> list[str]:
-    rows = conn.execute(text(f"DESCRIBE `{table}`")).fetchall()
-    return [str(row[0]) for row in rows]
+def _describe(conn, table: str) -> list:
+    return conn.execute(text(f"SHOW FULL COLUMNS FROM `{table}`")).fetchall()
 
 
-def _load_cells(conn, index_table: str, rates_table: str) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
-    columns = _describe(conn, index_table)
+def _load_cells(conn, index_table: str, rates_table: str, _timing=None) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
+    metadata = _describe(conn, index_table)
+    columns = [str(row[0]) for row in metadata]
     cell_cols: list[tuple[str, int, int]] = []
     for name in columns:
         parsed = _parse_cell_name(name)
@@ -369,7 +374,49 @@ def _load_cells(conn, index_table: str, rates_table: str) -> tuple[np.ndarray, n
             [],
         )
 
+    packed = False
+    by_name = {str(row[0]): row for row in metadata}
+    # Only pack native Unicode cells. Equal-date rows must be interchangeable
+    # in the SAME RR snapshot; keep the original scalar query otherwise.
+    if (date_col and str(by_name[date_col][1]).lower() == "datetime"
+            and by_name[date_col][4] in ("PRI", "UNI", "MUL")
+            and len({by_name[name][2] for name, _, _ in cell_cols}) == 1
+            and all(str(by_name[name][1]).lower() == "varchar(4)"
+                    and str(by_name[name][2]).startswith(("ascii_", "utf8mb3_", "utf8mb4_"))
+                    for name, _, _ in cell_cols)):
+        driver = getattr(getattr(conn, "connection", None), "driver_connection", None)
+        if getattr(driver, "use_unicode", False) is True and getattr(driver, "encoding", None) == "utf8":
+            isolation, autocommit, charset, packet, table_engine = conn.execute(text(
+                "SELECT @@transaction_isolation,@@autocommit,"
+                "@@character_set_results,@@max_allowed_packet,"
+                "(SELECT ENGINE FROM information_schema.TABLES "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:table_name)"
+            ), {"table_name": index_table}).fetchone()
+            if (table_engine == "InnoDB" and isolation == "REPEATABLE-READ" and autocommit == 0
+                    and charset == "utf8mb4" and packet >= len(cell_cols) * 28 + 64):
+                duplicate_groups = conn.execute(text(
+                    f"SELECT `{date_col}`,COUNT(*) FROM `{index_table}` "
+                    f"GROUP BY `{date_col}` HAVING COUNT(*)>1 ORDER BY `{date_col}` LIMIT 65"
+                )).fetchall()
+                packed = len(duplicate_groups) <= 64 and sum(int(row[1]) for row in duplicate_groups) <= 1024
+                if packed:
+                    for duplicate_date, count in duplicate_groups:
+                        duplicates = conn.execute(text(
+                            f"SELECT {bare_cells} FROM `{index_table}` "
+                            f"WHERE `{date_col}` <=> :duplicate_date LIMIT 1025"
+                        ), {"duplicate_date": duplicate_date}).fetchall()
+                        first = tuple(duplicates[0]) if duplicates else ()
+                        if (len(duplicates) != count
+                                or any(type(value) is not str and value is not None
+                                       for row in duplicates for value in row)
+                                or any(tuple(row) != first for row in duplicates)):
+                            packed = False
+                            break
+    if packed:
+        sql = (f"SELECT `{date_col}`, JSON_ARRAY({bare_cells}) "
+               f"FROM `{index_table}` ORDER BY `{date_col}`")
     rows = conn.execute(text(sql)).fetchall()
+    _cold_mark(_timing, "fetch")
     size = len(rows)
     width = len(cell_cols)
     dates_ns = np.empty(size, dtype=np.int64)
@@ -380,12 +427,22 @@ def _load_cells(conn, index_table: str, rates_table: str) -> tuple[np.ndarray, n
         if stamp is None:
             continue
         dates_ns[keep] = stamp
-        for column in range(width):
-            cells[keep, column] = _cell_int(row[column + 1])
+        values = json.loads(row[1]) if packed else row[1:width + 1]
+        if packed and (type(values) is not list or len(values) != width):
+            raise ValueError("Invalid packed CV row width")
+        # Native CV columns are VARCHAR(4). Decode their exact ASCII integers
+        # together; retain the legacy parser for NULLs and noncanonical cells.
+        if all(type(value) is str and len(value) == 4 and value.isascii() and value.isdigit()
+               for value in values):
+            cells[keep] = np.asarray(values, dtype=np.uint16)
+        else:
+            for column in range(width):
+                cells[keep, column] = _cell_int(values[column])
         keep += 1
     if keep != size:
         dates_ns = dates_ns[:keep]
         cells = cells[:keep]
+    _cold_mark(_timing, "decode")
     return dates_ns, cells, pairs
 
 
@@ -486,10 +543,70 @@ def _align_to_rates(
     return dates_ns, cells, valid
 
 
-def _load_history(index_table: str, rates_table: str, np_rates: dict, max_depth: int) -> VisionHistory | None:
+def _cold_mark(timing, phase):
+    if timing is not None:
+        try:
+            timing[phase] = (time.monotonic(), time.thread_time())
+        except Exception:
+            pass  # Diagnostics must not change a result or the original exception.
+
+
+@contextmanager
+def _cold_history_timing(key):
+    timing = {}
+    _cold_mark(timing, "start")
+    outcome = "ok"
+    try:
+        with _CACHE_LOCK:
+            timing["invalidate_seq"] = _INVALIDATE_SEQ
+            _cold_mark(timing, "lock")
+            try:
+                yield timing
+            except BaseException as exc:
+                outcome = type(exc).__name__[:64]
+                raise
+            finally:
+                _cold_mark(timing, "end")
+    finally:
+        # Hashing, formatting and the existing sink run only after lock release.
+        try:
+            elapsed = timing["end"][0] - timing["start"][0]
+            if elapsed >= 1.0 or outcome != "ok":
+                import hashlib
+                import json
+                import os
+                from datetime import timezone
+                from common import log
+                phases = (("lock_wait", "start", "lock"),
+                          ("fingerprint", "lock", "fingerprint"),
+                          ("fetch", "fingerprint", "fetch"),
+                          ("decode", "fetch", "decode"),
+                          ("align_build", "decode", "align_build"),
+                          ("locked", "lock", "end"))
+                record = {"event": "CV_COLD_HISTORY_TIMING", "version": 1,
+                          "utc": datetime.now(timezone.utc).isoformat(),
+                          "pid": os.getpid(), "tid": threading.get_native_id(),
+                          "key_sha256": hashlib.sha256(repr(key).encode()).hexdigest(),
+                          "invalidate_seq": timing["invalidate_seq"], "outcome": outcome,
+                          "total_wall_ms": round(elapsed * 1000, 3),
+                          "last_completed_stage": next(name for name in
+                              ("align_build", "decode", "fetch", "fingerprint", "lock", "start")
+                              if name in timing)}
+                for name, begin, end in phases:
+                    record[name] = ({"wall_ms": round((timing[end][0] - timing[begin][0]) * 1000, 3),
+                                     "thread_cpu_ms": round((timing[end][1] - timing[begin][1]) * 1000, 3)}
+                                    if begin in timing and end in timing else None)
+                message = json.dumps(record, separators=(",", ":"), allow_nan=False)
+                if len(message.encode("utf-8")) <= 2000:  # Existing sink prefix still fits 2KB.
+                    log(message, "cv-history", force=True)
+        except Exception:
+            pass
+
+
+def _load_history(index_table: str, rates_table: str, np_rates: dict, max_depth: int, _timing=None) -> VisionHistory | None:
     try:
         with engine().connect() as conn:
-            idx_dates, idx_cells, pairs = _load_cells(conn, index_table, rates_table)
+            idx_dates, idx_cells, pairs = _load_cells(conn, index_table, rates_table, _timing)
     except Exception as exc:
         raise RuntimeError(f"Model 98 could not read {index_table}") from exc
     if not pairs:
@@ -497,7 +614,7 @@ def _load_history(index_table: str, rates_table: str, np_rates: dict, max_depth:
     dates_ns, cells, valid = _align_to_rates(np_rates, idx_dates, idx_cells)
     if not np.any(valid):
         raise ValueError(f"Model 98 found no matching candle dates in {index_table} / {rates_table}")
-    return build_from_arrays(
+    history = build_from_arrays(
         dates_ns,
         cells,
         np_rates["t1"],
@@ -505,6 +622,8 @@ def _load_history(index_table: str, rates_table: str, np_rates: dict, max_depth:
         max_depth=max_depth,
         valid=valid,
     )
+    _cold_mark(_timing, "align_build")
+    return history
 
 
 def history_for(
@@ -528,10 +647,16 @@ def history_for(
         raise ValueError(f"Model 98 found no index table for algorithm={algorithm}, rates_table={rates_table}")
 
     key = (str(table), int(algorithm), int(max_depth))
+    # A ready immutable index must not wait behind another table's cold SQL
+    # load/build. Keep the same array identity and source-check age guards.
+    cached = _CACHE.get(key)
+    if (cached is not None and cached.dates is dates_ns and cached.t1 is t1
+            and time.monotonic() - cached.checked_at < _HISTORY_CHECK_SECONDS):
+        return cached.history
     # Hold the source arrays, not only their ids: appends replace arrays and a
     # reload may replace T1 without changing the timeline's size/endpoints.
     # Serialize the cold load so concurrent type/var workers share one index.
-    with _CACHE_LOCK:
+    with _cold_history_timing(key) as timing:
         cached = _CACHE.get(key)
         same_rates = cached is not None and cached.dates is dates_ns and cached.t1 is t1
         now = time.monotonic()
@@ -543,6 +668,7 @@ def history_for(
                 fingerprint = _fingerprint(conn, table)
         except Exception as exc:
             raise RuntimeError(f"Model 98 could not inspect {table}") from exc
+        _cold_mark(timing, "fingerprint")
         if fingerprint[0] <= 0:
             raise ValueError(f"Model 98 index table {table} is empty")
 
@@ -550,7 +676,7 @@ def history_for(
             cached.checked_at = now
             return cached.history
 
-        history = _load_history(table, rates_table, np_rates, max_depth)
+        history = _load_history(table, rates_table, np_rates, max_depth, timing)
         if history is None:
             raise RuntimeError(f"Model 98 could not build history for {table}")
         suffix = rates_suffix(rates_table)

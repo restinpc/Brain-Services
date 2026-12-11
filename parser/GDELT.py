@@ -21,6 +21,7 @@ import shlex
 import sys
 import tempfile
 import time
+import traceback
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -59,6 +60,56 @@ def digest(value):
     return hashlib.sha256(json_text(value).encode("utf-8")).hexdigest()
 
 
+FEATURE_PAYLOAD_FIELDS = {
+    "event": ("EventRootCode", "GoldsteinScale", "QuadClass", "AvgTone"),
+    "mention": ("Confidence", "MentionDocTone"),
+    "article_metadata": ("V2Tone", "Themes", "V2Themes"),
+}
+
+
+def feature_payload(kind, raw):
+    """Keep the source fields consumed after parsing; identity uses full input."""
+    if not isinstance(kind, str) or kind not in FEATURE_PAYLOAD_FIELDS or not isinstance(raw, dict):
+        raise ValueError(
+            f"GDELT_FEATURE_PAYLOAD_INVALID kind={str(kind)[:32]} "
+            f"payload_type={type(raw).__name__} source_sha256={digest(raw)}"
+        )
+    return {key: raw[key] for key in FEATURE_PAYLOAD_FIELDS[kind] if key in raw}
+
+
+def storage_inputs(row):
+    """One compact-input policy for database writes and explicit JSONL export."""
+    raw = row.get("raw_payload")
+    if isinstance(raw, dict) and raw.get("_encoding_errors"):
+        raise ValueError("GDELT_INPUT_ENCODING_INVALID record_key="
+                         + str(row.get("record_key"))[:64]
+                         + " source_sha256=" + digest(raw))
+    return feature_payload(row["record_type"], raw)
+
+
+def without_materialized_gkg_fields(payload, row):
+    """Remove only fallbacks already covered by the typed reader inputs.
+
+    Model100 gives typed tone precedence and unions the typed/raw theme names.
+    Keep missing or partially parsed legacy inputs; never infer equivalence from
+    rounded numbers, a theme-family configuration, or a particular model ID.
+    """
+    result = dict(payload)
+    tone = row.get("v2_tone")
+    if isinstance(tone, dict) and tone.get("tone") is not None:
+        result.pop("V2Tone", None)
+    themes, v2_themes = row.get("themes"), row.get("v2_themes")
+    names = {t.upper() for t in (themes if isinstance(themes, list) else []) if isinstance(t, str)}
+    names.update(t["theme"].upper() for t in (v2_themes if isinstance(v2_themes, list) else [])
+                 if isinstance(t, dict) and isinstance(t.get("theme"), str))
+    for key in ("Themes", "V2Themes"):
+        source_names = {t.upper() if key == "Themes" else t.split(",")[0].upper()
+                        for t in str(result.get(key) or "").split(";") if t}
+        if source_names <= names:
+            result.pop(key, None)
+    return result
+
+
 def record(provider, kind, raw, **fields):
     row = dict.fromkeys(DB_COLUMNS)
     row.update(provider=provider, record_type=kind, raw_payload=raw,
@@ -66,6 +117,18 @@ def record(provider, kind, raw, **fields):
     row.update(fields)
     # Сохраняем разные версии/аналитические строки, удаляем только точные повторы.
     row["record_key"] = digest([provider, kind, raw])
+    errors = row.get("feature_parse_errors") or []
+    encoding_errors = raw.get("_encoding_errors") if isinstance(raw, dict) else None
+    projected = feature_payload(kind, raw)
+    # Incomplete auxiliary/encoding interpretation retains the original source,
+    # following the current canonical ingestion policy. Only complete records
+    # can discard materialized feature fallbacks.
+    if errors or encoding_errors:
+        row["raw_payload"] = raw
+    elif kind == "article_metadata":
+        row["raw_payload"] = without_materialized_gkg_fields(projected, row)
+    else:
+        row["raw_payload"] = projected
     return row
 
 
@@ -188,6 +251,8 @@ class NewsSink:
     После сбоя блок читается заново: уникальный hash делает повтор безопасным.
     В JSONL намеренно нет checkpoint: повторный запуск добавляет строки ещё раз.
     """
+    payload_column = "raw_payload"  # Legacy callers without ensure_table.
+
     def __init__(self, args):
         self.args = args
         self.conn = None
@@ -248,13 +313,13 @@ class NewsSink:
                 published_at DATETIME(6), observed_at DATETIME(6), updated_at DATETIME(6),
                 event_date DATE, date_iso DATE,
                 entities JSON NOT NULL, themes JSON NOT NULL, relationships JSON NOT NULL,
-                raw_payload JSON NOT NULL,
+                feature_inputs JSON NOT NULL,
                 loaded_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
                 UNIQUE KEY uq_record (record_key), INDEX idx_date (date_iso),
                 INDEX idx_published (published_at), INDEX idx_observed (observed_at),
                 INDEX idx_event (event_id(128)), INDEX idx_story (story_id(128)),
                 INDEX idx_publication (publication_id(128))
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMPRESSION='lz4'""")
             self.ensure_extended_columns(cur)
             cur.execute(f"""CREATE TABLE IF NOT EXISTS `{self.state}` (
                 unit_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
@@ -268,6 +333,10 @@ class NewsSink:
         cur.execute("SELECT COLUMN_NAME FROM information_schema.COLUMNS "
                     "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (self.table,))
         existing = {item[0] for item in cur.fetchall()}
+        payload_columns = existing & {"raw_payload", "feature_inputs"}
+        if len(payload_columns) != 1:
+            raise RuntimeError("GDELT_FEATURE_INPUT_SCHEMA_AMBIGUOUS")
+        self.payload_column = payload_columns.pop()
         additions = [f"ADD COLUMN `{name}` {definition}" for name, definition in EXTENDED_COLUMNS.items()
                      if name not in existing]
         cur.execute("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
@@ -290,21 +359,38 @@ class NewsSink:
             cur.execute(f"SELECT 1 FROM `{self.state}` WHERE unit_key=%s", (digest(unit),))
             return cur.fetchone() is not None
 
+    def row_values(self, row):
+        values = []
+        for column in DB_COLUMNS:
+            value = row.get(column)
+            if column == "raw_payload":
+                # The legacy column name can remain during an online physical
+                # swap, so already loaded readers keep their SQL contract.
+                # Storage policy must not depend on that physical column name.
+                # Typed fields and feature_parse_errors stay unchanged.
+                value = storage_inputs(row)
+            values.append(json_text(value) if column in JSON_COLUMNS and value is not None else value)
+        return tuple(values)
+
     def save_rows(self, rows):
         remaining = recent_budget_remaining(self.args)
         if self.out:
             for row in rows:
-                self.out.write(json_text(dict(row, loaded_at=utc_now())) + "\n")
+                self.out.write(json_text(dict(row, raw_payload=storage_inputs(row),
+                                              loaded_at=utc_now())) + "\n")
             self.out.flush()
             return
-        sql = (f"INSERT INTO `{self.table}` ({','.join('`'+c+'`' for c in DB_COLUMNS)}) "
+        if getattr(getattr(self, "args", None), "recent_hours", 0):
+            rows = self.append_recent_rows(rows)
+            if not rows:
+                return
+        columns = [self.payload_column if c == "raw_payload" else c for c in DB_COLUMNS]
+        sql = (f"INSERT INTO `{self.table}` ({','.join('`'+c+'`' for c in columns)}) "
                f"VALUES ({','.join(['%s'] * len(DB_COLUMNS))}) "
                "ON DUPLICATE KEY UPDATE " + ",".join(
                    f"`{c}`=VALUES(`{c}`)" for c in DB_COLUMNS if c not in {"record_key", "raw_payload"}))
         # Replays refresh derived fields; original loaded_at and raw identity are unchanged.
-        values = [tuple(json_text(row[c]) if c in JSON_COLUMNS and row.get(c) is not None
-                        else row.get(c) for c in DB_COLUMNS)
-                  for row in rows]
+        values = [self.row_values(row) for row in rows]
         acquired = False
         lock_started = time.monotonic()
         with self.conn.cursor() as cur:
@@ -357,6 +443,58 @@ class NewsSink:
                 self.conn = None
                 raise
 
+    def append_recent_rows(self, rows):
+        """Append new identities; only revisions need the reader's snapshot lock.
+
+        Model100 fixes MAX(id) before paging and excludes later IDs. New rows
+        cannot revise that snapshot. Existing identities must still be compared:
+        schema backfills and derived-field corrections use the locked upsert.
+        The ordinary per-table writer fence remains owned by parser.php.
+        """
+        rows = list({row["record_key"]: row for row in rows}.values())
+        if not rows:
+            return []
+        started = time.monotonic()
+        try:
+            with self.conn.cursor() as cur:
+                columns = tuple(c for c in DB_COLUMNS if c != "raw_payload")
+                cur.execute(
+                    f"SELECT {','.join('`'+c+'`' for c in columns)} FROM `{self.table}` "
+                    f"WHERE record_key IN ({','.join(['%s'] * len(rows))})",
+                    tuple(row["record_key"] for row in rows),
+                )
+                existing = {item[0]: dict(zip(columns, item)) for item in cur.fetchall()}
+                new, revisions = [], []
+                for row in rows:
+                    old = existing.get(row["record_key"])
+                    if old is None:
+                        new.append(row)
+                        continue
+                    for column in DB_COLUMNS:
+                        # The locked upsert also deliberately preserves raw_payload.
+                        if column in {"record_key", "raw_payload"}:
+                            continue
+                        value = old[column]
+                        if column in JSON_COLUMNS and isinstance(value, (str, bytes)):
+                            value = json.loads(value)
+                        if value != row.get(column):
+                            revisions.append(row)
+                            break
+                if new:
+                    insert_columns = [self.payload_column if c == "raw_payload" else c for c in DB_COLUMNS]
+                    sql = (f"INSERT INTO `{self.table}` ({','.join('`'+c+'`' for c in insert_columns)}) "
+                           f"VALUES ({','.join(['%s'] * len(DB_COLUMNS))})")
+                    values = [self.row_values(row) for row in new]
+                    # Plain INSERT: duplicate races and invalid data fail visibly.
+                    cur.executemany(sql, values)
+            self.conn.commit()
+            return revisions
+        except BaseException as exc:
+            self.conn.rollback()
+            if isinstance(exc, Exception):
+                raise db_phase_error("append", started, exc) from exc
+            raise
+
     def consume(self, unit, rows):
         count, batch = 0, []
         for row in rows:
@@ -394,11 +532,11 @@ def run(main):
         print("Прервано. Незавершённый блок будет прочитан повторно.", file=sys.stderr)
         sys.exit(130)
     except Exception as exc:
-        message = str(exc)
+        message = traceback.format_exc()
         for name, value in os.environ.items():
             if value and any(part in name.upper() for part in ("PASSWORD", "SECRET", "TOKEN", "API_KEY")):
                 message = message.replace(value, "[REDACTED]")
-        print(f"Ошибка {type(exc).__name__}: {message}", file=sys.stderr)
+        print(message, file=sys.stderr, end="")
         sys.exit(1)
 
 MANIFEST = "https://data.gdeltproject.org/gdeltv2/masterfilelist.txt"
@@ -659,8 +797,11 @@ def download_recent_index(session, target, start):
 
 
 def process(args, sink):
+    from requests.exceptions import HTTPError
     selected = 0
     processed = 0
+    attempted = 0
+    unavailable = []
     with http_session() as session, tempfile.TemporaryDirectory(prefix="brain_gdelt_") as temp:
         # Храним индекс на диске: HTTP-соединение не остаётся открытым во время долгого backfill.
         index = args.manifest_file
@@ -691,7 +832,11 @@ def process(args, sink):
                     recent_entries.append(entry)
                     if len(recent_entries) > 576:
                         raise ValueError("GDELT recent manifest exceeds bounded window")
-                entries = sorted(recent_entries, key=lambda item: item["stamp"], reverse=True)
+                # Reserve the newest hour for freshness, then repair the oldest
+                # missing archives before they age out of the rolling window.
+                # Newest-only processing can permanently lose an outage's tail.
+                ordered = sorted(recent_entries, key=lambda item: item["stamp"])
+                entries = ordered[-4:][::-1] + ordered[:-4]
             for entry in entries:
                 recent_budget_remaining(args)
                 selected += 1
@@ -699,12 +844,26 @@ def process(args, sink):
                 unit = [CHECKPOINT_VERSION, entry["url"], entry["md5"]]
                 if sink.completed(unit):
                     continue
+                if args.max_units and attempted >= args.max_units:
+                    print("Достигнут --max-units; оставшиеся блоки доступны при следующем запуске")
+                    break
+                attempted += 1
                 print(f"GDELT {entry['stamp']} {entry['kind']}")
                 path = Path(temp) / "archive.zip"
                 if args.archive_dir:
                     path = args.archive_dir / entry["url"].rsplit("/", 1)[1]
                 else:
-                    download(session, entry["url"], path)
+                    try:
+                        download(session, entry["url"], path)
+                    except HTTPError as error:
+                        if error.response is None or error.response.status_code != 404:
+                            raise
+                        # A manifest entry is not proof the object is published.
+                        # Retain this gap, repair other archives, and fail visibly
+                        # after the bounded pass. Never checkpoint an absent file.
+                        unavailable.append(entry["url"])
+                        print(f"GDELT ARCHIVE_PENDING: {entry['url']}", flush=True)
+                        continue
                 verify_file(path, entry)
                 sink.consume(unit, archive_rows(path, entry["kind"]))
                 processed += 1
@@ -714,6 +873,8 @@ def process(args, sink):
     if not selected:
         raise ValueError("В манифесте нет архивов для выбранного периода")
     print(f"GDELT: обработано блоков {processed}")
+    if unavailable:
+        raise RuntimeError("GDELT_ARCHIVES_UNAVAILABLE:" + ",".join(unavailable))
 
 
 def expand_registered_argument(argv):

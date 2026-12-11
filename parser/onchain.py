@@ -441,17 +441,24 @@ class MySQLStorage:
                     raise
                 return None, None
 
+    def ensure_table(self, cursor, table: str, description: str):
+        cursor.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE='BASE TABLE' LIMIT 1", (table,))
+        if cursor.fetchone() is not None:
+            return
+        cursor.execute("SET SESSION lock_wait_timeout=1")
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS `{table}` (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                date_iso DATE NOT NULL,
+                value DOUBLE NOT NULL,
+                loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY uq_date (date_iso)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT=%s
+        """, (description,))
+
     def save(self, table: str, description: str, rows: list[tuple[date, float]]):
         with mysql.connector.connect(**self.config) as conn, conn.cursor() as cursor:
-            cursor.execute(f"""
-                CREATE TABLE IF NOT EXISTS `{table}` (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    date_iso DATE NOT NULL,
-                    value DOUBLE NOT NULL,
-                    loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE KEY uq_date (date_iso)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT=%s
-            """, (description,))
+            self.ensure_table(cursor, table, description)
             cursor.executemany(f"""
                 INSERT INTO `{table}` (date_iso, value) VALUES (%s, %s)
                 ON DUPLICATE KEY UPDATE value = VALUES(value)

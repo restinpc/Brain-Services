@@ -1,0 +1,73 @@
+# Model100 native Brain Framework ML: 120 orthogonal native slots.
+# First deployment: isolated B1 preflight and verified data/rates adapter required.
+# No live trading; this is the existing extremum reverse-learning objective,
+# NOT a certified next-H1 return trainer.
+[service]
+id = 101
+port = 8964
+host = '0.0.0.0'
+name = 'brain-eurusd-h1-native-ml-s101'
+text = 'EURUSD H1 event context and native reverse learning v0.4'
+
+[rates]
+# Framework pair=1 native ML hardcodes brain_rates_eur_usd for extremum labels.
+# Yahoo V2 is separate context input; H1 time/price parity requires B1 audit.
+table = 'brain_rates_eur_usd'
+
+[cache]
+date_from = '2025-01-01'
+fresh_lag_days = 14
+types_range = [0, 1, 2, 3, 4]
+var_range = [3, 5, 7]
+param_range = ['P0', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7']
+shift_window = 1
+reload_interval = 3600
+rebuild_interval = 3600
+batch_model_size = 128
+# 120 modes; bounded ML workers.
+ml_workers = 2
+ml_batch_size = 300
+
+[dataset]
+# Small hourly index only: never SELECT full 7.46 GB rich_context into Framework RAM.
+# The canonical reader is lazy; existing NamespaceSnapshot tracks the immutable
+# source contract, not an hourly-changing duplicate index of timestamps.
+query = ''
+engine = 'super'
+date_field = 'date'
+key_field = 'date'
+filter_by_date = true
+model_can_filter = true
+model_uses_rates = false
+
+[ml]
+# Model80-compatible native reverse learning (extremum prediction).
+# Note: native train_mode == type and extremum_interval == var; NOT next H1.
+enabled = true
+init_mode = 'constant'
+target_precision = 0.95
+max_iter = 20
+step = 0.10
+extremum_limit = 50
+active_tail = 0
+precision_metric = 'mean'
+
+[model100]
+mode = 'RESEARCH'
+dataset_version = 'AUTO_COMPATIBLE'
+schema_file = 'model100-h1-v2full-native-20261201_RESEARCH.json'
+analog_dataset_version = 'model100-h1-v2full-20261109b'
+# Actual verified reader is configured through MODEL100_CANONICAL_READER env.
+
+# Input-price timestamp contract; generic conversion is owned by Framework.
+[input_time.sources.brain_rates_eur_usd]
+timeframe = 'H1'
+timezone = 'UTC'
+timestamp_semantics = 'bar_open'
+context_semantics = 'bar_close'
+
+[input_readiness]
+# The canonical reader verifies immutable row/schema hashes. Its published
+# frontier must include the exact closed context requested by Framework.
+required_tables = []
+snapshot_cutoff_path = ['dynamic_dataset', 'source_last_cutoff']

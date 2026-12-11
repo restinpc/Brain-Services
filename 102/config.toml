@@ -1,0 +1,99 @@
+[service]
+id = 102
+port = 8965
+name = "brain-mql-calendar-eml-s102"
+text = "Экономический календарь MQL — Extended Machine Learning"
+
+[rates]
+table = "brain_rates_eur_usd"
+
+[cache]
+date_from = "2025-01-15"
+# MQL raw factor values are binary 1.0; type=1 would duplicate type=0.
+# Generic EML engine accepts both; enable type=1 only for non-binary inputs.
+types_range = [0]
+var_range = [0, 1]
+param_range = ["0", "1", "2"]
+shift_window = 12
+reload_interval = 3600
+rebuild_interval = 0
+hourly_rebuild_enabled = false
+shared_legacy_compatible = false
+batch_model_size = 1000
+
+[dataset]
+engine = "super"
+# Canonical B1 source; publication values stay in Brain, identity is known as-of release.
+query = """
+SELECT b.Id AS id, i.event_id, b.Url AS url, b.CurrencyCode AS currency_code,
+       b.Importance AS importance, b.ForecastValue AS forecast_value,
+       b.PreviousValue AS previous_value, b.OldPreviousValue AS old_previous_value,
+       b.ActualValue AS actual_value, b.FullDate AS event_time, b.FullDate AS date,
+       b.EventType AS event_type,
+       CASE WHEN i.event_id IS NULL THEN 'SOURCE_EVENT_ID_UNAVAILABLE'
+            WHEN i.known_from>b.FullDate THEN 'IDENTITY_NOT_KNOWN_AT_RELEASE'
+            ELSE 'ASOF_CANONICAL_CATALOG' END AS event_identity_status
+FROM brain.brain_calendar b
+LEFT JOIN (
+ SELECT Url,MIN(EventId) AS event_id,MIN(FullDate) AS known_from
+ FROM vlad.brain_calendar
+ WHERE Url IS NOT NULL AND Url<>'' AND EventId IS NOT NULL AND FullDate IS NOT NULL
+ GROUP BY Url HAVING COUNT(DISTINCT EventId)=1
+) i ON b.Url=i.Url AND i.known_from<=b.FullDate
+WHERE b.ActualValue IS NOT NULL AND b.Processed=1 AND b.FullDate IS NOT NULL
+  AND b.Url IS NOT NULL AND b.CurrencyCode IS NOT NULL
+  AND (b.EventType IS NULL OR b.EventType NOT IN (2))
+ORDER BY b.FullDate,b.Id
+"""
+filter_by_date = true
+key_field = "event_id"
+model_can_filter = true
+model_uses_rates = false
+# Uses SnapshotDatasetPoller and versioned values-cache on the archived Framework.
+dynamic_sync = true
+
+[ctx]
+# Model42 registry is read-only. No EML rebuild/DDL on legacy tables.
+weights_table = "brain_calendar_weights"
+weights_code_column = "weight_code"
+key_columns = ["weight_code"]
+
+[ml]
+# Обычный ML (ReverseStore) выключен для модели 102.
+enabled = false
+
+[runtime]
+model_compute_concurrency = 1
+
+[init]
+# Full-history sparse EML measured 270s on B1; allow cold JIT/slower compute nodes.
+compute_read_timeout_seconds = 900
+
+[eml]
+# true — обучать EML; false — выдавать исходные факторы MQL без обучения EML.
+enabled = true
+backend = "sparse_numba"
+# Full history up to each causal checkpoint; 0 means no rolling window.
+training_bars = 0
+# Causal refit daily on H1 and at each D1 opening. Set H1 to 1 for per-bar research.
+retrain_every_h1_bars = 24
+retrain_every_d1_bars = 1
+# Experimental solver, not prescribed by the supervisor.
+max_iterations = 4
+step = 0.125
+target_precision = 0.95
+# Finite capacity above the observed full candidate universe (129349), no pruning.
+max_active = 262144
+# Resource ceiling only; unchanged solver, history and active-neuron guard.
+max_memory_mib = 8192
+state_cache_size = 6
+state_cache_mib = 128
+state_cache_directory = '/var/cache/brain-eml/{mode}/service-102'
+state_cache_min_free_mib = 8192
+
+[model]
+# Explicit research assumption, NOT evidence of actual point-in-time availability.
+# In strict mode override DATASET_QUERY to provide verified available_at timestamps.
+availability = "full_date_assumed"
+event_lag_seconds = 0
+min_repeats = 2

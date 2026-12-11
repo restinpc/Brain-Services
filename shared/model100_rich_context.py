@@ -13,9 +13,9 @@ from .model100_h1_features import canonical, digest, clock, number, HOUR, EventI
 VERSION = 'model100-rich-v2full-2'
 DATASET = 'model100-h1-v2full-20261109b'
 GROUPS = ('news', 'macro', 'price', 'gdelt', 'binance', 'cftc', 'fxcm')
-# Bounded transport ceiling, not a feature selection rule. Full admitted
-# contexts exceeded 512 KiB without violating any per-group content bound.
-MAX_BYTES = 1048576
+# No application byte ceiling. Source selection and integrity checks remain;
+# the configured database protocol is the effective transport boundary.
+MAX_BYTES = None
 
 
 def contract():
@@ -134,6 +134,12 @@ class RichContextBuilder:
         self.groups = tuple(groups)
         self.news_extra = {(r['press'], int(r['source_id'])): r for r in self.extras.get('news', [])}
         self.proxy_extra={r['event_time_utc']:r for r in self.extras.get('proxy',[])}
+        self.auxiliary_price_builder = None
+        if getattr(base,'price_provider','YAHOO_EURUSD') == 'BRAIN_EURUSD':
+            from .model100_h1_features import Config
+            auxiliary = FeatureBuilder({'prices':self.extras.get('yahoo_prices', [])},
+                                       Config(mode=base.config.mode, groups=('price',)))
+            self.auxiliary_price_builder = RichContextBuilder(auxiliary, groups=('price',))
         self.forecasts_by_target=defaultdict(list)
         for r in getattr(base,'forecast_vintages',[]):
             self.forecasts_by_target[(r['target_original_sha256'],str(r.get('reference_period'))[:10])].append(r)
@@ -156,7 +162,7 @@ class RichContextBuilder:
                    'groups': {k: methods[k](t) for k in self.groups}}
         encoded = pack(context)
         encoded['group_sha256']={k:digest(v) for k,v in encoded['groups'].items()}
-        if len(canonical(encoded).encode()) > MAX_BYTES:
+        if MAX_BYTES is not None and len(canonical(encoded).encode()) > MAX_BYTES:
             raise ValueError('RICH_CONTEXT_SIZE_LIMIT')
         return encoded
 
@@ -186,7 +192,7 @@ class RichContextBuilder:
                      semantic_metadata_status='MATCHED_ROW_VERSION' if same_version else 'VERSION_UNAVAILABLE',
                      independent_source_count=None, embedding=None,
                      temporal_uncertainty=bool(r['_uncertain']))
-            e['event_version_sha256']=digest(select(e,('event_id','event_type','cluster_id','cluster_similarity','feed','topic_id','quality_score','novelty','confirmation_count','text_sha','nlp_artifact_sha','nlp_updated_at')))
+            e['event_version_sha256']=digest(select(e,('event_id','event_type','cluster_id','cluster_similarity','feed','topic_id','topic_focus','quality_score','novelty','confirmation_count','text_sha','nlp_artifact_sha','nlp_updated_at')))
             out.append(e)
         windows = {}
         for h in (1, 3, 6, 12, 24):
@@ -379,8 +385,12 @@ class RichContextBuilder:
             derived['last_return_acceleration']=(rows[-1]['log_return']-rows[-2]['log_return']) if len(rows)>1 and rows[-1]['log_return'] is not None and rows[-2]['log_return'] is not None else None
             hi=max(r['high'] for r in rows);lo=min(r['low'] for r in rows)
             derived['position_in_72h_range']=(rows[-1]['close']-lo)/(hi-lo) if hi>lo else None
-        return {'provider':'YAHOO_EURUSD','h1_sequence':rows,'missing_calendar_hours':gaps,
-                'windows':derived,'window_unit':'CALENDAR_HOURS','no_synthetic_candles':True}
+        result = {'provider':getattr(self.base,'price_provider','YAHOO_EURUSD'),'h1_sequence':rows,'missing_calendar_hours':gaps,
+                  'windows':derived,'window_unit':'CALENDAR_HOURS','no_synthetic_candles':True}
+        if getattr(self.base,'price_provider','YAHOO_EURUSD') == 'BRAIN_EURUSD':
+            result['auxiliary_yahoo'] = self.auxiliary_price_builder._price(t)
+            result['source_table'] = self.base.price_source_table
+        return result
 
     def _binance(self,t):
         idx=self.base.proxy;lo,hi=idx.bounds(t, 96)

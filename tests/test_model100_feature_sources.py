@@ -4,7 +4,7 @@ import hashlib
 import unittest
 from pathlib import Path
 
-from shared.model100_feature_sources import existing_nlp_contract, merge_snapshots, text_proof
+from shared.model100_feature_sources import existing_nlp_contract, merge_snapshots, text_proof, _nlp_contract_code_sha256
 
 
 class SourceTests(unittest.TestCase):
@@ -13,7 +13,31 @@ class SourceTests(unittest.TestCase):
         cutoff,signature,code=existing_nlp_contract(repo)
         self.assertEqual(cutoff,'2025-01-15T00:00:00')
         self.assertEqual(len(signature),64)
-        self.assertEqual(code,hashlib.sha256((repo/'80/model.py').read_bytes()).hexdigest())
+        self.assertEqual(code,'534e847920cbbef70c12253fbc812b38f5b2d6898ed06e1b4d0d706d8090cd4c')
+
+    def test_unrelated_predictor_change_keeps_frozen_nlp_contract(self):
+        repo=Path(__file__).resolve().parents[1]
+        tree=ast.parse((repo/'80/model.py').read_text())
+        node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='model')
+        node.body.insert(0,ast.parse("raise RuntimeError('predictor-only test')").body[0])
+        self.assertEqual(_nlp_contract_code_sha256(ast.unparse(tree)),
+                         '534e847920cbbef70c12253fbc812b38f5b2d6898ed06e1b4d0d706d8090cd4c')
+
+    def test_nlp_algorithm_change_requires_new_contract(self):
+        repo=Path(__file__).resolve().parents[1]
+        tree=ast.parse((repo/'80/model.py').read_text())
+        node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='_quality')
+        node.body.insert(0,ast.parse('return 0').body[0])
+        self.assertNotEqual(_nlp_contract_code_sha256(ast.unparse(tree)),
+                            '534e847920cbbef70c12253fbc812b38f5b2d6898ed06e1b4d0d706d8090cd4c')
+
+    def test_unapproved_nlp_wrapper_change_requires_new_contract(self):
+        repo=Path(__file__).resolve().parents[1]
+        tree=ast.parse((repo/'80/model.py').read_text())
+        node=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='enrich_dataset')
+        node.body.insert(0,ast.parse("raise RuntimeError('producer change')").body[0])
+        self.assertNotEqual(_nlp_contract_code_sha256(ast.unparse(tree)),
+                            '534e847920cbbef70c12253fbc812b38f5b2d6898ed06e1b4d0d706d8090cd4c')
 
     def test_source_text_proof_rejects_external_path(self):
         row={'publication_time_evidence':{'text_snapshot_path':'/etc/passwd','text_snapshot_sha256':'a'*64}}

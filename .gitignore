@@ -35,3 +35,6 @@ counter.json
 parser/counter_*.json
 future_leak_audit*.json
 parser/ForWhaleAlert/ms-playwright/
+
+# Per-node service settings; loaded after shared config.toml.
+*/config.local.json

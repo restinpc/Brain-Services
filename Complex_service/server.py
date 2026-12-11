@@ -1,5 +1,6 @@
 import sys
 import os
+import signal
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared"))
 
 import uvicorn
@@ -19,6 +20,7 @@ from common import (
     ok_response, err_response,
     resolve_workers,
     build_engines,
+    build_cache_engine,
 )
 from cache_helper import ensure_cache_table, cached_values
 
@@ -32,20 +34,18 @@ SERVICE_ID      = 45         # ID самой составной модели (н
 PORT            = 8898       # свободный порт
 # ═══════════════════════════════════════════════════════════════════════════
 
-BEST_URL     = "https://server.brain-project.online/best.php"
 NODE_NAME    = f"brain-complex-{'-'.join(map(str, CHILD_MODEL_IDS))}-microservice"
-HTTP_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+HTTP_TIMEOUT = httpx.Timeout(float(os.getenv("BRAIN_SERVICE_TIMEOUT", "900")), connect=5.0)
 
 # PHP-монолит: используется для дочерних моделей, у которых нет активного URL
 # в brain_service, либо если модель явно указана в CHILD_MODEL_BACKENDS как "monolith".
-# ВАЖНО: по задаче #172 монолит вызывается НЕ по HTTP, а через штатный shell-wrapper:
-#   bash /brain/Brain-Server/centos/php.sh 'neuronet_cache.php?neuronet_id=...&signal_id=...'
-# В Python мы НЕ используем shell=True и передаём весь query-string одним argv-аргументом,
-# поэтому амперсанды не нужно экранировать вручную — они не попадают в shell-парсер.
+# Canonical B1 executes PHP through the existing neuronet_cache.php endpoint.
+# Authentication is sent in the POST body, never in access-log query strings.
+# The local shell adapter remains available for explicit local diagnostics only.
 MONOLITH_PHP_SH = os.getenv("MONOLITH_PHP_SH", "/brain/Brain-Server/centos/php.sh")
 MONOLITH_CACHE_SCRIPT = os.getenv("MONOLITH_CACHE_SCRIPT", "neuronet_cache.php")
 MONOLITH_SECRET = os.getenv("MONOLITH_SECRET", "3m19m1")
-MONOLITH_TIMEOUT_SECONDS = float(os.getenv("MONOLITH_TIMEOUT_SECONDS", "30"))
+MONOLITH_TIMEOUT_SECONDS = float(os.getenv("MONOLITH_TIMEOUT_SECONDS", os.getenv("BRAIN_SERVICE_TIMEOUT", "900")))
 
 # Необязательный ручной override. Обычно можно оставить пустым:
 #   {2: "monolith", 44: "microservice"}
@@ -59,6 +59,7 @@ PAIR_POSTFIX = {
 }
 
 engine_vlad, engine_brain, engine_super = build_engines()
+engine_cache = build_cache_engine()
 
 log(f"MODE={MODE}", NODE_NAME, force=True)
 log(f"engines built via build_engines()", NODE_NAME)
@@ -140,7 +141,7 @@ def _as_float(value) -> float:
 async def _resolve_rate_id(pair: int, day: int, date: str) -> int:
     """Преобразует date из /values в id из brain_rates_* для PHP-монолита."""
     table = _rates_table(pair, day)
-    async with engine_brain.connect() as conn:
+    async with engine_super.connect() as conn:
         row = (await conn.execute(
             text(f"SELECT id FROM `{table}` WHERE `date` = :date LIMIT 1"),
             {"date": date},
@@ -186,7 +187,7 @@ async def _fetch_weights_from_monolith(model_id: int, pair: int, day: int) -> li
     table_signal = f"brain_signal{int(model_id)}"
     weights: list[str] = []
 
-    async with engine_brain.connect() as conn:
+    async with engine_super.connect() as conn:
         signal_rows = (await conn.execute(
             text(
                 f"SELECT id, only_neurons, layer "
@@ -298,6 +299,7 @@ async def _run_monolith_cache_php(query_params: dict, model_id: int) -> dict:
     и превращаются в отсутствие результата комплексной модели.
     """
     request_arg = _build_monolith_cache_request(query_params)
+    safe_request = _build_monolith_cache_request({**query_params, "secret": "<redacted>"})
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -306,12 +308,13 @@ async def _run_monolith_cache_php(query_params: dict, model_id: int) -> dict:
             request_arg,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(f"php.sh not found: {MONOLITH_PHP_SH}") from exc
     except Exception as exc:
         raise RuntimeError(
-            f"Cannot start monolith PHP command: bash {MONOLITH_PHP_SH} {request_arg!r}: {exc}"
+            f"Cannot start monolith PHP command: bash {MONOLITH_PHP_SH} {safe_request!r}: {exc}"
         ) from exc
 
     try:
@@ -319,37 +322,49 @@ async def _run_monolith_cache_php(query_params: dict, model_id: int) -> dict:
             proc.communicate(),
             timeout=MONOLITH_TIMEOUT_SECONDS,
         )
-    except asyncio.TimeoutError as exc:
-        proc.kill()
-        await proc.wait()
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        # This process group was created exclusively for this one PHP call.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await proc.communicate()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise TimeoutError(
-            f"Monolith PHP timeout after {MONOLITH_TIMEOUT_SECONDS}s: {request_arg}"
+            f"Monolith PHP timeout after {MONOLITH_TIMEOUT_SECONDS}s: {safe_request}"
         ) from exc
 
     stdout = stdout_b.decode("utf-8", errors="replace").strip()
     stderr = stderr_b.decode("utf-8", errors="replace").strip()
 
+    secret = str(query_params.get("secret") or "")
+    safe_stdout = stdout.replace(secret, "<redacted>") if secret else stdout
+    safe_stderr = stderr.replace(secret, "<redacted>") if secret else stderr
+
     if proc.returncode != 0:
         raise RuntimeError(
             "Monolith PHP failed "
-            f"rc={proc.returncode}, request={request_arg!r}, "
-            f"stderr={stderr[:1000]!r}, stdout={stdout[:1000]!r}"
+            f"rc={proc.returncode}, request={safe_request!r}, "
+            f"stderr={safe_stderr[:1000]!r}, stdout={safe_stdout[:1000]!r}"
         )
 
-    # php.sh/engine иногда может напечатать служебные строки до JSON.
-    # Берём JSON-объект с первого символа `{`, иначе показываем короткий вывод.
-    json_text = stdout
-    start = json_text.find("{")
-    if start > 0:
-        json_text = json_text[start:]
-
-    try:
-        return json.loads(json_text)
-    except Exception as exc:
-        raise ValueError(
-            f"Model {model_id}: monolith PHP returned non-JSON output. "
-            f"request={request_arg!r}, stdout={stdout[:1500]!r}, stderr={stderr[:1000]!r}"
-        ) from exc
+    # The CLI wrapper emits debug records, including JSON-shaped diagnostics.
+    # Accept the final complete endpoint envelope, never the first opening brace.
+    for candidate in [stdout, *reversed(stdout.splitlines())]:
+        try:
+            response = json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(response, dict) and response.get("status") in ("ok", "error"):
+            return response
+    secret = str(query_params.get("secret") or "")
+    safe_stdout = stdout.replace(secret, "<redacted>") if secret else stdout
+    safe_stderr = stderr.replace(secret, "<redacted>") if secret else stderr
+    raise ValueError(
+        f"Model {model_id}: monolith PHP returned no JSON endpoint envelope. "
+        f"request={safe_request!r}, stdout={safe_stdout[:1500]!r}, stderr={safe_stderr[:1000]!r}"
+    )
 
 
 async def _fetch_one_monolith_values(
@@ -387,7 +402,17 @@ async def _fetch_one_monolith_values(
         "rate_id": int(rate_id),
         "secret": MONOLITH_SECRET,
     }
-    response = await _run_monolith_cache_php(query_params, model_id)
+    # Best Signals IDs and their input IDs belong to canonical B1. Local
+    # signal tables on compute nodes are independent and cannot resolve them.
+    host = engine_super.url.host
+    if not host:
+        raise RuntimeError("Canonical B1 host is not configured")
+    base = os.getenv("MONOLITH_CANONICAL_URL", f"http://{host}").rstrip("/")
+    response_http = await client.post(
+        f"{base}/{MONOLITH_CACHE_SCRIPT}", data=query_params, timeout=HTTP_TIMEOUT,
+    )
+    response_http.raise_for_status()
+    response = response_http.json()
     values = _extract_result_dict(response, model_id)
 
     # signal_id добавлен в ключ специально: у PHP-монолита input_id часто
@@ -455,9 +480,15 @@ async def _compute_composite(client: httpx.AsyncClient, pair, day, date, param_d
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.http_client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+    async with engine_vlad.connect() as conn:
+        local_id = (await conn.execute(text('SELECT @@server_id'))).scalar_one()
+    async with engine_cache.connect() as conn:
+        canonical_id = (await conn.execute(text('SELECT @@server_id'))).scalar_one()
+    app.state.cache_writer = local_id == canonical_id
+    app.state.init_cache_client = not app.state.cache_writer
 
     # 1. URL-ы дочерних Python-сервисов из brain_service.
-    # Если активного URL нет, считаем модель PHP-монолитом и дёргаем neuronet_cache.php через php.sh.
+    # PHP children use canonical B1 through the existing neuronet_cache.php endpoint.
     async with engine_super.connect() as conn:
         placeholders = ", ".join(f":id{i}" for i in range(len(CHILD_MODEL_IDS)))
         params = {f"id{i}": mid for i, mid in enumerate(CHILD_MODEL_IDS)}
@@ -479,7 +510,7 @@ async def lifespan(app: FastAPI):
             child_url = url
         elif override == "monolith" or not url:
             backend = "monolith"
-            child_url = f"shell:{MONOLITH_PHP_SH} {MONOLITH_CACHE_SCRIPT}"
+            child_url = f"canonical-php:{MONOLITH_CACHE_SCRIPT}"
         else:
             backend = "microservice"
             child_url = url
@@ -490,7 +521,7 @@ async def lifespan(app: FastAPI):
 
     # 2. Колонки параметров сигналов (для /params — если таблица есть)
     app.state.cols = {}
-    async with engine_brain.connect() as conn:
+    async with engine_super.connect() as conn:
         for mid in CHILD_MODEL_IDS:
             try:
                 result = await conn.execute(text(f"DESCRIBE `brain_signal{mid}`"))
@@ -503,7 +534,7 @@ async def lifespan(app: FastAPI):
     log(f"Cols: {app.state.cols}", NODE_NAME)
 
     # 3. Флаги static — одним запросом
-    async with engine_brain.connect() as conn:
+    async with engine_super.connect() as conn:
         placeholders = ", ".join(f":id{i}" for i in range(len(CHILD_MODEL_IDS)))
         params = {f"id{i}": mid for i, mid in enumerate(CHILD_MODEL_IDS)}
         res   = await conn.execute(text(
@@ -521,7 +552,7 @@ async def lifespan(app: FastAPI):
         mid for mid in CHILD_MODEL_IDS
         if app.state.child_backends.get(mid) == "microservice" and not app.state.child_static[mid]
     ]
-    if nonstatic_ids:
+    if nonstatic_ids and not app.state.init_cache_client:
         results = await asyncio.gather(
             *[_fetch_weights_for_child(app.state.http_client, app.state, mid)
               for mid in nonstatic_ids],
@@ -543,6 +574,8 @@ async def lifespan(app: FastAPI):
         )).fetchone()
     app.state.service_url = row[0].rstrip("/") if row and row[0] else f"http://localhost:{PORT}"
     await ensure_cache_table(engine_vlad)
+    if app.state.cache_writer:
+        await ensure_cache_table(engine_cache)
     log(f"SERVICE_URL (self): {app.state.service_url}", NODE_NAME, force=True)
 
     yield
@@ -551,6 +584,7 @@ async def lifespan(app: FastAPI):
     await engine_vlad.dispose()
     await engine_brain.dispose()
     await engine_super.dispose()
+    await engine_cache.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -575,12 +609,18 @@ async def get_metadata():
         "child_backends": {str(mid): app.state.child_backends[mid] for mid in CHILD_MODEL_IDS},
         "static":         {str(mid): app.state.child_static[mid] for mid in CHILD_MODEL_IDS},
         "weights_cached": {str(mid): app.state.child_weights[mid] is not None for mid in CHILD_MODEL_IDS},
-        "metadata": {"child_models": CHILD_MODEL_IDS, "monolith_php_sh": MONOLITH_PHP_SH, "monolith_cache_script": MONOLITH_CACHE_SCRIPT},
+        "metadata": {"child_models": CHILD_MODEL_IDS, "monolith_php_sh": MONOLITH_PHP_SH, "monolith_cache_script": MONOLITH_CACHE_SCRIPT,
+                     "init_contract": getattr(app.state, 'init_contract', None),
+                     "init_cache_client": app.state.init_cache_client, "cache_writer": app.state.cache_writer, "cache_storage": "SUPER_*"},
     }
 
 
 @app.get("/weights")
 async def get_weights(pair: int = Query(1), day: int = Query(1)):
+    if app.state.init_cache_client:
+        response = await app.state.http_client.get(f"http://{engine_super.url.host}:{PORT}/weights", params={'pair':pair,'day':day})
+        response.raise_for_status()
+        return response.json()
     client = app.state.http_client
     to_fetch = [
         mid for mid in CHILD_MODEL_IDS
@@ -613,6 +653,10 @@ async def get_weights(pair: int = Query(1), day: int = Query(1)):
 
 @app.get("/new_weights")
 async def new_weights(pair: int = Query(1), day: int = Query(1)):
+    if app.state.init_cache_client:
+        response = await app.state.http_client.get(f"http://{engine_super.url.host}:{PORT}/new_weights", params={'pair':pair,'day':day})
+        response.raise_for_status()
+        return response.json()
     try:
         results = await _fetch_all_weights(app.state.http_client, app.state, pair=pair, day=day)
         all_weights: list[str] = []
@@ -643,6 +687,11 @@ async def get_values(
     date:   str = Query(...),
     params: str = Query(...),
 ):
+    if app.state.init_cache_client:
+        response = await app.state.http_client.get(f"http://{engine_super.url.host}:{PORT}/values",
+            params={'pair':pair,'day':day,'date':date,'params':params})
+        response.raise_for_status()
+        return response.json()
     try:
         param_dict = json.loads(params)
     except Exception:
@@ -650,12 +699,13 @@ async def get_values(
 
     try:
         return await cached_values(
-            engine_vlad=engine_vlad,
+            engine_vlad=engine_cache,
             service_url  = app.state.service_url,
             pair         = pair,
             day          = day,
             date         = date,
-            extra_params = param_dict,
+            extra_params = {**param_dict, "__canonical_php_cache_v1": True}
+                if "monolith" in app.state.child_backends.values() else param_dict,
             compute_fn   = lambda: _compute_composite(
                 app.state.http_client, pair, day, date, param_dict, app.state
             ),
@@ -672,99 +722,22 @@ async def get_params(
     day:  int = Query(1),
     tier: int = Query(..., ge=0, le=1),
 ):
-    """
-    Автогенерация комбинаций параметров для обучения. Поддерживает ровно
-    2 дочерние модели (декартово произведение type/var A × B). Для N>2
-    детей используйте ручной complex_json в brain_models.
-    """
-    if len(CHILD_MODEL_IDS) != 2:
-        return err_response("/params auto-generation supports exactly 2 child models")
-    model_a_id, model_b_id = CHILD_MODEL_IDS
-    max_per_model = 4 if tier == 0 else 3
-
-    client = app.state.http_client
+    """Return the exact Best Signals configuration used by native model Init."""
+    async with engine_super.connect() as conn:
+        row = (await conn.execute(
+            text("SELECT complex_json FROM brain_models WHERE id = :sid"),
+            {"sid": SERVICE_ID},
+        )).fetchone()
+    if not row or not row[0]:
+        raise HTTPException(status_code=503, detail="Canonical complex configuration is unavailable")
     try:
-        best_a, best_b = await asyncio.gather(
-            client.get(f"{BEST_URL}?neuronet_id={model_a_id}&pair={pair}&day={day}", timeout=HTTP_TIMEOUT),
-            client.get(f"{BEST_URL}?neuronet_id={model_b_id}&pair={pair}&day={day}", timeout=HTTP_TIMEOUT),
-        )
-        best_a = best_a.json()
-        best_b = best_b.json()
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"best.php error: {e}")
-
-    sorted_a = sorted(best_a, key=best_a.get, reverse=True)
-    sorted_b = sorted(best_b, key=best_b.get, reverse=True)
-
-    TABLE_A = f"brain_signal{model_a_id}"
-    TABLE_B = f"brain_signal{model_b_id}"
-    cols_a  = app.state.cols.get(model_a_id, [])
-    cols_b  = app.state.cols.get(model_b_id, [])
-
-    params_a, params_b = [], []
-
-    async with engine_brain.connect() as conn:
-        for sid in sorted_a:
-            if len(params_a) >= max_per_model:
-                break
-            sid_int = int(sid)
-            select_cols = cols_a if cols_a else ["id"]
-            cols_str = ", ".join(select_cols)
-            res = await conn.execute(
-                text(f"SELECT {cols_str} FROM `{TABLE_A}` "
-                     f"WHERE id = :sid AND tier = :tier AND is_day = :day"),
-                {"sid": sid_int, "tier": tier, "day": day},
-            )
-            row = res.fetchone()
-            if row:
-                param_obj = {
-                    col: ([row[i]] if col == "param" and row[i] is not None else row[i])
-                    for i, col in enumerate(select_cols)
-                    if col != "id"
-                }
-                param_obj["signal_id"] = sid_int
-                params_a.append(param_obj)
-
-        for sid in sorted_b:
-            if len(params_b) >= max_per_model:
-                break
-            sid_int = int(sid)
-            select_cols = cols_b if cols_b else ["id"]
-            cols_str = ", ".join(select_cols)
-            res = await conn.execute(
-                text(f"SELECT {cols_str} FROM `{TABLE_B}` "
-                     f"WHERE id = :sid AND tier = :tier AND is_day = :day"),
-                {"sid": sid_int, "tier": tier, "day": day},
-            )
-            row = res.fetchone()
-            if row:
-                param_obj = {
-                    col: ([row[i]] if col == "param" and row[i] is not None else row[i])
-                    for i, col in enumerate(select_cols)
-                    if col != "id"
-                }
-                param_obj["signal_id"] = sid_int
-                params_b.append(param_obj)
-
-    combs = []
-    if tier == 0:
-        for pa in params_a:
-            for pb in params_b:
-                combs.append({
-                    str(model_a_id): {**pa, "k": 0.5},
-                    str(model_b_id): {**pb, "k": 0.5},
-                })
-    else:
-        for pa in params_a:
-            for pb in params_b:
-                for ki in range(1, 10):
-                    k = round(ki / 10, 1)
-                    combs.append({
-                        str(model_a_id): {**pa, "k": k},
-                        str(model_b_id): {**pb, "k": round(1 - k, 1)},
-                    })
-
-    return combs[:150]
+        config = json.loads(row[0])
+        combinations = config.get(str(pair), {}).get("day" if day else "hour", {}).get(str(tier), [])
+        if not isinstance(combinations, list):
+            raise ValueError("Expected a list of combinations")
+        return combinations
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise HTTPException(status_code=503, detail="Invalid canonical complex configuration") from exc
 
 
 @app.post("/patch")
@@ -785,6 +758,9 @@ async def patch_service():
     return {"status": "ok", "version": new}
 
 
+from service_init import install_complex
+install_complex(app, globals())
+
 if __name__ == "__main__":
     import asyncio as _asyncio
     async def _get_workers():
@@ -800,3 +776,4 @@ if __name__ == "__main__":
     except Exception as e:
         log(f"Critical: {e!r}", NODE_NAME, level="error", force=True)
         send_error_trace(e, NODE_NAME)
+

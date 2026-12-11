@@ -56,16 +56,19 @@ DB_CONFIG = {
 }
 
 BASE_TREASURY_URL = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml"
+ARCHIVE_TREASURY_URL = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rate-archives"
 
 # ЕДИНСТВЕННЫЙ источник конфигурации — строго для одной таблицы
 DATA_TYPES_CONFIG = {
     "vlad_treasury_nominal_yield": {
         "code": "daily_treasury_yield_curve",
+        "archive": "par-yield-curve-rates",
         "start_year": 1990,
         "description": "Номинальная кривая доходности"
     },
     "vlad_treasury_real_yield": {
         "code": "daily_treasury_real_yield_curve",
+        "archive": "par-real-yield-curve-rates",
         "start_year": 2003,
         "description": "Реальная доходность"
     }
@@ -88,7 +91,7 @@ def get_latest_date_from_db(table_name: str) -> date | None:
         return result[0] if result and result[0] else None
     except Exception as e:
         print(f" Ошибка БД при получении даты: {e}")
-        return None
+        raise
     finally:
         if 'conn' in locals() and conn.is_connected():
             cursor.close()
@@ -102,19 +105,23 @@ def download_and_parse_xml(data_type_code: str, year: int):
     session.mount('http://', adapter)
     session.mount('https://', adapter)
     headers = {'User-Agent': 'Mozilla/5.0'}
-    params = {'data': data_type_code, 'field_tdr_date_value': year}
+    # Current TextView publishes complete yearly Atom artifacts from 2023.
+    # Earlier archives retain the legacy request contract; failures are explicit.
+    config = next(c for c in DATA_TYPES_CONFIG.values() if c['code'] == data_type_code)
+    url = f"{ARCHIVE_TREASURY_URL}/{config['archive']}-{year}.xml" if year >= 2023 else BASE_TREASURY_URL
+    params = None if year >= 2023 else {'data': data_type_code, 'field_tdr_date_value': year}
 
     try:
-        response = session.get(BASE_TREASURY_URL, params=params, headers=headers, timeout=30)
-        if response.status_code == 404:
-            return []
-        if response.status_code != 200:
-            print(f" HTTP {response.status_code} для {year}")
-            return []
+        response = session.get(url, params=params, headers=headers, timeout=30)
+        response.raise_for_status()
         root = ET.fromstring(response.text)
+        if root.tag != '{http://www.w3.org/2005/Atom}feed':
+            raise ValueError(f"Неожиданный формат Treasury XML за {year}: {root.tag}")
     except Exception as e:
         print(f" Ошибка XML за {year}: {e}")
-        return []
+        raise
+    finally:
+        session.close()
 
     ns = {'atom': 'http://www.w3.org/2005/Atom', 'm': 'http://schemas.microsoft.com/ado/2007/08/dataservices/metadata'}
     entries = root.findall('atom:entry', ns)
@@ -122,9 +129,9 @@ def download_and_parse_xml(data_type_code: str, year: int):
 
     for entry in entries:
         content = entry.find('atom:content', ns)
-        properties = content.find('m:properties', ns)
+        properties = content.find('m:properties', ns) if content is not None else None
         if properties is None:
-            continue
+            raise ValueError(f"Treasury XML за {year}: entry без m:properties")
         row_data = {}
         for prop in properties:
             col_name = clean_tag(prop.tag)
@@ -137,6 +144,9 @@ def download_and_parse_xml(data_type_code: str, year: int):
                 row_data[col_name] = float(col_value) if col_value and col_value.strip() else None
         if 'record_date' in row_data:
             data_rows.append(row_data)
+        else:
+            raise ValueError(f"Treasury XML за {year}: entry без NEW_DATE")
+    print(f" Treasury XML HTTP {response.status_code} за {year}: получено {len(data_rows)} записей")
     return data_rows
 
 
@@ -170,6 +180,9 @@ def save_to_db_incremental(data, table_name, table_comment=""):
         print(f" DB: Вставлено {cursor.rowcount} новых строк в {table_name}")
     except mysql.connector.Error as err:
         print(f" DB Error: {err}")
+        if 'conn' in locals() and conn.is_connected():
+            conn.rollback()
+        raise
     finally:
         if 'conn' in locals() and conn.is_connected():
             cursor.close()

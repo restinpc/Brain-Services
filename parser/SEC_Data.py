@@ -305,6 +305,10 @@ def compact(value):
 
 
 def table_sql(cursor, table):
+    cursor.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE='BASE TABLE' LIMIT 1", (table,))
+    if cursor.fetchone() is not None:
+        return
+    cursor.execute("SET SESSION lock_wait_timeout=1")
     cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS {table} (
             archive_id CHAR(64) NOT NULL DEFAULT '',
@@ -322,6 +326,9 @@ def table_sql(cursor, table):
 def store_rows(connection, table, rows, archive_id=""):
     with closing(connection.cursor()) as cursor:
         table_sql(cursor, table)
+        # Schema discovery can open a read transaction on an existing table.
+        # Finish that preparation before the archive's atomic replacement.
+        connection.commit()
         connection.start_transaction()
         if archive_id:
             # Replace a reissued archive atomically, including rows the publisher removed.

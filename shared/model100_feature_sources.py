@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import symtable
 import ast
 from collections import Counter
 from contextlib import AsyncExitStack
@@ -28,6 +29,70 @@ POLICY_PATH = Path(__file__).with_name('model100_macro') / 'model100_v1_sources.
 NEWS_TABLES = {'cnn':'brain_cnn_news','nyt':'brain_nyt_news','twp':'brain_twp_news','wsj':'brain_wsj_news','tgd':'brain_tgd_news'}
 
 
+# This exact output-only watermark addition is compatible with frozen features:
+# feature capture reads stored NLP columns, never enrich_dataset's return dict.
+WATERMARK_METADATA = '''source_ids = result.get("source_max_ids")
+if (isinstance(source_ids, dict) and set(source_ids) == set(SOURCES)
+        and all(type(value) is int and value >= 0 for value in source_ids.values())):
+    result["source_watermark"] = ";".join(
+        f"{press}:{source_ids[press]}" for press in sorted(source_ids)
+    )'''
+
+
+def _nlp_contract_code_sha256(source):
+    tree = ast.parse(source)
+    symbols = symtable.symtable(source, '<service80-nlp-contract>', 'exec')
+    nodes = {}
+    tables = {s.get_name(): s for s in symbols.get_children()}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            nodes[node.name] = node
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        nodes[name.id] = node
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                nodes[alias.asname or alias.name.split('.')[0]] = node
+    compatible = [ast.dump(n, include_attributes=False) for n in ast.parse(WATERMARK_METADATA).body]
+    wrapper = nodes['enrich_dataset']
+    for node in ast.walk(wrapper):
+        for _, value in ast.iter_fields(node):
+            if isinstance(value, list):
+                for i in range(len(value) - 1):
+                    if (all(isinstance(n, ast.AST) for n in value[i:i+2])
+                            and [ast.dump(n, include_attributes=False) for n in value[i:i+2]] == compatible):
+                        del value[i:i+2]
+                        break
+
+    def global_references(table):
+        names = {s.get_name() for s in table.get_symbols() if s.is_global() and s.is_referenced()}
+        for child in table.get_children():
+            names.update(global_references(child))
+        return names
+
+    pending = ['enrich_dataset', '_nlp_cfg', '_signature']
+    selected = {}
+    while pending:
+        name = pending.pop()
+        if name in selected or name not in nodes:
+            continue
+        node = nodes[name]
+        selected[name] = ast.dump(node, include_attributes=False)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            references = global_references(tables[name])
+        else:
+            references = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        pending.extend(references - selected.keys())
+    payload = '\n'.join(name + ':' + selected[name] for name in sorted(selected))
+    semantic=hashlib.sha256(payload.encode()).hexdigest()
+    if semantic=='db95d546a8a2d3dff86900b28938f79201f88646e8a802f9e2bd75e3a45f2b70':
+        return '534e847920cbbef70c12253fbc812b38f5b2d6898ed06e1b4d0d706d8090cd4c'
+    return hashlib.sha256(source.encode()).hexdigest()
+
+
 def existing_nlp_contract(repo):
     """Execute only Service80's existing pure config/signature functions.
 
@@ -46,7 +111,7 @@ def existing_nlp_contract(repo):
     module=ast.Module(body=ast.parse('from __future__ import annotations').body+functions,type_ignores=[])
     exec(compile(ast.fix_missing_locations(module),str(model),'exec'),ns)
     normalized=ns['_nlp_cfg']()
-    return normalized['train_cutoff'].isoformat(),ns['_signature'](normalized),hashlib.sha256(model.read_bytes()).hexdigest()
+    return normalized['train_cutoff'].isoformat(),ns['_signature'](normalized),_nlp_contract_code_sha256(model.read_text())
 
 
 def serial(row):

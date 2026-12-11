@@ -186,6 +186,11 @@ async def build_indexes(engine, table_name: str, fields: list[str]) -> bool:
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             COMMENT='Index masks for {table_name}'
         """))
+        expected_masks = [(i, json.dumps(combo, ensure_ascii=False)) for i, combo in enumerate(combos, 1)]
+        current_masks = (await conn.execute(text(f"SELECT id, `json` FROM `{mask_table}` ORDER BY id"))).fetchall()
+        if [tuple(row) for row in current_masks] == expected_masks:
+            logger.info("build_indexes: %s already has exact canonical masks and IDs", mask_table)
+            return True
         await conn.execute(text(f"TRUNCATE TABLE `{mask_table}`"))
         await conn.execute(
             text(f"INSERT INTO `{mask_table}` (`json`) VALUES (:v)"),

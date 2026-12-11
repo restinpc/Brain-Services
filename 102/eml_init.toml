@@ -1,0 +1,15 @@
+[eml]
+# Accepted against real B1 full-history checkpoints; admission still checks resources.
+init_optimized = true
+init_workers = 32
+init_snapshot_mib = 128
+# Includes the 8 GiB original per-fit guard, snapshots and estimated overhead.
+init_per_worker_mib = 10240
+init_pool_memory_mib = 327680
+init_host_reserve_mib = 32768
+
+[framework.dataset]
+snapshot_identity = "causal_prefix"
+snapshot_asof = "request_date"
+snapshot_availability = "full_date_assumed"
+date_field = "date"

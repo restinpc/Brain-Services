@@ -21,8 +21,8 @@ NAMES = {
 
 def load(source, label):
     tree = ast.parse(source)
-    selected = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in NAMES]
-    assert len(selected) == len(NAMES)
+    selected = [n for n in tree.body if isinstance(n, ast.FunctionDef) and (n.name in NAMES or n.name == "_prepare_analog_metadata")]
+    assert NAMES.issubset({n.name for n in selected})
     ns = dict(np=np, datetime=datetime, timedelta=timedelta, bisect=bisect, Any=Any,
               VAR_RANGE=list(range(8)), TYPES_RANGE=list(range(5)), SHIFT_WINDOW=12,
               TOPIC_FOCUS_MIN=.36, CLUSTER_SIM_MIN=.70, NOVELTY_MIN=.35,

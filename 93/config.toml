@@ -20,7 +20,7 @@ var_range = [0, 2, 10]
 # 3 — только итоги, 4 — знаки вместо базисных пунктов.
 types_range = [0, 1, 2, 3, 4]
 shift_window = 12
-# Каждый ребилд догоняет котировки одним парсером (реальные, затем кроссы).
+# Rebuild refreshes the derived in-memory series; collection belongs to parser.php.
 rebuild_interval = 1800
 reload_interval = 3600
 
@@ -45,7 +45,7 @@ include_totals = true
 history_margin_days = 60
 # background — котировки и ключи догоняются фоновым потоком и при ребилде;
 # off — автоматический запуск парсера отключён, его запускают отдельно.
-quotes_refresh = "background"
+quotes_refresh = "off"
 # Допуск сверх длительности бара: часовой считается устаревшим через 60+90 мин,
 # дневной — через 1440+90.
 quotes_max_age_minutes = 90
@@ -53,7 +53,7 @@ refresh_cooldown_minutes = 30
 # База с таблицей ключей: vlad = DB_*, brain = MASTER_*.
 # На сервере оставьте vlad, если парсеры пишут в DB_*; brain — если
 # sasha_rates_keys лежит в той же схеме, что и brain_rates_*.
-quotes_engine = "vlad"
+quotes_engine = "brain"
 # Переопределяется SASHA_RATES_KEYS_TABLE; передаётся парсеру при автозапуске.
 keys_table = "sasha_rates_keys"
 # Каталог с SashaRates.py; относительный путь считается от папки модели 93.
@@ -63,3 +63,9 @@ keys_table = "sasha_rates_keys"
 parsers_dir = ""
 # При необходимости задайте Python окружения с requirements-sasha-rates.txt.
 parser_python = ""
+
+[input_readiness]
+required_tables = ["sasha_rates_keys"]
+# A successful mid-bar fetch can contain a provisional Yahoo candle. Wait for
+# the ordinary post-close calendar poll; never change momentum definitions.
+source_poll_after_candle_close = true

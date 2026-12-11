@@ -1,0 +1,5 @@
+# PHP input admission for the existing legacy service.
+# Calculation settings continue to come from model.py/server.py and the existing environment.
+
+[input_readiness]
+required_tables = ["brain_cnn_ner", "brain_cnn_news", "brain_nyt_ner", "brain_nyt_news", "brain_twp_ner", "brain_twp_news", "brain_tgd_ner", "brain_tgd_news", "brain_wsj_ner", "brain_wsj_news"]

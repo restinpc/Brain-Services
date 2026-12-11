@@ -16,7 +16,6 @@ SCRIPT_VERSION = 2026-05-26-wm-rest-custom-aishub-aisstream
        https://www.worldmonitor.app/api/maritime/v1/get-vessel-snapshot
      Заголовки:
        X-WorldMonitor-Key: <WM_API_KEY>
-       Authorization: Bearer <WM_API_KEY>
 
   2) Legacy WorldMonitor endpoints, если задан WM_TRY_LEGACY=1
        /api/ais-snapshot
@@ -59,7 +58,9 @@ import time
 import random
 import traceback
 import asyncio
+import math
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -210,6 +211,8 @@ def _sf(v):
 def _si(v):
     if v is None or v == "":
         return None
+    if type(v) is int:
+        return v
     try:
         return int(float(str(v).replace(",", "")))
     except Exception:
@@ -279,6 +282,64 @@ def _extract_vessels_from_any(data):
     return [], data if isinstance(data, dict) else {}
 
 
+def _worldmonitor_snapshot_payload(data):
+    # Current maritime RPC wraps its snapshot. Unavailable seed != zero ships.
+    if not isinstance(data, dict) or data.get("dataAvailable") is not True:
+        return None
+    snapshot = data.get("snapshot")
+    if not isinstance(snapshot, dict) or not snapshot:
+        return None
+    status = snapshot.get("status")
+    if not isinstance(status, dict) or type(status.get("connected")) is not bool:
+        return None
+    numbers = []
+    for value in (data.get("fetchedAt"), snapshot.get("snapshotAt"),
+                  snapshot.get("sequence"), status.get("vessels")):
+        # Proto int64 JSON may be decimal strings; never pass them through float.
+        if type(value) is int or (isinstance(value, str) and value.isascii() and value.isdecimal()):
+            try:
+                number = int(value)
+            except ValueError:
+                return None
+        elif type(value) is float and math.isfinite(value) and value.is_integer() and abs(value) <= 9007199254740991:
+            number = int(value)
+        else:
+            return None
+        if number < 0:
+            return None
+        numbers.append(number)
+    if numbers[0] == 0 or numbers[1] == 0:
+        return None
+    if numbers[2] > 9223372036854775807 or numbers[3] > 2147483647:
+        return None
+    if any(n > 253402300799999 for n in numbers[:2]):
+        return None
+    try:
+        observed_at = datetime.fromtimestamp(numbers[1] // 1000, timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if not isinstance(snapshot.get("densityZones"), list) or not isinstance(snapshot.get("disruptions"), list):
+        return None
+    candidates = snapshot.get("candidateReports", [])
+    if not isinstance(candidates, list):
+        return None
+    if any(not isinstance(item, dict) for rows in (
+        snapshot["densityZones"], snapshot["disruptions"], candidates
+    ) for item in rows):
+        return None
+    return {
+        "source": "worldmonitor",
+        "sequence": numbers[2],
+        "timestamp": numbers[1],
+        "status": "connected" if status["connected"] else "offline",
+        "totalVessels": numbers[3],
+        "density": snapshot["densityZones"],
+        "disruptions": snapshot["disruptions"],
+        "candidateReports": candidates,
+        "_worldmonitor_observed_at": observed_at,
+    }
+
+
 def _fetch_worldmonitor_snapshot(session):
     if not WM_API_KEY:
         print("    WorldMonitor: WM_API_KEY не задан, пропускаем")
@@ -286,7 +347,6 @@ def _fetch_worldmonitor_snapshot(session):
 
     headers = {
         "X-WorldMonitor-Key": WM_API_KEY,
-        "Authorization": f"Bearer {WM_API_KEY}",
         "Accept": "application/json",
     }
     urls = list(WM_AIS_API_URLS)
@@ -296,6 +356,10 @@ def _fetch_worldmonitor_snapshot(session):
     for url in urls:
         print(f"    Источник: WorldMonitor REST -> {url}")
         data = _request_json(session, url, headers=headers, timeout=60)
+        if urlsplit(url).path.rstrip("/").endswith("/get-vessel-snapshot") or (
+            isinstance(data, dict) and any(k in data for k in ("snapshot", "dataAvailable"))
+        ):
+            data = _worldmonitor_snapshot_payload(data)
         if data:
             data["source"] = data.get("source", "worldmonitor")
             return data
@@ -608,28 +672,30 @@ class AISCollector:
     def ensure_table(self):
         conn = self.get_db_connection()
         c = conn.cursor()
-        c.execute(f"""
-            CREATE TABLE IF NOT EXISTS `{self.table_name}` (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                sequence_id BIGINT COMMENT 'AIS sequence number',
-                api_timestamp VARCHAR(50) COMMENT 'Timestamp из API',
-                ais_status VARCHAR(50) COMMENT 'connected/degraded/offline/empty',
-                disruption_count INT COMMENT 'Кол-во chokepoint records',
-                disruptions_json LONGTEXT COMMENT 'Полный JSON disruptions/chokepoints',
-                density_json LONGTEXT COMMENT 'Vessel density grid',
-                candidate_count INT COMMENT 'Кол-во naval candidates',
-                candidates_json LONGTEXT COMMENT 'Полный JSON candidateReports',
-                total_vessels INT COMMENT 'Общее кол-во судов',
-                snapshot_hour DATETIME NOT NULL COMMENT 'Для дедупликации',
-                snapshot_at DATETIME NOT NULL,
-                loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE KEY uq_snapshot_hour (snapshot_hour),
-                INDEX idx_sequence (sequence_id),
-                INDEX idx_snapshot (snapshot_at),
-                INDEX idx_disruptions (disruption_count DESC)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            COMMENT='AIS maritime snapshot (chokepoints + naval candidates)';
-        """)
+        c.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE=\'BASE TABLE\' LIMIT 1", (self.table_name,))
+        if c.fetchone() is None:
+            c.execute(f"""
+                CREATE TABLE IF NOT EXISTS `{self.table_name}` (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    sequence_id BIGINT COMMENT 'AIS sequence number',
+                    api_timestamp VARCHAR(50) COMMENT 'Timestamp из API',
+                    ais_status VARCHAR(50) COMMENT 'connected/degraded/offline/empty',
+                    disruption_count INT COMMENT 'Кол-во chokepoint records',
+                    disruptions_json LONGTEXT COMMENT 'Полный JSON disruptions/chokepoints',
+                    density_json LONGTEXT COMMENT 'Vessel density grid',
+                    candidate_count INT COMMENT 'Кол-во naval candidates',
+                    candidates_json LONGTEXT COMMENT 'Полный JSON candidateReports',
+                    total_vessels INT COMMENT 'Общее кол-во судов',
+                    snapshot_hour DATETIME NOT NULL COMMENT 'Для дедупликации',
+                    snapshot_at DATETIME NOT NULL,
+                    loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uq_snapshot_hour (snapshot_hour),
+                    INDEX idx_sequence (sequence_id),
+                    INDEX idx_snapshot (snapshot_at),
+                    INDEX idx_disruptions (disruption_count DESC)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                COMMENT='AIS maritime snapshot (chokepoints + naval candidates)';
+            """)
         conn.commit()
         c.close()
         conn.close()
@@ -664,7 +730,9 @@ class AISCollector:
             print("    Нет данных AIS snapshot")
             raise SystemExit(2)
 
-        now = datetime.now(timezone.utc)
+        now = data.get("_worldmonitor_observed_at")
+        if not isinstance(now, datetime):
+            now = datetime.now(timezone.utc)
         snapshot_at = now.replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
         snapshot_hour = now.replace(minute=0, second=0, microsecond=0, tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -712,7 +780,7 @@ class AISCollector:
             _json_limit(density),
             len(candidates),
             _json_limit(candidates),
-            total_vessels if total_vessels and total_vessels > 0 else None,
+            total_vessels if total_vessels is not None and total_vessels >= 0 else None,
             snapshot_hour,
             snapshot_at,
         )

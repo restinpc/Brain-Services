@@ -1,0 +1,25 @@
+[explanations]
+enabled = false
+max_records = 100000
+
+[explanations.source]
+adapter = "context_events"
+dataset = "sasha_ta_patterns_enriched"
+id_field = "id"
+event_field = "date_dt"
+context_field = "event_type"
+timezone = "Europe/Moscow"
+selector_provider = "explanation_source:selector"
+
+[explanations.source.fields.value]
+label_ru = "Величина обнаруженного свечного признака"
+role = "pattern_measurement_not_quote"
+[explanations.source.fields.pct_change]
+label_ru = "Преобразованный признак свечной модели"
+role = "model_feature_not_quote_return"
+
+
+# Enable inference only after the existing AI-Test admission owner is verified.
+[explanations.generation]
+queue_admission_verified = false
+model_digest = "17052f91a42e97930aa6e28a6c6c06a983e6a58dbb00434885a0cf5313e376f7"

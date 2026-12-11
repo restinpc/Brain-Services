@@ -191,28 +191,30 @@ class QuotesCollector:
     def ensure_table(self):
         conn = self.get_db_connection()
         c = conn.cursor()
-        c.execute(f"""
-            CREATE TABLE IF NOT EXISTS `{self.table_name}` (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                symbol VARCHAR(20) NOT NULL,
-                current_price DECIMAL(20,6),
-                change_amount DECIMAL(20,6),
-                change_pct DECIMAL(10,4),
-                high_price DECIMAL(20,6),
-                low_price DECIMAL(20,6),
-                open_price DECIMAL(20,6),
-                prev_close DECIMAL(20,6),
-                timestamp_unix BIGINT COMMENT 'Finnhub timestamp',
-                raw_json TEXT COMMENT 'Полный JSON квоты',
-                snapshot_hour DATETIME NOT NULL COMMENT 'Для дедупликации: один snapshot в час',
-                snapshot_at DATETIME NOT NULL,
-                loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE KEY uq_symbol_hour (symbol, snapshot_hour),
-                INDEX idx_symbol (symbol),
-                INDEX idx_snapshot (snapshot_at)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            COMMENT='Finnhub market quotes';
-        """)
+        c.execute("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND TABLE_TYPE=\'BASE TABLE\' LIMIT 1", (self.table_name,))
+        if c.fetchone() is None:
+            c.execute(f"""
+                CREATE TABLE IF NOT EXISTS `{self.table_name}` (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    symbol VARCHAR(20) NOT NULL,
+                    current_price DECIMAL(20,6),
+                    change_amount DECIMAL(20,6),
+                    change_pct DECIMAL(10,4),
+                    high_price DECIMAL(20,6),
+                    low_price DECIMAL(20,6),
+                    open_price DECIMAL(20,6),
+                    prev_close DECIMAL(20,6),
+                    timestamp_unix BIGINT COMMENT 'Finnhub timestamp',
+                    raw_json TEXT COMMENT 'Полный JSON квоты',
+                    snapshot_hour DATETIME NOT NULL COMMENT 'Для дедупликации: один snapshot в час',
+                    snapshot_at DATETIME NOT NULL,
+                    loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uq_symbol_hour (symbol, snapshot_hour),
+                    INDEX idx_symbol (symbol),
+                    INDEX idx_snapshot (snapshot_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                COMMENT='Finnhub market quotes';
+            """)
         conn.commit()
         c.close()
         conn.close()

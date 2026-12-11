@@ -78,6 +78,16 @@ class RichTests(unittest.TestCase):
         e=r.build_at('2026-01-01T15:00:00Z')['groups']['news']['events'][0]
         self.assertIsNone(e['event_type']);self.assertIsNone(e['cluster_similarity'])
 
+    def test_model80_all_semantic_fields_preserved_without_text(self):
+        b=self.news_base(1)
+        values=dict(topic_id=12,topic_focus=.7,novelty=.8,confirmation_count=3,quality_score=.9)
+        b.news['cnn'].rows[0].update(values)
+        extra=dict(press='cnn',source_id=0,nlp_updated_at='2026-01-01T14:00:00',event_type='ECB_RATE',cluster_id=321,cluster_similarity=.82)
+        e=unpack(RichContextBuilder(b,{'news':[extra]}).build_at('2026-01-01T15:00:00Z'))['groups']['news']['events'][0]
+        for k,v in {**values,**{k:extra[k] for k in ('event_type','cluster_id','cluster_similarity')}}.items():
+            self.assertEqual(e[k],v,k)
+        self.assertNotIn('text',e);self.assertEqual(e['semantic_metadata_status'],'MATCHED_ROW_VERSION')
+
     def test_gdelt_future(self):
         r=RichContextBuilder(self.base(),{'gdelt':[dict(available_at='2026-01-01T16:00:00Z',row_id='future')]})
         self.assertEqual(r.build_at('2026-01-01T15:00:00Z')['groups']['gdelt']['events'],[])

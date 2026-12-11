@@ -1,0 +1,5 @@
+# PHP input admission for the existing legacy service.
+# Calculation settings continue to come from model.py/server.py and the existing environment.
+
+[input_readiness]
+required_tables = ["sasha_fred_dff"]

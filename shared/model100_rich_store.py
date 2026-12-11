@@ -15,7 +15,7 @@ def encode_context(row,rich,schema,version=DATASET):
     for k,v in rich['groups'].items():
         if rich['group_sha256'].get(k)!=digest(v):raise ValueError('RICH_GROUP_SHA_MISMATCH')
     raw=canonical(rich)
-    if len(raw.encode())>MAX_BYTES:raise ValueError('RICH_CONTEXT_SIZE_LIMIT')
+    if MAX_BYTES is not None and len(raw.encode())>MAX_BYTES:raise ValueError('RICH_CONTEXT_SIZE_LIMIT')
     p=encode_row(row,schema,version)
     p['builder_version']=VERSION
     p.update(rich_context=raw,rich_sha256=digest(rich))

@@ -1,0 +1,33 @@
+[explanations]
+enabled = false
+max_records = 100000
+
+[explanations.source]
+adapter = "context_events"
+dataset = "sasha_alpha_daily_eurusd_ind_enriched"
+id_field = "id"
+event_field = "date_dt"
+context_field = "event_type"
+timezone = "Europe/Moscow"
+
+[explanations.source.fields.value]
+label_ru = "Сводная величина технического признака"
+role = "transformed_indicator_not_quote"
+[explanations.source.fields.pct_change]
+label_ru = "Изменение сводной величины технического признака"
+unit = "%"
+role = "indicator_change_not_price_return"
+[explanations.source.fields.rsi_14]
+label_ru = "Индекс относительной силы за 14 периодов"
+[explanations.source.fields.sma_20]
+label_ru = "Простая средняя за 20 периодов"
+[explanations.source.fields.ema_12]
+label_ru = "Экспоненциальная средняя за 12 периодов"
+[explanations.source.fields.ema_26]
+label_ru = "Экспоненциальная средняя за 26 периодов"
+
+
+# Enable inference only after the existing AI-Test admission owner is verified.
+[explanations.generation]
+queue_admission_verified = false
+model_digest = "17052f91a42e97930aa6e28a6c6c06a983e6a58dbb00434885a0cf5313e376f7"
