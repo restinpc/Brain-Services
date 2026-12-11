@@ -1227,7 +1227,7 @@ class _RuntimeCoordinator:
         self.model_limit_source = str(model_limit_source)
         self.model_queue_limit = max(0, _env_int("MODEL_COMPUTE_QUEUE", min(self.model_limit, 8)))
         self.model_admission_limit = self.model_limit + self.model_queue_limit
-        self.proxy_limit = max(1, int(os.getenv("CACHE_UPSTREAM_CONCURRENCY", "4")))
+        self.proxy_limit = max(1, int(os.getenv("CACHE_UPSTREAM_CONCURRENCY", str(self.model_limit))))
         self.model_executor = _cf.ThreadPoolExecutor(
             max_workers=self.model_limit,
             thread_name_prefix=f"model_{self.service_id}",
@@ -6710,7 +6710,7 @@ def build_app(model_module) -> FastAPI:
             "pid": int(os.getpid()),
             "framework_version": FRAMEWORK_VERSION,
             "model_compute_concurrency": int(rc.model_limit if rc else 1),
-            "http_inflight_limit": int(rc.model_limit if rc else 1),
+            "http_inflight_limit": int((rc.proxy_limit if s.compute_worker is False else rc.model_limit) if rc else 1),
             "model_queue_limit": int(rc.model_queue_limit if rc else 0),
         }
 
@@ -6806,7 +6806,7 @@ def build_app(model_module) -> FastAPI:
                 "singleflight_keys":  (len(s.runtime_coordinator._flights) if s.runtime_coordinator else 0),
                 "runtime":            (s.runtime_coordinator.snapshot() if s.runtime_coordinator else {}),
                 "state_gate":         s.state_gate.snapshot(),
-                "http_inflight_limit": (s.runtime_coordinator.model_limit if s.runtime_coordinator else 1),
+                "http_inflight_limit": _capacity_file_payload()["http_inflight_limit"],
                 "capacity_file":      s.capacity_file or None,
                 "weight_codes":       len(s.weight_codes),
                 "ctx_index":          len(s.ctx_index),
