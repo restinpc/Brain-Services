@@ -26,11 +26,13 @@ SDMX_CSV = "application/vnd.sdmx.data+csv;version=2.0.0"
 IRFCL_TABLE = "sasha_imf_international_reserves"
 IRFCL_DEFAULT_KEY = "USA.*.*.*"
 IRFCL_USD_EUR_ONLY = False
+WEO_TABLE = "sasha_imf_weo"
+WEO_VINTAGES_TABLE = "sasha_imf_weo_vintages"
 
 # Key order follows each dataflow's published DSD, not the CSV column order.
 DATASETS = {
     IRFCL_TABLE: ("IMF.STA", "IRFCL", "COUNTRY INDICATOR SECTOR FREQUENCY", IRFCL_DEFAULT_KEY, 180),
-    "sasha_imf_weo": ("IMF.RES", "WEO", "COUNTRY INDICATOR FREQUENCY", "USA.*.A", None),
+    WEO_TABLE: ("IMF.RES", "WEO", "COUNTRY INDICATOR FREQUENCY", "USA.*.A", None),
     "sasha_imf_cpi": ("IMF.STA", "CPI", "COUNTRY INDEX_TYPE COICOP_1999 TYPE_OF_TRANSFORMATION FREQUENCY",
                 "USA.*.*.*.M", 180),
     "sasha_imf_bop": ("IMF.STA", "BOP", "COUNTRY BOP_ACCOUNTING_ENTRY INDICATOR UNIT FREQUENCY",
@@ -85,8 +87,14 @@ def observations(records, dimensions, flow, source, vintage="", usd_eur_only=Fal
                       } and cell is not None and str(cell).strip()}
         structure_id = str(row.get("STRUCTURE_ID") or row.get("DATAFLOW") or "")
         version = re.search(r"\(([^)]+)\)$", structure_id)
+        release = vintage
+        if release is None:
+            published = row.get("PUBLICATION_DATE") or ""
+            if not re.fullmatch(r"\d{4}-(?:04|10)-\d{2}(?:T.*)?", published):
+                raise ValueError(f"WEO: отсутствует корректная PUBLICATION_DATE для {series_key}: {published!r}")
+            release = date.fromisoformat(published[:10]).isoformat()[:7]
         yield (
-            parse_period(period), series_key, value, period, vintage,
+            parse_period(period), series_key, value, period, release,
             version[1] if version else None, row.get("UNIT") or None, row.get("SCALE") or None,
             row.get("OBS_STATUS") or row.get("STATUS") or None,
             json.dumps(attributes, ensure_ascii=False), source,
@@ -278,7 +286,8 @@ def save_rows(connection, table, rows, historical=False):
 
 
 def query_records(args, session):
-    agency, flow, dimension_names, default_key, lookback = DATASETS[args.table_name]
+    dataset = WEO_TABLE if args.table_name == WEO_VINTAGES_TABLE else args.table_name
+    agency, flow, dimension_names, default_key, lookback = DATASETS[dataset]
     dimensions = dimension_names.split()
     start = args.since
     if args.from_file:
@@ -305,6 +314,8 @@ def query_records(args, session):
             if args.until:
                 constraints.append(f"le:{args.until.isoformat()}")
             params = {}
+            if args.table_name == WEO_VINTAGES_TABLE or args.vintage:
+                params["attributes"] = "all"
             if constraints:
                 # The IMF's service expects ISO dates, including for annual and monthly series.
                 params["c[TIME_PERIOD]"] = "+".join(constraints)
@@ -320,15 +331,24 @@ def filtered_observations(records, dimensions, flow, source, args, start):
     if args.from_file and args.country:
         records = (row for row in records if row.get("COUNTRY") in args.country)
     currency_filter = flow == "IRFCL" and IRFCL_USD_EUR_ONLY and not args.all_currencies
-    for row in observations(records, dimensions, flow, source, args.vintage or "", currency_filter):
+    api_vintage = not args.from_file and (args.table_name == WEO_VINTAGES_TABLE or args.vintage)
+    vintage = None if api_vintage else args.vintage or ""
+    for row in observations(records, dimensions, flow, source, vintage, currency_filter):
         if (start is None or row[0] >= start) and (args.until is None or row[0] <= args.until):
             yield row
+
+
+def verify_vintage(rows, vintage):
+    for row in rows:
+        if row[4] != vintage:
+            raise ValueError(f"WEO: запрошен выпуск {vintage}, источник вернул {row[4]}")
+        yield row
 
 
 def run(argv=None):
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("table_name", choices=DATASETS)
+    parser.add_argument("table_name", choices=(*DATASETS, WEO_VINTAGES_TABLE))
     for name, env in (("host", "DB_HOST"), ("port", "DB_PORT"), ("user", "DB_USER"),
                       ("password", "DB_PASSWORD"), ("database", "DB_NAME")):
         parser.add_argument(name, nargs="?", default=os.getenv(env, "3306" if name == "port" else None))
@@ -354,38 +374,38 @@ def run(argv=None):
         parser.error("--latest должен быть положительным")
     if args.from_file and (args.key or args.latest or args.version):
         parser.error("--from-file несовместим с --key, --latest и --version")
-    if args.vintage and (args.table_name != "sasha_imf_weo" or not re.fullmatch(r"\d{4}-(?:04|10)", args.vintage)
-                         or not (args.from_file or args.version)):
-        parser.error("--vintage применяется к WEO в формате YYYY-04 или YYYY-10 с --from-file или --version")
+    if args.vintage and (args.table_name not in (WEO_TABLE, WEO_VINTAGES_TABLE)
+                         or not re.fullmatch(r"\d{4}-(?:04|10)", args.vintage)):
+        parser.error("--vintage применяется к WEO в формате YYYY-04 или YYYY-10")
+    if args.table_name == WEO_VINTAGES_TABLE and args.from_file and not args.vintage:
+        parser.error("Для локального файла WEO укажите --vintage")
+    if args.table_name == WEO_TABLE and args.vintage and not (args.from_file or args.version):
+        parser.error("Для выпуска WEO используйте sasha_imf_weo_vintages или задайте --from-file или --version")
     if not args.dry_run and not all((args.host, args.user, args.database)):
         parser.error("Укажите DB_HOST, DB_USER и DB_NAME или используйте --dry-run")
 
-    # Prepare the registered target before contacting providers. A source outage
-    # must not leave the registration unable to bootstrap its own schema.
-    if not args.dry_run:
-        table = "sasha_imf_weo_vintages" if args.vintage else args.table_name
-        with closing(mysql.connector.connect(host=args.host, port=int(args.port), user=args.user,
-                                             password=args.password, database=args.database)) as connection:
-            with closing(connection.cursor()) as cursor:
-                ensure_table(cursor, table, bool(args.vintage))
-            connection.commit()
-
+    historical = args.table_name == WEO_VINTAGES_TABLE or bool(args.vintage)
+    table = WEO_VINTAGES_TABLE if historical else args.table_name
     with make_session() as session:
         rows = query_records(args, session)
         first = next(rows, None)
         if first is None:
+            if historical:
+                raise ValueError("WEO: источник не вернул наблюдений для снимка выпуска")
             print("Данные источника не содержат наблюдений по выбранным параметрам.")
             return
         rows = chain([first], rows)
+        if historical:
+            vintage = args.vintage or first[4]
+            rows = verify_vintage(rows, vintage)
         if args.dry_run:
-            print(f"Пример: {first[1]} | {first[3]} | {first[2]}")
+            print(f"Пример: {first[1]} | {first[3]} | {first[2]}" + (f" | выпуск {vintage}" if historical else ""))
             print(f"Проверено наблюдений: {sum(1 for _ in rows)}")
             return
-        table = "sasha_imf_weo_vintages" if args.vintage else args.table_name
         with closing(mysql.connector.connect(host=args.host, port=int(args.port), user=args.user,
                                              password=args.password, database=args.database)) as connection:
-            count = save_rows(connection, table, rows, bool(args.vintage))
-        print(f"{table}: обработано наблюдений {count}")
+            count = save_rows(connection, table, rows, historical)
+        print(f"{table}: обработано наблюдений {count}" + (f", выпуск {vintage}" if historical else ""))
 
 
 if __name__ == "__main__":
