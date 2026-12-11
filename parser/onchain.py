@@ -12,9 +12,6 @@ DB_HOST, DB_PORT, DB_USER, DB_PASSWORD и DB_NAME из .env.
 Публичные данные предоставляют Blockchain.com, mempool.space, growthepie,
 DefiLlama, Blockchair и Eita.
 Пропуски в дневных графиках BTC восстанавливаются по блокам за нужные дни UTC.
-Для уникальных BTC-адресов на входах и необязательной ранней истории нужны google-cloud-bigquery, проект
-ONCHAIN_BQ_PROJECT (или GOOGLE_CLOUD_PROJECT) и Google Application Default
-Credentials (например, gcloud auth application-default login).
 ONCHAIN_BQ_MAX_BYTES ограничивает суммарный объём за запуск
 (по умолчанию 1 TiB). Месячная квота зависит от других запросов к BigQuery.
 --dry-run показывает охват публичных рядов и оценки BigQuery без записи в MySQL.
@@ -226,7 +223,7 @@ class BigQuerySource:
 def read_json(http, url: str, params: dict | None = None):
     response = http.get(url, params=params, timeout=(10, 30))
     if not response.ok:
-        raise RuntimeError(f"{url} HTTP {response.status_code}")
+        raise requests.HTTPError(f"{url} HTTP {response.status_code}", response=response)
     return response.json()
 
 
@@ -274,17 +271,40 @@ def fetch_public(http, dataset: Series, start: date, end: date):
     return ((utc_day(timestamp), value) for timestamp, value in data["totalDataChart"])
 
 
+def blockchair_gas_aggregate(http, start: date, stop: date):
+    return get_json(http, BLOCKCHAIR_ETH_BLOCKS, {
+        "q": f"time({start} 00:00:00..{stop - ONE_DAY} 23:59:59)",
+        "a": "date,sum(gas_used)",
+        "limit": 366,
+        "s": "date(asc)",
+    })["data"]
+
+
+def ethereum_gas_range(http, start: date, stop: date):
+    try:
+        rows = blockchair_gas_aggregate(http, start, stop)
+    except requests.HTTPError as exc:
+        if exc.response is None or exc.response.status_code != 500:
+            raise
+        if stop - start > ONE_DAY:
+            middle = start + (stop - start).days // 2 * ONE_DAY
+            print(f" Blockchair HTTP 500 за [{start}, {stop}) UTC. Разбиваем запрос на две части.", flush=True)
+            yield from ethereum_gas_range(http, start, middle)
+            yield from ethereum_gas_range(http, middle, stop)
+            return
+        # The aggregation groups by UTC date, so including the next day leaves this day's sum intact.
+        print(f" Blockchair HTTP 500 за {start}. Запрашиваем вместе со следующими сутками.", flush=True)
+        rows = blockchair_gas_aggregate(http, start, stop + ONE_DAY)
+    for row in rows:
+        day = date.fromisoformat(row["date"])
+        if start <= day < stop:
+            yield day, row["sum(gas_used)"]
+
+
 def fetch_ethereum_gas(http, start: date, end: date):
     while start < end:
         stop = min(end, date(start.year + 1, 1, 1))
-        data = get_json(http, BLOCKCHAIR_ETH_BLOCKS, {
-            "q": f"time({start} 00:00:00..{stop - ONE_DAY} 23:59:59)",
-            "a": "date,sum(gas_used)",
-            "limit": 366,
-            "s": "date(asc)",
-        })
-        for row in data["data"]:
-            yield date.fromisoformat(row["date"]), row["sum(gas_used)"]
+        yield from ethereum_gas_range(http, start, stop)
         start = stop
 
 
