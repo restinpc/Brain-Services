@@ -17,6 +17,7 @@ vision_codes.py — индекс CV-паттернов из таблиц brain_i
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -326,13 +327,13 @@ def index_table_name(algorithm: int, rates_table: str) -> str | None:
     return candidates[0]
 
 
-def _describe(conn, table: str) -> list[str]:
-    rows = conn.execute(text(f"DESCRIBE `{table}`")).fetchall()
-    return [str(row[0]) for row in rows]
+def _describe(conn, table: str) -> list:
+    return conn.execute(text(f"SHOW FULL COLUMNS FROM `{table}`")).fetchall()
 
 
 def _load_cells(conn, index_table: str, rates_table: str, _timing=None) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
-    columns = _describe(conn, index_table)
+    metadata = _describe(conn, index_table)
+    columns = [str(row[0]) for row in metadata]
     cell_cols: list[tuple[str, int, int]] = []
     for name in columns:
         parsed = _parse_cell_name(name)
@@ -373,6 +374,47 @@ def _load_cells(conn, index_table: str, rates_table: str, _timing=None) -> tuple
             [],
         )
 
+    packed = False
+    by_name = {str(row[0]): row for row in metadata}
+    # Only pack native Unicode cells. Equal-date rows must be interchangeable
+    # in the SAME RR snapshot; keep the original scalar query otherwise.
+    if (date_col and str(by_name[date_col][1]).lower() == "datetime"
+            and by_name[date_col][4] in ("PRI", "UNI", "MUL")
+            and len({by_name[name][2] for name, _, _ in cell_cols}) == 1
+            and all(str(by_name[name][1]).lower() == "varchar(4)"
+                    and str(by_name[name][2]).startswith(("ascii_", "utf8mb3_", "utf8mb4_"))
+                    for name, _, _ in cell_cols)):
+        driver = getattr(getattr(conn, "connection", None), "driver_connection", None)
+        if getattr(driver, "use_unicode", False) is True and getattr(driver, "encoding", None) == "utf8":
+            isolation, autocommit, charset, packet, table_engine = conn.execute(text(
+                "SELECT @@transaction_isolation,@@autocommit,"
+                "@@character_set_results,@@max_allowed_packet,"
+                "(SELECT ENGINE FROM information_schema.TABLES "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:table_name)"
+            ), {"table_name": index_table}).fetchone()
+            if (table_engine == "InnoDB" and isolation == "REPEATABLE-READ" and autocommit == 0
+                    and charset == "utf8mb4" and packet >= len(cell_cols) * 28 + 64):
+                duplicate_groups = conn.execute(text(
+                    f"SELECT `{date_col}`,COUNT(*) FROM `{index_table}` "
+                    f"GROUP BY `{date_col}` HAVING COUNT(*)>1 ORDER BY `{date_col}` LIMIT 3"
+                )).fetchall()
+                packed = len(duplicate_groups) <= 2 and sum(int(row[1]) for row in duplicate_groups) <= 16
+                if packed:
+                    for duplicate_date, count in duplicate_groups:
+                        duplicates = conn.execute(text(
+                            f"SELECT {bare_cells} FROM `{index_table}` "
+                            f"WHERE `{date_col}` <=> :duplicate_date LIMIT 17"
+                        ), {"duplicate_date": duplicate_date}).fetchall()
+                        first = tuple(duplicates[0]) if duplicates else ()
+                        if (len(duplicates) != count
+                                or any(type(value) is not str and value is not None
+                                       for row in duplicates for value in row)
+                                or any(tuple(row) != first for row in duplicates)):
+                            packed = False
+                            break
+    if packed:
+        sql = (f"SELECT `{date_col}`, JSON_ARRAY({bare_cells}) "
+               f"FROM `{index_table}` ORDER BY `{date_col}`")
     rows = conn.execute(text(sql)).fetchall()
     _cold_mark(_timing, "fetch")
     size = len(rows)
@@ -385,7 +427,9 @@ def _load_cells(conn, index_table: str, rates_table: str, _timing=None) -> tuple
         if stamp is None:
             continue
         dates_ns[keep] = stamp
-        values = row[1:width + 1]
+        values = json.loads(row[1]) if packed else row[1:width + 1]
+        if packed and (type(values) is not list or len(values) != width):
+            raise ValueError("Invalid packed CV row width")
         # Native CV columns are VARCHAR(4). Decode their exact ASCII integers
         # together; retain the legacy parser for NULLs and noncanonical cells.
         if all(type(value) is str and len(value) == 4 and value.isascii() and value.isdigit()
