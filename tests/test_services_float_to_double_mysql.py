@@ -76,12 +76,22 @@ def main():
                 name=prefix+'probe'
                 store.execute('CREATE TABLE '+m.qid(name)+' (id INT PRIMARY KEY, value FLOAT NULL) ENGINE=InnoDB')
                 store.execute('INSERT INTO '+m.qid(name)+' VALUES (1,0.1),(2,NULL)')
+                store.execute('CREATE TABLE '+m.qid(name+'_unselected')+' (id INT PRIMARY KEY, value FLOAT NULL) ENGINE=InnoDB')
                 before=store.fingerprint(name)
                 args=argparse.Namespace(writers_stopped=True,expect_server_uuid=identity['server_uuid'],journal=str(Path(temp)/(prefix+'journal.json')),prefix=prefix,table=[name])
                 result=m.run_apply(store,identity,args)
                 check(result['status']=='COMPLETE','service scope completed')
                 check(store.fingerprint(name)==before,'service values preserved')
                 check(not store.inventory(prefix, [name]),'service FLOAT removed')
+                check(store.metadata(name+'_unselected')[1]['DATA_TYPE']=='float','unselected same-prefix table remains untouched')
+            name='macro_usa_gdp_growth'
+            store.execute('CREATE TABLE '+m.qid(name)+' (id INT PRIMARY KEY, value FLOAT NULL) ENGINE=InnoDB')
+            store.execute('INSERT INTO '+m.qid(name)+' VALUES (1,0.1),(2,NULL)')
+            before=store.fingerprint(name)
+            code=m.main(['--socket',socket,'--user','root','--database',schema,'--prefix',name,'--table',name,
+                         '--apply','--writers-stopped','--expect-server-uuid',identity['server_uuid'],
+                         '--journal',str(Path(temp)/'exact-project.json')])
+            check(code==0 and store.fingerprint(name)==before,'exact project CLI preserves values and NULL')
         print(json.dumps({'status':'PASS','checks':checks,'mysql':identity['version'],'production_writes':0}))
         return 0
     finally:

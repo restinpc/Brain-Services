@@ -26,6 +26,15 @@ from typing import Any, Iterator
 
 VERSION = 1
 ALLOWED_PREFIXES = ("brain_", "vlad_", "sasha_")
+# Exact legacy project tables found in the complete working-schema inventory.
+# No wildcard admission of other schemas, historical shadow copies or SQL objects.
+EXACT_PROJECT_TABLES = frozenset((
+    'audit_drop_frame_signals_run', 'audit_m11_cut', 'audit_m11_cut_final',
+    'audit_m11_drop_tables_checked_final', 'audit_m11_drop_tables_final',
+    'audit_m11_keep_final', 'audit_m11_raw', 'audit_m11_raw_final',
+    'master_rates', 'test', 'macro_usa_gdp_growth', 'macro_usa_pce_inflation',
+    'macro_usa_trade_balance',
+))
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 COLUMN = re.compile(r"^(?P<indent>[ \t]*)`(?P<name>(?:``|[^`\r\n])+)`[ \t]+(?P<body>[^\r\n]+)", re.M)
 FLOAT = re.compile(r"^float\b(?:[ \t]*\([ \t]*\d+(?:[ \t]*,[ \t]*\d+)?[ \t]*\))?", re.I)
@@ -48,7 +57,7 @@ def qid(name: str) -> str:
 
 
 def table_name(name: str) -> str:
-    if not IDENT.fullmatch(name) or not name.startswith(ALLOWED_PREFIXES):
+    if not IDENT.fullmatch(name) or not (name.startswith(ALLOWED_PREFIXES) or name in EXACT_PROJECT_TABLES):
         raise MigrationError('OUT_OF_SCOPE_TABLE:' + name)
     return name
 
@@ -206,12 +215,14 @@ class MysqlStore:
         return records[0]['Create Table']
 
     def inventory(self, prefix: str, tables: list[str]) -> list[dict[str, Any]]:
+        selected = set(tables)
+        restriction = ('AND t.TABLE_NAME IN (' + ','.join(['%s'] * len(selected)) + ') '
+                       if selected else '')
         rows = self.rows("SELECT DISTINCT t.TABLE_NAME,t.ENGINE,t.DATA_LENGTH,t.INDEX_LENGTH "
                          "FROM information_schema.TABLES t JOIN information_schema.COLUMNS c "
                          "ON c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME "
                          "WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_TYPE='BASE TABLE' AND c.DATA_TYPE='float' "
-                         "ORDER BY t.TABLE_NAME")
-        selected = set(tables)
+                         + restriction + "ORDER BY t.TABLE_NAME", tuple(sorted(selected)))
         return [r for r in rows if r['TABLE_NAME'].startswith(prefix)
                 and (not selected or r['TABLE_NAME'] in selected)]
 
@@ -386,7 +397,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--socket')
     p.add_argument('--user')
     p.add_argument('--database', default='brain')
-    p.add_argument('--prefix', required=True, help='Explicit brain_, vlad_ or sasha_ prefix (or a narrower prefix)')
+    p.add_argument('--prefix', required=True, help='brain_, vlad_ or sasha_ prefix; a confirmed exact project table also requires matching --table')
     p.add_argument('--table', action='append', default=[], help='repeat to restrict scope; must start with prefix')
     p.add_argument('--expect-server-uuid')
     p.add_argument('--writers-stopped', action='store_true', help='assert all relevant writers remain paused; does NOT pause them')
@@ -396,7 +407,8 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    if not IDENT.fullmatch(args.database) or not IDENT.fullmatch(args.prefix) or not args.prefix.startswith(ALLOWED_PREFIXES):
+    exact = args.prefix in EXACT_PROJECT_TABLES and set(args.table) == {args.prefix}
+    if not IDENT.fullmatch(args.database) or not IDENT.fullmatch(args.prefix) or not (args.prefix.startswith(ALLOWED_PREFIXES) or exact):
         raise MigrationError('INVALID_DATABASE_OR_PREFIX')
     for table in args.table:
         table_name(table)

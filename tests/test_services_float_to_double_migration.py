@@ -167,6 +167,24 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(target.read_text(),'unchanged')
 
 class ServiceScopeTests(unittest.TestCase):
+    def test_exact_project_scope_requires_matching_explicit_table(self):
+        for name in m.EXACT_PROJECT_TABLES:
+            self.assertEqual(m.table_name(name), name)
+            with self.assertRaisesRegex(m.MigrationError, 'INVALID_DATABASE_OR_PREFIX'):
+                m.main(['--prefix',name])
+            with self.assertRaisesRegex(m.MigrationError, 'EXPLICIT_CONNECTION_REQUIRED'):
+                m.main(['--prefix',name,'--table',name])
+        with self.assertRaisesRegex(m.MigrationError, 'OUT_OF_SCOPE_TABLE'):
+            m.table_name('nw80606ff0321a78e2success__float_prev_20261129032201_32f722')
+
+    def test_table_batch_is_bound_in_catalog_query(self):
+        db=m.MysqlStore.__new__(m.MysqlStore)
+        calls=[]
+        db.rows=lambda sql,args=(): calls.append((sql,args)) or [{'TABLE_NAME':'brain_probe'}]
+        self.assertEqual(db.inventory('brain_',['brain_probe','brain_probe']),[{'TABLE_NAME':'brain_probe'}])
+        self.assertIn('AND t.TABLE_NAME IN (%s)',calls[0][0])
+        self.assertEqual(calls[0][1],('brain_probe',))
+
     def test_service_prefixes_are_supported(self):
         for prefix in ('vlad_', 'sasha_', 'brain_'):
             name = prefix + 'probe'
