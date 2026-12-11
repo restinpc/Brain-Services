@@ -26,7 +26,7 @@ import time
 import traceback
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from dotenv import load_dotenv
@@ -47,6 +47,7 @@ ALERT_EMAIL = os.getenv("ALERT_EMAIL", "vladyurjevitch@yandex.ru")
 # ----------------------------------------------------------------------
 BASE_URL = "https://www.coindesk.com"
 RSS_URL = os.getenv("COINDESK_RSS_URL", "https://www.coindesk.com/arc/outboundfeeds/rss/")
+FEEDBURNER_RSS_URL = "https://feeds.feedburner.com/CoinDesk"
 REQUEST_TIMEOUT = int(os.getenv("COINDESK_REQUEST_TIMEOUT", "30"))
 DEFAULT_LIMIT = int(os.getenv("COINDESK_MAX_ITEMS", "0"))  # 0 = все элементы RSS
 
@@ -251,7 +252,7 @@ def load_existing_links():
 # ----------------------------------------------------------------------
 # RSS
 # ----------------------------------------------------------------------
-def fetch_rss_xml():
+def fetch_rss_url(url):
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; BrainServices/1.0; +https://brain-project.online)",
         "Accept": "application/rss+xml, application/xml, text/xml, */*",
@@ -259,13 +260,26 @@ def fetch_rss_xml():
     }
     for attempt in range(3):
         try:
-            response = requests.get(RSS_URL, headers=headers, timeout=REQUEST_TIMEOUT)
+            response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
             response.raise_for_status()
             return response.content
         except (requests.Timeout, requests.ConnectionError):
             if attempt == 2:
                 raise
             time.sleep(2 ** attempt)
+
+
+def fetch_rss_xml():
+    try:
+        return fetch_rss_url(RSS_URL)
+    except requests.HTTPError as error:
+        response = error.response
+        if response is None or response.status_code != 429:
+            raise
+        if urlsplit(response.url or RSS_URL).hostname == urlsplit(FEEDBURNER_RSS_URL).hostname:
+            raise
+        print("  Основной RSS вернул HTTP 429. Используем ленту CoinDesk в FeedBurner.")
+        return fetch_rss_url(FEEDBURNER_RSS_URL)
 
 
 def parse_rss_items(xml_bytes, limit=0):
