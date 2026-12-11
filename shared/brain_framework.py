@@ -1020,6 +1020,7 @@ from common import (
     log, send_error_trace, set_alert_email,
     ok_response, err_response,
     resolve_workers, build_engines, build_cache_engine,
+    auto_model_compute_limit, write_service_capacity, remove_service_capacity,
 )
 from cache_helper import ensure_cache_table, load_service_url, cached_values
 import reverse_learning as rl
@@ -1182,14 +1183,7 @@ def _auto_model_compute_limit() -> int:
     Keep enough CPU headroom for PHP/Rust/MySQL and for another active model on
     the same node.  Operators can override with MODEL_COMPUTE_CONCURRENCY.
     """
-    try:
-        cpu = max(1, len(os.sched_getaffinity(0)))
-    except Exception:
-        cpu = max(1, int(os.cpu_count() or 1))
-    divisor = max(1, _env_int("MODEL_COMPUTE_AUTO_CPU_DIVISOR", 4))
-    auto_cap = max(1, _env_int("MODEL_COMPUTE_AUTO_MAX", 32))
-    base = 1 if cpu < 4 else max(2, cpu // divisor)
-    return max(1, min(auto_cap, base))
+    return auto_model_compute_limit()
 
 
 def _resolve_model_compute_limit(model_module, configured=None) -> tuple[int, str]:
@@ -6721,38 +6715,17 @@ def build_app(model_module) -> FastAPI:
         }
 
     def _write_capacity_file() -> None:
-        path = f"/tmp/brain_python_service_{int(s.SERVICE_ID)}.json"
-        s.capacity_file = path
-        tmp = f"{path}.{os.getpid()}.tmp"
         try:
-            with open(tmp, "w", encoding="utf-8") as fh:
-                _json.dump(_capacity_file_payload(), fh, separators=(",", ":"))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            try:
-                os.chmod(path, 0o644)
-            except Exception:
-                pass
+            data = _capacity_file_payload()
+            s.capacity_file = write_service_capacity(data['service_id'], data['port'],
+                data['model_compute_concurrency'], http_inflight_limit=data['http_inflight_limit'],
+                model_queue_limit=data['model_queue_limit'], framework_version=data['framework_version'])
         except Exception as exc:
             log(f" capacity file write failed: {exc}", s.NODE_NAME, level="warning")
-            try:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
-            except Exception:
-                pass
 
     def _remove_capacity_file() -> None:
         path = s.capacity_file or f"/tmp/brain_python_service_{int(s.SERVICE_ID)}.json"
-        try:
-            # One Uvicorn process is the canonical shared-framework mode. Avoid
-            # deleting a replacement process' file after a rapid restart.
-            with open(path, "r", encoding="utf-8") as fh:
-                data = _json.load(fh)
-            if int(data.get("pid") or 0) == os.getpid():
-                os.unlink(path)
-        except Exception:
-            pass
+        remove_service_capacity(path)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

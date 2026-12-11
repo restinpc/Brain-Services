@@ -9,6 +9,64 @@ import os
 import threading
 import traceback
 import requests
+import json
+
+
+def auto_model_compute_limit() -> int:
+    """Existing Framework CPU-aware default, also used by legacy providers."""
+    try:
+        cpu = max(1, len(os.sched_getaffinity(0)))
+    except Exception:
+        cpu = max(1, int(os.cpu_count() or 1))
+    def integer(name, default):
+        try:
+            return int(str(os.getenv(name, default)).strip())
+        except (TypeError, ValueError):
+            return default
+    divisor = max(1, integer('MODEL_COMPUTE_AUTO_CPU_DIVISOR', 4))
+    maximum = max(1, integer('MODEL_COMPUTE_AUTO_MAX', 32))
+    base = 1 if cpu < 4 else max(2, cpu // divisor)
+    return max(1, min(maximum, base))
+
+
+def write_service_capacity(service_id, port, model_limit, *, http_inflight_limit=None,
+                           model_queue_limit=0, framework_version='legacy') -> str:
+    """Publish the existing PHP admission ABI atomically; no service bootstrap."""
+    service_id, port, model_limit = int(service_id), int(port), int(model_limit)
+    http_limit = model_limit if http_inflight_limit is None else int(http_inflight_limit)
+    queue_limit = int(model_queue_limit)
+    if service_id < 1 or not 1 <= port <= 65535 or model_limit < 1 or http_limit < 1 or queue_limit < 0:
+        raise ValueError('Invalid service capacity metadata')
+    path = f'/tmp/brain_python_service_{service_id}.json'
+    tmp = f'{path}.{os.getpid()}.tmp'
+    payload = dict(service_id=service_id, port=port, pid=os.getpid(),
+                   framework_version=str(framework_version), model_compute_concurrency=model_limit,
+                   http_inflight_limit=http_limit, model_queue_limit=queue_limit)
+    try:
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump(payload, fh, separators=(',', ':'))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, 0o644)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def remove_service_capacity(path) -> None:
+    """An exiting worker must not delete a replacement worker's metadata."""
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+        if int(data.get('pid') or 0) == os.getpid():
+            os.unlink(path)
+    except Exception:
+        pass
 
 #  Режим запуска 
 MODE   = os.getenv("MODE", "dev").lower()   # "dev" | "prod"
