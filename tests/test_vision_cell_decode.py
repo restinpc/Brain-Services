@@ -34,6 +34,40 @@ def read(vc, rows):
 
 
 class VisionCellDecodeTests(unittest.TestCase):
+    def test_actual_fetch_decode_and_build_markers_preserve_typed_arrays(self):
+        for model in (96,98):
+            vc, _ = decoder(model)
+            dates = [datetime(2025,1,1)+timedelta(hours=i) for i in range(2)]
+            rows = [(dt,'0001','0012','0123','1234') for dt in dates]
+            conn = SimpleNamespace(execute=lambda sql:SimpleNamespace(fetchall=lambda:rows))
+            vc.engine = lambda:SimpleNamespace(connect=lambda:nullcontext(conn))
+            rates = dict(dates_ns=np.asarray([int(dt.timestamp()) for dt in dates]), t1=np.array([.1,.2]))
+            original = vc._load_history('brain_index0_eur_usd','brain_rates_eur_usd',rates,2)
+            wall, cpu = iter([2.0,5.0,11.0]), iter([.1,2.1,7.0])
+            vc.time = SimpleNamespace(monotonic=lambda:next(wall),thread_time=lambda:next(cpu))
+            timing = {}
+            actual = vc._load_history('brain_index0_eur_usd','brain_rates_eur_usd',rates,2,timing)
+            self.assertEqual(timing, {'fetch':(2.0,.1),'decode':(5.0,2.1),'align_build':(11.0,7.0)})
+            for name in ('dates_ns','cells','valid'):
+                before, after = getattr(original,name), getattr(actual,name)
+                self.assertEqual(before.dtype,after.dtype)
+                self.assertEqual(before.tobytes(),after.tobytes())
+            for before, after in zip(original.levels,actual.levels):
+                for name in ('codes','anchors','cumsum'):
+                    self.assertEqual(getattr(before,name).tobytes(),getattr(after,name).tobytes())
+
+    def test_actual_decode_failure_keeps_original_cause_and_partial_stage(self):
+        for model in (96,98):
+            vc, _ = decoder(model)
+            conn = SimpleNamespace(execute=lambda sql:SimpleNamespace(fetchall=lambda:[(datetime(2025,1,1),'0001',float('inf'),'0001','0001')]))
+            vc.engine = lambda:SimpleNamespace(connect=lambda:nullcontext(conn))
+            vc.time = SimpleNamespace(monotonic=lambda:1.0,thread_time=lambda:.1)
+            timing = {}
+            with self.assertRaises(RuntimeError) as caught:
+                vc._load_history('brain_index0_eur_usd','brain_rates_eur_usd',{},2,timing)
+            self.assertIsInstance(caught.exception.__cause__,OverflowError)
+            self.assertEqual(timing,{'fetch':(1.0,.1)})
+
     def test_every_four_ascii_digit_value_is_exact_and_skips_scalar_parser(self):
         for model in (96, 98):
             with self.subTest(model=model):

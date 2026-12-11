@@ -30,7 +30,7 @@ def configured(model, capacity=None):
     if capacity is not None:
         vc._CACHE_LIMIT = capacity
     clock = [100.0]
-    vc.time = SimpleNamespace(monotonic=lambda: clock[0])
+    vc.time = SimpleNamespace(monotonic=lambda: clock[0], thread_time=lambda: 0.0)
     vc.index_table_name = lambda algorithm, table: table.replace('brain_rates', f'brain_index{algorithm}')
     vc._fingerprint = Mock(return_value=(3,10))
     vc._load_history = Mock(side_effect=lambda *args: object())

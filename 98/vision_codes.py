@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date as date_cls, datetime
 from urllib.parse import quote_plus
@@ -56,6 +57,7 @@ class _CachedHistory:
 
 
 _CACHE: dict[tuple, _CachedHistory] = {}
+_INVALIDATE_SEQ = 0  # Diagnostic clear generation of this process, not dataset/rates.
 _CACHE_LOCK = threading.Lock()
 _ENGINE = None
 _ENGINE_LOCK = threading.Lock()
@@ -266,9 +268,10 @@ def engine():
 
 
 def invalidate() -> None:
-    global _TABLES
+    global _TABLES, _INVALIDATE_SEQ
     with _CACHE_LOCK:
         _CACHE.clear()
+        _INVALIDATE_SEQ += 1
     with _TABLES_LOCK:
         _TABLES = None
 
@@ -328,7 +331,7 @@ def _describe(conn, table: str) -> list[str]:
     return [str(row[0]) for row in rows]
 
 
-def _load_cells(conn, index_table: str, rates_table: str) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
+def _load_cells(conn, index_table: str, rates_table: str, _timing=None) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
     columns = _describe(conn, index_table)
     cell_cols: list[tuple[str, int, int]] = []
     for name in columns:
@@ -371,6 +374,7 @@ def _load_cells(conn, index_table: str, rates_table: str) -> tuple[np.ndarray, n
         )
 
     rows = conn.execute(text(sql)).fetchall()
+    _cold_mark(_timing, "fetch")
     size = len(rows)
     width = len(cell_cols)
     dates_ns = np.empty(size, dtype=np.int64)
@@ -394,6 +398,7 @@ def _load_cells(conn, index_table: str, rates_table: str) -> tuple[np.ndarray, n
     if keep != size:
         dates_ns = dates_ns[:keep]
         cells = cells[:keep]
+    _cold_mark(_timing, "decode")
     return dates_ns, cells, pairs
 
 
@@ -494,10 +499,70 @@ def _align_to_rates(
     return dates_ns, cells, valid
 
 
-def _load_history(index_table: str, rates_table: str, np_rates: dict, max_depth: int) -> VisionHistory | None:
+def _cold_mark(timing, phase):
+    if timing is not None:
+        try:
+            timing[phase] = (time.monotonic(), time.thread_time())
+        except Exception:
+            pass  # Diagnostics must not change a result or the original exception.
+
+
+@contextmanager
+def _cold_history_timing(key):
+    timing = {}
+    _cold_mark(timing, "start")
+    outcome = "ok"
+    try:
+        with _CACHE_LOCK:
+            timing["invalidate_seq"] = _INVALIDATE_SEQ
+            _cold_mark(timing, "lock")
+            try:
+                yield timing
+            except BaseException as exc:
+                outcome = type(exc).__name__[:64]
+                raise
+            finally:
+                _cold_mark(timing, "end")
+    finally:
+        # Hashing, formatting and the existing sink run only after lock release.
+        try:
+            elapsed = timing["end"][0] - timing["start"][0]
+            if elapsed >= 1.0 or outcome != "ok":
+                import hashlib
+                import json
+                import os
+                from datetime import timezone
+                from common import log
+                phases = (("lock_wait", "start", "lock"),
+                          ("fingerprint", "lock", "fingerprint"),
+                          ("fetch", "fingerprint", "fetch"),
+                          ("decode", "fetch", "decode"),
+                          ("align_build", "decode", "align_build"),
+                          ("locked", "lock", "end"))
+                record = {"event": "CV_COLD_HISTORY_TIMING", "version": 1,
+                          "utc": datetime.now(timezone.utc).isoformat(),
+                          "pid": os.getpid(), "tid": threading.get_native_id(),
+                          "key_sha256": hashlib.sha256(repr(key).encode()).hexdigest(),
+                          "invalidate_seq": timing["invalidate_seq"], "outcome": outcome,
+                          "total_wall_ms": round(elapsed * 1000, 3),
+                          "last_completed_stage": next(name for name in
+                              ("align_build", "decode", "fetch", "fingerprint", "lock", "start")
+                              if name in timing)}
+                for name, begin, end in phases:
+                    record[name] = ({"wall_ms": round((timing[end][0] - timing[begin][0]) * 1000, 3),
+                                     "thread_cpu_ms": round((timing[end][1] - timing[begin][1]) * 1000, 3)}
+                                    if begin in timing and end in timing else None)
+                message = json.dumps(record, separators=(",", ":"), allow_nan=False)
+                if len(message.encode("utf-8")) <= 2000:  # Existing sink prefix still fits 2KB.
+                    log(message, "cv-history", force=True)
+        except Exception:
+            pass
+
+
+def _load_history(index_table: str, rates_table: str, np_rates: dict, max_depth: int, _timing=None) -> VisionHistory | None:
     try:
         with engine().connect() as conn:
-            idx_dates, idx_cells, pairs = _load_cells(conn, index_table, rates_table)
+            idx_dates, idx_cells, pairs = _load_cells(conn, index_table, rates_table, _timing)
     except Exception as exc:
         raise RuntimeError(f"Model 98 could not read {index_table}") from exc
     if not pairs:
@@ -505,7 +570,7 @@ def _load_history(index_table: str, rates_table: str, np_rates: dict, max_depth:
     dates_ns, cells, valid = _align_to_rates(np_rates, idx_dates, idx_cells)
     if not np.any(valid):
         raise ValueError(f"Model 98 found no matching candle dates in {index_table} / {rates_table}")
-    return build_from_arrays(
+    history = build_from_arrays(
         dates_ns,
         cells,
         np_rates["t1"],
@@ -513,6 +578,8 @@ def _load_history(index_table: str, rates_table: str, np_rates: dict, max_depth:
         max_depth=max_depth,
         valid=valid,
     )
+    _cold_mark(_timing, "align_build")
+    return history
 
 
 def history_for(
@@ -545,7 +612,7 @@ def history_for(
     # Hold the source arrays, not only their ids: appends replace arrays and a
     # reload may replace T1 without changing the timeline's size/endpoints.
     # Serialize the cold load so concurrent type/var workers share one index.
-    with _CACHE_LOCK:
+    with _cold_history_timing(key) as timing:
         cached = _CACHE.get(key)
         same_rates = cached is not None and cached.dates is dates_ns and cached.t1 is t1
         now = time.monotonic()
@@ -557,6 +624,7 @@ def history_for(
                 fingerprint = _fingerprint(conn, table)
         except Exception as exc:
             raise RuntimeError(f"Model 98 could not inspect {table}") from exc
+        _cold_mark(timing, "fingerprint")
         if fingerprint[0] <= 0:
             raise ValueError(f"Model 98 index table {table} is empty")
 
@@ -564,7 +632,7 @@ def history_for(
             cached.checked_at = now
             return cached.history
 
-        history = _load_history(table, rates_table, np_rates, max_depth)
+        history = _load_history(table, rates_table, np_rates, max_depth, timing)
         if history is None:
             raise RuntimeError(f"Model 98 could not build history for {table}")
         suffix = rates_suffix(rates_table)
