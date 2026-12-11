@@ -11,7 +11,7 @@ key=(tuple((int(d.timestamp()),s) for d,s in seq),(("a",),("b",)),0,20,0.1,0.95,
 ns={"asyncio":asyncio,"weakref":weakref,"_seq_codes_cache":{},"_SEQ_CODES_CACHE_MAX":1024,"_train_at_date_cache":{key:({"learned":1.25},0.99,3,2)},"collect_extremums_back":lambda *a,**kw:seq,"collect_extremums_forward":lambda *a,**kw:seq}
 exec(compile(unit,str(p),"exec",flags=__import__("__future__").annotations.compiler_flag),ns)
 async def invoke(store,provider,tag="same",day=3):
- return await store.maybe_retrain(pair=1,day_flag=0,control_date=datetime(2025,1,day),params_hash="same",np_simple_rates={},active_codes_at=provider,model_tag=tag)
+ return await store.maybe_retrain(pair=1,day_flag=0,control_date=datetime(2025,1,day),params_hash="same",np_simple_rates={},active_codes_at=provider,model_tag=tag,skip_db_writes=True)
 async def main():
  failures=[]
  ns["_seq_codes_cache"].clear();store=ns["Store"](object(),port=8942);calls=[]

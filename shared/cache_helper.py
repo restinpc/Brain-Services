@@ -13,6 +13,7 @@ import base64 as _b64
 import hashlib
 import json
 import logging
+import weakref
 import random
 import time
 from collections import OrderedDict
@@ -22,12 +23,14 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy import text
 from sqlalchemy.exc import InternalError, OperationalError
+from db_runtime import connection_scope, is_connection_error
 
 log = logging.getLogger(__name__)
 
 #  Семафор 
 _DB_SEM: asyncio.Semaphore | None = None
 _DB_SEM_LOCK: asyncio.Lock | None = None
+_ENGINE_DB_SEMS = weakref.WeakKeyDictionary()
 
 # Per-process single-flight for identical /values cache misses.
 # Only coordinates execution; it does not transform/re-serialize the leader result.
@@ -61,6 +64,8 @@ async def _run_singleflight(key: tuple, factory):
             def _cleanup(done_task, *, _key=key):
                 if _MISS_FLIGHTS.get(_key) is done_task:
                     _MISS_FLIGHTS.pop(_key, None)
+                if not done_task.cancelled():
+                    done_task.exception()
 
             task.add_done_callback(_cleanup)
 
@@ -123,13 +128,27 @@ def _get_sem_lock() -> asyncio.Lock:
     return _DB_SEM_LOCK
 
 
-async def get_db_sem() -> asyncio.Semaphore:
+async def get_db_sem(engine=None) -> asyncio.Semaphore:
+    """Bound hot cache operations to the persistent capacity of THIS pool.
+
+    Overflow remains available for framework batch/maintenance operations.
+    Gates are recreated when a test or embedding app starts a new event loop.
+    """
+    if engine is not None:
+        loop = asyncio.get_running_loop()
+        entry = _ENGINE_DB_SEMS.get(engine)
+        if entry is not None and entry[0]() is loop:
+            return entry[1]
+        pool = getattr(getattr(engine, "sync_engine", None), "pool", None)
+        size = pool.size() if callable(getattr(pool, "size", None)) else 10
+        limit = max(1, min(30, int(size)))
+        sem = asyncio.Semaphore(limit)
+        _ENGINE_DB_SEMS[engine] = (weakref.ref(loop), sem)
+        return sem
+    # Compatibility for older callers without an engine argument.
     global _DB_SEM
-    if _DB_SEM is not None:
-        return _DB_SEM
-    async with _get_sem_lock():
-        if _DB_SEM is None:
-            _DB_SEM = asyncio.Semaphore(30)
+    if _DB_SEM is None:
+        _DB_SEM = asyncio.Semaphore(30)
     return _DB_SEM
 
 
@@ -200,7 +219,7 @@ async def ensure_cache_table(
     По умолчанию "vlad_values_cache" (обратная совместимость).
     brain_framework передаёт s.cache_table = "vlad_values_cache_svc{PORT}".
     """
-    async with engine_vlad.connect() as conn:
+    async with connection_scope(engine_vlad) as conn:
         result = await conn.execute(text("""
             SELECT COUNT(*) FROM information_schema.tables
             WHERE table_schema = DATABASE() AND table_name = :tbl
@@ -208,7 +227,7 @@ async def ensure_cache_table(
         exists = result.scalar() > 0
 
     if not exists:
-        async with engine_vlad.begin() as conn:
+        async with connection_scope(engine_vlad, transaction=True) as conn:
             await conn.execute(text(_ddl_for_table(table_name)))
         log.info(f" {table_name} создана")
     else:
@@ -216,7 +235,7 @@ async def ensure_cache_table(
 
 
 async def load_service_url(engine_super: AsyncEngine, service_id: int) -> str:
-    async with engine_super.connect() as conn:
+    async with connection_scope(engine_super) as conn:
         row = (await conn.execute(
             text("SELECT url FROM brain_service WHERE id = :sid"),
             {"sid": service_id},
@@ -254,25 +273,20 @@ async def _cache_get(
     """)
 
     async def _attempt() -> dict | None:
-        async with engine_vlad.connect() as conn:
-            try:
-                row = (await conn.execute(query, params)).fetchone()
-                if not row or not row[0]:
-                    # Битая запись (пустой result_json) — считаем cache miss,
-                    # сервис пересчитает и перезапишет через INSERT IGNORE.
-                    return None
-                # _rj_decode обрабатывает оба формата:
-                #   plain JSON (старый) и "z:..." (zlib+b64, OPT-6 от brain_framework).
-                return _rj_decode(row[0])
-            except InternalError:
-                await conn.invalidate()
-                raise
+        async with connection_scope(engine_vlad) as conn:
+            row = (await conn.execute(query, params)).fetchone()
+            if not row or not row[0]:
+                return None
+            # Both legacy JSON and zlib+base64 remain supported.
+            return _rj_decode(row[0])
 
-    sem = await get_db_sem()
+    sem = await get_db_sem(engine_vlad)
     async with sem:
         try:
             return await _attempt()
         except InternalError as e:
+            if not is_connection_error(e):
+                raise
             log.warning(f"cache_get InternalError attempt 1, retry: {e}")
             try:
                 return await _attempt()
@@ -324,20 +338,18 @@ async def _cache_set(
     }
 
     async def _attempt() -> None:
-        async with engine_vlad.begin() as conn:
-            try:
-                await conn.execute(insert_sql, row_params)
-            except InternalError:
-                await conn.invalidate()
-                raise
+        async with connection_scope(engine_vlad, transaction=True) as conn:
+            await conn.execute(insert_sql, row_params)
 
-    sem = await get_db_sem()
+    sem = await get_db_sem(engine_vlad)
     for attempt in range(1, 4):
         try:
             async with sem:
                 await _attempt()
             return
         except InternalError as e:
+            if not is_connection_error(e):
+                raise
             if attempt < 3:
                 log.warning(f"cache_set InternalError attempt {attempt}, retry: {e}")
                 await asyncio.sleep(0.05 * attempt)
@@ -407,7 +419,7 @@ async def cached_values(
     p_hash = cache_hash(extra_params)
 
     flight_key = (
-        table_name, service_url, int(pair), int(day), date_val, p_hash,
+        id(engine_vlad), table_name, service_url, int(pair), int(day), date_val, p_hash,
         bool(compute_on_miss),
     )
     cached = await _cache_get(engine_vlad, service_url, pair, day, date_val, p_hash,

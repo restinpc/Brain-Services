@@ -151,117 +151,59 @@ def err_response(
     return {"status": "error", "error": message, "payLoad": {}}
 
 
-#  Engine builder 
-def build_engines():
-    """
-    Создаёт три AsyncEngine из переменных окружения:
-      - engine_vlad  : локальная БД сервиса  (DB_*)
-      - engine_brain : мастер-нода проекта   (MASTER_*)
-      - engine_super : супер-нода (таблицы brain_service и т.п.) (SUPER_*)
+#  Engine builder
 
-    Возвращает (engine_vlad, engine_brain, engine_super).
+def _database_url(prefix: str, default_database: str = ""):
+    """Build a URL without interpreting punctuation in database credentials."""
+    from sqlalchemy.engine import URL
+    socket = os.getenv(prefix + "_SOCKET")
+    kwargs = dict(
+        username=os.getenv(prefix + "_USER", ""),
+        password=os.getenv(prefix + "_PASSWORD", ""),
+        database=os.getenv(prefix + "_NAME", default_database),
+    )
+    if socket:
+        kwargs["query"] = {"unix_socket": socket}
+    else:
+        kwargs.update(host=os.getenv(prefix + "_HOST", ""),
+                      port=int(os.getenv(prefix + "_PORT", "3306")))
+    return URL.create("mysql+aiomysql", **kwargs)
 
-    pool_pre_ping=True — SQLAlchemy проверяет соединение перед использованием,
-    автоматически переподключается при "stale" коннекте (например, после
-    простоя или рестарта MySQL). Предотвращает ошибки типа
-    "Lost connection to MySQL server".
-    """
+
+def _service_engine(prefix: str, *, size: int, overflow: int, database: str = ""):
     from sqlalchemy.ext.asyncio import create_async_engine
-
-    def _url(host, port, user, password, name, socket=None):
-        if socket:
-            from sqlalchemy.engine import URL
-            return URL.create("mysql+aiomysql",username=user,password=password,
-                database=name,query={"unix_socket":socket})
-        return f"mysql+aiomysql://{user}:{password}@{host}:{port}/{name}"
-
-    engine_vlad = create_async_engine(
-        _url(
-            os.getenv("DB_HOST",     ""),
-            os.getenv("DB_PORT",     "3306"),
-            os.getenv("DB_USER",     ""),
-            os.getenv("DB_PASSWORD", ""),
-            os.getenv("DB_NAME",     ""),
-            os.getenv("DB_SOCKET"),
-        ),
-        pool_size=20,
-        max_overflow=20,
-        # pool_pre_ping=False — ВАЖНО: pool_pre_ping=True вызывает
-        # "Packet sequence number wrong" в aiomysql при высокой нагрузке.
-        # Pre-ping шлёт запрос на соединение, которое может быть занято
-        # другой корутиной → ломает порядок пакетов протокола MySQL.
-        # Вместо этого используем pool_recycle + явную инвалидацию в cache_helper.
-        pool_pre_ping=False,
-        pool_recycle=900,   # пересоздавать соединения каждые 15 мин
+    from db_runtime import install_disconnect_handler, positive_seconds
+    engine = create_async_engine(
+        _database_url(prefix, database),
+        pool_size=size, max_overflow=overflow,
+        pool_pre_ping=True, pool_recycle=900,
+        pool_timeout=positive_seconds("MYSQL_POOL_TIMEOUT", 30.0),
+        connect_args={"connect_timeout": positive_seconds("MYSQL_CONNECT_TIMEOUT", 10.0)},
         echo=False,
     )
+    install_disconnect_handler(engine)
+    return engine
 
-    engine_brain = create_async_engine(
-        _url(
-            os.getenv("MASTER_HOST",     ""),
-            os.getenv("MASTER_PORT",     "3306"),
-            os.getenv("MASTER_USER",     ""),
-            os.getenv("MASTER_PASSWORD", ""),
-            os.getenv("MASTER_NAME",     "brain"),
-            os.getenv("MASTER_SOCKET"),
-        ),
-        pool_size=5,
-        max_overflow=10,
-        pool_pre_ping=False,
-        pool_recycle=900,
-        echo=False,
+
+def build_engines():
+    """Separate bounded local/master/super pools; validated before checkout.
+
+    Pre-ping tests an exclusively checked-out connection. It does not repair
+    failures during authentication or replay a transaction that has failed.
+    """
+    return (
+        _service_engine("DB", size=20, overflow=20),
+        _service_engine("MASTER", size=5, overflow=10, database="brain"),
+        _service_engine("SUPER", size=3, overflow=5, database="brain"),
     )
-
-    engine_super = create_async_engine(
-        _url(
-            os.getenv("SUPER_HOST",     ""),
-            os.getenv("SUPER_PORT",     "3306"),
-            os.getenv("SUPER_USER",     ""),
-            os.getenv("SUPER_PASSWORD", ""),
-            os.getenv("SUPER_NAME",     "brain"),
-            os.getenv("SUPER_SOCKET"),
-        ),
-        pool_size=3,
-        max_overflow=5,
-        pool_pre_ping=False,
-        pool_recycle=900,
-        echo=False,
-    )
-
-    return engine_vlad, engine_brain, engine_super
 
 
 def build_cache_engine():
-    """
-    Отдельный AsyncEngine для общего values-cache.
-
-    Он использует ТЕ ЖЕ SUPER_* настройки, что и engine_super, поэтому кеш
-    физически хранится в БД первой (super) ноды. Отдельный пул нужен, чтобы
-    массовый fill_cache не занимал маленький служебный пул engine_super.
-    """
-    from sqlalchemy.ext.asyncio import create_async_engine
-
-    def _url(host, port, user, password, name, socket=None):
-        if socket:
-            from sqlalchemy.engine import URL
-            return URL.create("mysql+aiomysql",username=user,password=password,
-                database=name,query={"unix_socket":socket})
-        return f"mysql+aiomysql://{user}:{password}@{host}:{port}/{name}"
-
-    return create_async_engine(
-        _url(
-            os.getenv("SUPER_HOST",     ""),
-            os.getenv("SUPER_PORT",     "3306"),
-            os.getenv("SUPER_USER",     ""),
-            os.getenv("SUPER_PASSWORD", ""),
-            os.getenv("SUPER_NAME",     "brain"),
-            os.getenv("SUPER_SOCKET"),
-        ),
-        pool_size=max(1, int(os.getenv("CACHE_POOL_SIZE", "10"))),
-        max_overflow=max(0, int(os.getenv("CACHE_MAX_OVERFLOW", "10"))),
-        pool_pre_ping=False,
-        pool_recycle=900,
-        echo=False,
+    """Dedicated values-cache pool on the same SUPER_* storage owner."""
+    return _service_engine(
+        "SUPER", database="brain",
+        size=max(1, int(os.getenv("CACHE_POOL_SIZE", "10"))),
+        overflow=max(0, int(os.getenv("CACHE_MAX_OVERFLOW", "10"))),
     )
 
 

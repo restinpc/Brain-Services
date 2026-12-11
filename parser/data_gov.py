@@ -160,7 +160,7 @@ def save_to_db_incremental(data, table_name, table_comment=""):
         columns_in_file = [k for k in sample_row.keys() if k != 'record_date']
         columns_def = ["`record_date` DATE NOT NULL PRIMARY KEY COMMENT 'Дата публикации'"]
         for key in sorted(columns_in_file):
-            columns_def.append(f"`{key}` FLOAT NULL")
+            columns_def.append(f"`{key}` DOUBLE NULL")
         sql_create = (
             f"CREATE TABLE IF NOT EXISTS `{table_name}` "
             f"({', '.join(columns_def)}) "

@@ -1254,7 +1254,13 @@ class _RuntimeCoordinator:
         setattr(self, waiting_attr, getattr(self, waiting_attr) + 1)
         acquired = False
         try:
-            await sem.acquire()
+            try:
+                await asyncio.wait_for(
+                    sem.acquire(),
+                    timeout=max(1.0, float(os.getenv("CACHE_UPSTREAM_TIMEOUT", "480"))),
+                )
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT") from exc
             acquired = True
             setattr(self, waiting_attr, max(0, getattr(self, waiting_attr) - 1))
             setattr(self, active_attr, getattr(self, active_attr) + 1)
@@ -1340,6 +1346,8 @@ class _RuntimeCoordinator:
                 def _cleanup(done_task, *, _key=key):
                     if self._flights.get(_key) is done_task:
                         self._flights.pop(_key, None)
+                    if not done_task.cancelled():
+                        done_task.exception()
 
                 task.add_done_callback(_cleanup)
         return await asyncio.shield(task)
@@ -3814,20 +3822,8 @@ def build_app(model_module) -> FastAPI:
     s.engine_vlad, s.engine_brain, s.engine_super = build_engines()
     s.engine_cache = build_cache_engine()
 
-    # ── Patch connection pool settings ────────────────────────────────────────
-    # build_engines() в common.py создаёт движки без pool_pre_ping.
-    # Это приводит к "Packet sequence number wrong" при использовании
-    # протухших соединений из пула. Патчим pool._pre_ping напрямую
-    # (публичный API не позволяет менять это после создания движка).
-    for _eng in (s.engine_vlad, s.engine_brain, s.engine_super, s.engine_cache):
-        if _eng is None:
-            continue
-        try:
-            _pool = _eng.sync_engine.pool
-            _pool._pre_ping    = True   # проверять соединение перед выдачей из пула
-            _pool._recycle     = 1800   # принудительно пересоздавать каждые 30 мин
-        except Exception as _pe:
-            log(f"   pool patch: {_pe}", s.NODE_NAME, level="warning")
+    # Pool liveness/timeouts are configured through the public builder API.
+    # Do not mutate SQLAlchemy's private pool fields after construction.
 
     s.reverse_store = rl.ReverseStore(s.engine_vlad, port=s.PORT)
 

@@ -61,6 +61,7 @@ from typing import Awaitable, Callable, Literal
 import numpy as np
 from sqlalchemy import text
 from common import auto_model_compute_limit
+from db_runtime import connection_scope, is_connection_error, positive_seconds
 
 try:
     from numba import njit as _njit
@@ -1272,16 +1273,8 @@ async def train_at_date(
 # ──────────────────────────────────────────────────────────────────────────────
 
 class ReverseStore:
-    # Connection errors that warrant dispose + retry.
-    # "Packet sequence number wrong" happens when a fresh or stale connection
-    # gets a corrupt MySQL packet (server overload, proxy quirk, idle timeout).
-    _RETRYABLE = (
-        "Packet sequence",
-        "Lost connection",
-        "server has gone away",
-        "Can't connect",
-        "Connection refused",
-    )
+    # Connection acquisition and idempotent reads have separate retry scopes.
+    # Live training results are cached as durable only after save_universe commits.
 
     def __init__(self, engine, *, port: int):
         self.engine = engine
@@ -1295,26 +1288,12 @@ class ReverseStore:
         self._train_locks: weakref.WeakValueDictionary[tuple, asyncio.Lock] = weakref.WeakValueDictionary()
         self._train_locks_guard = asyncio.Lock()
 
-        # Separate read-only engine with NullPool for load_universe.
-        #
-        # Problem: load_universe uses the shared engine pool (size=20, overflow=20=40 total).
-        # During fill_cache + concurrent /values requests, the pool gets exhausted and
-        # each load_universe call waits 30 seconds (pool_timeout) before failing.
-        # With 660k candles that's days of fill_cache time.
-        #
-        # NullPool: no pooling — each load_universe opens its own connection and closes it
-        # immediately. Never competes with fill_cache inserts, bg_reload, or other readers.
-        try:
-            from sqlalchemy.ext.asyncio import create_async_engine
-            from sqlalchemy.pool import NullPool
-            self._read_engine = create_async_engine(
-                engine.sync_engine.url,
-                poolclass=NullPool,
-                connect_args=getattr(engine.sync_engine, "dialect", None) and
-                             getattr(engine.sync_engine.pool, "_creator_arg", {}) or {},
-            )
-        except Exception:
-            self._read_engine = engine  # fallback to shared engine
+        # Reuse the bounded engine. A NullPool clone would create an unbounded
+        # connection stream and cannot inherit connect_args via _creator_arg
+        # (that private attribute is a function, not an options dictionary).
+        self._read_engine = engine
+        self._tables_ready = False
+        self._tables_lock = asyncio.Lock()
 
     async def _get_train_lock(self, key: tuple) -> asyncio.Lock:
         async with self._train_locks_guard:
@@ -1329,34 +1308,23 @@ class ReverseStore:
         self._universe_cache.clear()
 
     def _is_retryable(self, exc: Exception) -> bool:
-        msg = str(exc)
-        return any(kw in msg for kw in self._RETRYABLE)
+        return is_connection_error(exc)
 
     async def _run_with_retry(self, coro_fn, max_attempts: int = 3):
-        """
-        Запускает DB-корутину с retry + dispose на ошибках соединения.
-
-        'Packet sequence number wrong' возникает когда aiomysql получает
-        неожиданный пакет от MySQL при установке нового соединения (перегрузка
-        сервера, proxy, истекший idle-timeout). Dispose сбрасывает пул,
-        следующая попытка создаёт чистый сокет.
-        """
+        """Retry explicitly idempotent reads/DDL, without disposing shared pools."""
         for attempt in range(max_attempts):
             try:
                 return await coro_fn()
             except Exception as exc:
-                if attempt < max_attempts - 1 and self._is_retryable(exc):
-                    try:
-                        await self.engine.dispose()
-                    except Exception:
-                        pass
-                    await asyncio.sleep(1.5 * (attempt + 1))
-                else:
+                if attempt == max_attempts - 1 or not self._is_retryable(exc):
                     raise
+                await asyncio.sleep(0.10 * (2 ** attempt))
 
     async def ensure_tables(self) -> None:
+        if self._tables_ready:
+            return
         async def _do():
-            async with self.engine.begin() as conn:
+            async with connection_scope(self.engine, transaction=True, attempts=1) as conn:
                 await conn.execute(text(f"""
                 CREATE TABLE IF NOT EXISTS `{self.universe_table}` (
                     `id`                BIGINT       NOT NULL AUTO_INCREMENT,
@@ -1420,7 +1388,11 @@ class ReverseStore:
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """))
 
-        await self._run_with_retry(_do)
+        async with self._tables_lock:
+            if not self._tables_ready:
+                await self._run_with_retry(_do)
+                # Publish only after both DDL statements and context exit succeed.
+                self._tables_ready = True
 
     async def load_universe(
         self,
@@ -1438,11 +1410,10 @@ class ReverseStore:
         params = {"pair": pair, "day": day_flag, "dt": control_date, "ph": params_hash}
 
         async def _fetch():
-            # Use _read_engine (NullPool) — does NOT compete with shared pool.
-            # asyncio.wait_for gives a hard 5-second ceiling so fill_cache never
-            # stalls 30 seconds per candle when the DB is under load.
+            # The entire read has a deadline; an unavailable DB is NOT a miss.
+            # The query releases its connection before any training begins.
             async def _query():
-                async with self._read_engine.connect() as conn:
+                async with connection_scope(self._read_engine, attempts=1) as conn:
                     res = await conn.execute(text(f"""
                         SELECT universe_json, precision_val
                         FROM `{self.universe_table}`
@@ -1454,12 +1425,11 @@ class ReverseStore:
                     """), params)
                     return res.mappings().first()
 
-            return await asyncio.wait_for(_query(), timeout=5.0)
+            return await asyncio.wait_for(
+                _query(), timeout=positive_seconds("REVERSE_READ_TIMEOUT", 30.0)
+            )
 
-        try:
-            row = await self._run_with_retry(_fetch)
-        except Exception:
-            return None
+        row = await self._run_with_retry(_fetch)
 
         if not row:
             return None
@@ -1476,8 +1446,8 @@ class ReverseStore:
             result = universe, float(row["precision_val"] or 0.0)
             self._universe_cache[cache_key] = result
             return result
-        except Exception:
-            return None
+        except Exception as exc:
+            raise RuntimeError("REVERSE_UNIVERSE_INVALID: stored weights cannot be decoded") from exc
 
     async def save_universe(
         self,
@@ -1506,7 +1476,7 @@ class ReverseStore:
         ).encode()
         payload = "z:" + _b64_rl.b64encode(_zlib_rl.compress(_raw, 6)).decode()
 
-        async with self.engine.begin() as conn:
+        async with connection_scope(self.engine, transaction=True) as conn:
             await conn.execute(text(f"""
                 INSERT INTO `{self.universe_table}` (
                     pair, day_flag, control_date, params_hash,
@@ -1573,7 +1543,7 @@ class ReverseStore:
         False если такой job уже существует.
         """
         await self.ensure_tables()
-        async with self.engine.begin() as conn:
+        async with connection_scope(self.engine, transaction=True) as conn:
             res = await conn.execute(text(f"""
                 INSERT IGNORE INTO `{self.jobs_table}` (
                     pair, day_flag, control_date, params_hash,
@@ -1660,7 +1630,7 @@ class ReverseStore:
         step_size: float = 0.10,
         target_precision: float = 0.95,
     ) -> None:
-        async with self.engine.begin() as conn:
+        async with connection_scope(self.engine, transaction=True) as conn:
             await conn.execute(text(f"""
                 UPDATE `{self.jobs_table}`
                 SET state = :state,
@@ -1785,12 +1755,9 @@ class ReverseStore:
                 metric=metric,
             )
 
-            # Update in-memory cache immediately
-            if universe:
-                self._universe_cache[(pair, day_flag, control_date, params_hash)] = (universe, pr)
-
-            # A RAM hit is not a durable result for this reserved job.
-            # Only explicit fill_cache mode may skip persistence/finalization.
+            # Only save_universe may publish a live durable-cache entry,
+            # after commit. Fill-cache calculations must not masquerade as
+            # persisted universe rows when this process later serves /values.
             if skip_db_writes:
                 return universe, pr
 
@@ -1842,26 +1809,31 @@ class ReverseStore:
 
             return universe, pr
 
-        except Exception as e:
-            await self.finish_slot(
-                pair=pair,
-                day_flag=day_flag,
-                control_date=control_date,
-                params_hash=params_hash,
-                state="failed",
-                error_msg=str(e)[:1000],
-                precision_before=pr_before,
-                iterations=0,
-                universe_size=0,
-                prev_universe_size=prev_size,
-                extremum_cnt=0,
-                history_window=extremum_limit,
-                active_tail=active_tail,
-                precision_metric=metric,
-                init_mode=init_mode,
-                step_size=step,
-                target_precision=target_precision,
-            )
+        except BaseException as e:
+            if not skip_db_writes:
+                try:
+                    await self.finish_slot(
+                        pair=pair,
+                        day_flag=day_flag,
+                        control_date=control_date,
+                        params_hash=params_hash,
+                        state="failed",
+                        error_msg=str(e)[:1000],
+                        precision_before=pr_before,
+                        iterations=0,
+                        universe_size=0,
+                        prev_universe_size=prev_size,
+                        extremum_cnt=0,
+                        history_window=extremum_limit,
+                        active_tail=active_tail,
+                        precision_metric=metric,
+                        init_mode=init_mode,
+                        step_size=step,
+                        target_precision=target_precision,
+                    )
+                except BaseException as cleanup_error:
+                    if log_fn:
+                        log_fn(f"ML job cleanup failed: {type(cleanup_error).__name__}")
 
             if log_fn:
                 log_fn(f"  ❌ ml-train {control_date}: {e}")
@@ -1940,9 +1912,8 @@ class ReverseStore:
         )
 
         cached_train = _train_at_date_cache.get(train_cache_key)
-        if cached_train is not None:
+        if cached_train is not None and skip_db_writes:
             universe, pr, _, _ = cached_train
-            self._universe_cache[(pair, day_flag, control_date, params_hash)] = (universe, pr)
             return universe, pr
 
         records = _build_records_from_seq_codes(
@@ -1958,9 +1929,8 @@ class ReverseStore:
         async with lock:
             # Double-check after waiting: another request may have trained this exact universe.
             cached_train = _train_at_date_cache.get(train_cache_key)
-            if cached_train is not None:
+            if cached_train is not None and skip_db_writes:
                 universe, pr, _, _ = cached_train
-                self._universe_cache[(pair, day_flag, control_date, params_hash)] = (universe, pr)
                 return universe, pr
 
             loaded = None if skip_db_writes else await self.load_universe(
@@ -2032,9 +2002,6 @@ class ReverseStore:
                     except Exception:
                         pass
 
-                if universe:
-                    self._universe_cache[(pair, day_flag, control_date, params_hash)] = (universe, pr)
-
                 if skip_db_writes:
                     return universe, pr
 
@@ -2086,27 +2053,31 @@ class ReverseStore:
 
                 return universe, pr
 
-            except Exception as e:
+            except BaseException as e:
                 if not skip_db_writes:
-                    await self.finish_slot(
-                        pair=pair,
-                        day_flag=day_flag,
-                        control_date=control_date,
-                        params_hash=params_hash,
-                        state="failed",
-                        error_msg=str(e)[:1000],
-                        precision_before=pr_before,
-                        iterations=0,
-                        universe_size=0,
-                        prev_universe_size=prev_size,
-                        extremum_cnt=0,
-                        history_window=extremum_limit,
-                        active_tail=active_tail,
-                        precision_metric=metric,
-                        init_mode=init_mode,
-                        step_size=step,
-                        target_precision=target_precision,
-                    )
+                    try:
+                        await self.finish_slot(
+                            pair=pair,
+                            day_flag=day_flag,
+                            control_date=control_date,
+                            params_hash=params_hash,
+                            state="failed",
+                            error_msg=str(e)[:1000],
+                            precision_before=pr_before,
+                            iterations=0,
+                            universe_size=0,
+                            prev_universe_size=prev_size,
+                            extremum_cnt=0,
+                            history_window=extremum_limit,
+                            active_tail=active_tail,
+                            precision_metric=metric,
+                            init_mode=init_mode,
+                            step_size=step,
+                            target_precision=target_precision,
+                        )
+                    except BaseException as cleanup_error:
+                        if log_fn:
+                            log_fn(f"ML job cleanup failed: {type(cleanup_error).__name__}")
 
                 if log_fn:
                     log_fn(f"  ❌ ml-train {control_date}: {e}")

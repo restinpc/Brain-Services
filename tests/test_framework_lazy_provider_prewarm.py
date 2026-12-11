@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 
 from test_init_cache_client import actual
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'shared'))
@@ -31,6 +31,12 @@ class LazyProviderPrewarmTests(unittest.IsolatedAsyncioTestCase):
             ML_EXTREMUM_LIMIT=50,ML_MAX_ITER=20,ML_STEP=.1,ML_TARGET_PRECISION=.95,
             ML_ACTIVE_TAIL=0,ML_PRECISION_METRIC='mean',NODE_NAME='fixture',
             _fill_cache_active=False,reverse_store=rl.ReverseStore(object(),port=8942))
+        # Provider fixture: persistence is separate from the provider behavior.
+        # A RAM training result is no longer treated as proof of a DB commit.
+        self.state.reverse_store.load_universe = AsyncMock(return_value=None)
+        self.state.reverse_store.reserve_slot = AsyncMock(return_value=True)
+        self.state.reverse_store.save_universe = AsyncMock()
+        self.state.reverse_store.finish_slot = AsyncMock()
         codes=tuple(('a',) for _ in self.seq)
         seq_tuple=tuple((int(dt.timestamp()),sign) for dt,sign in self.seq)
         # Only the expensive training result is preseeded. Provider selection,
