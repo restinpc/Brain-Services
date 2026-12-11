@@ -63,7 +63,7 @@ key_columns = ["weight_code"]
 enabled = false
 
 [runtime]
-model_compute_concurrency = 1
+model_compute_concurrency = 0
 
 [init]
 # Full-history sparse EML measured 270s on B1; allow cold JIT/slower compute nodes.

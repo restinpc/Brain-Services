@@ -6,6 +6,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict, OrderedDict
 from datetime import datetime
 import math
+import threading
 
 FORECAST={'UNKNOWN':'X','BEAT':'B','MISS':'M','INLINE':'I'}
 SURPRISE={'UNKNOWN':'X','UP':'U','DOWN':'D','FLAT':'F'}
@@ -46,7 +47,7 @@ class FeatureIndex:
     def __init__(self, dataset, *, availability='full_date_assumed', lag_seconds=0, shift_window=12, min_repeats=2, cache_rows=50000):
         if availability not in ('full_date_assumed','strict') or lag_seconds<0 or shift_window<0 or min_repeats<2: raise ValueError('invalid MQL availability/window configuration')
         self.source=dataset; self.window=shift_window; self.min_repeats=min_repeats; self.cache_rows=cache_rows
-        self.cache=OrderedDict(); rows=[]; seen={}; occurrences=defaultdict(list)
+        self.cache=OrderedDict(); self._cache_lock=threading.Lock(); rows=[]; seen={}; occurrences=defaultdict(list)
         for row in dataset:
             if row.get('event_type') in (2,'2'): continue
             eid=row.get('event_id'); currency=row.get('currency_code')
@@ -68,9 +69,10 @@ class FeatureIndex:
 
     def features(self, decision, unit):
         key=(decision,unit)
-        old=self.cache.get(key)
-        if old is not None:
-            self.cache.move_to_end(key); return old
+        with self._cache_lock:
+            old=self.cache.get(key)
+            if old is not None:
+                self.cache.move_to_end(key); return old
         lo=bisect_left(self.times,decision-self.window*unit); hi=bisect_right(self.times,decision)
         result={}
         for event,available,ctx in self.events[lo:hi]:
@@ -82,6 +84,7 @@ class FeatureIndex:
             if not 0<=shift<=self.window: continue
             result[weight_code(ctx)]=1.
             result[weight_code(ctx,shift)]=1.
-        self.cache[key]=result
-        if len(self.cache)>self.cache_rows: self.cache.popitem(last=False)
+        with self._cache_lock:
+            self.cache[key]=result
+            if len(self.cache)>self.cache_rows: self.cache.popitem(last=False)
         return result

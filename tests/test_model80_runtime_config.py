@@ -23,7 +23,7 @@ class RuntimeConfigTests(unittest.IsolatedAsyncioTestCase):
     def test_model80_config_and_other_service_defaults(self):
         root = Path(__file__).resolve().parents[1]
         config = tomllib.loads((root / '80/config.toml').read_text(encoding='utf-8'))
-        self.assertEqual(config['runtime']['model_compute_concurrency'], 2)
+        self.assertEqual(config['runtime']['model_compute_concurrency'], 0)
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(self.resolve(config), 2700)
             self.assertEqual(self.resolve({}), 480)

@@ -26,7 +26,7 @@ ml_batch_size = 2000
 batch_model_size = 1000
 
 [runtime]
-model_compute_concurrency = 2
+model_compute_concurrency = 0
 
 [dataset]
 parser_table = "brain_cnn_news"

@@ -6,6 +6,7 @@ The aim is correctness of parallel dispatch, not a production speed benchmark.
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import pickle
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -31,7 +32,12 @@ class Model80ParallelParity(unittest.TestCase):
             expected=list(map(run,jobs))
             self.assertTrue(all(any(result.values()) for result in expected), 'nonempty outputs required')
             clear()
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            compute=model80._compute_all_slots_for_date
+            entered=threading.Barrier(4)
+            def overlapping(*args,**kwargs):
+                entered.wait(5)
+                return compute(*args,**kwargs)
+            with patch.object(model80,'_compute_all_slots_for_date',side_effect=overlapping),ThreadPoolExecutor(max_workers=4) as pool:
                 actual=list(pool.map(run,jobs))
             self.assertEqual(pickle.dumps(actual,protocol=5),pickle.dumps(expected,protocol=5))
             clear()
