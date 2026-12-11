@@ -54,8 +54,8 @@ class PackedConnection:
             result = [self.settings]
         elif 'HAVING COUNT(*)>1' in sql:
             result = self.groups
-        elif 'LIMIT 17' in sql:
-            result = self.duplicate_rows
+        elif 'LIMIT 1025' in sql:
+            result = self.duplicate_rows[params['duplicate_date']] if isinstance(self.duplicate_rows,dict) else self.duplicate_rows
         elif 'JSON_ARRAY(' in sql:
             result = [(row[0], json.dumps(list(row[1:]), ensure_ascii=True)) for row in self.rows]
         else:
@@ -252,21 +252,39 @@ class VisionPackedCellTests(unittest.TestCase):
     def test_duplicate_group_exact_values_null_and_types_guard(self):
         date=datetime(2025,1,1)
         for model in (96,98):
-            for condition in ('equal','different','wrong_type','three_groups','too_many_rows','snapshot_count_mismatch'):
+            for condition in ('equal','different','wrong_type','65_groups','too_many_rows','snapshot_count_mismatch'):
                 with self.subTest(model=model,condition=condition):
                     vc,_=packed_decoder(model)
                     values=('0001',None,' 001','0000')
                     conn=PackedConnection([(date,*values),(date,*values)],groups=[(date,2)],duplicate_rows=[values,values])
                     if condition=='different': conn.duplicate_rows=[values,('0002',*values[1:])]
                     elif condition=='wrong_type': conn.duplicate_rows=[(b'0001',*values[1:])]*2
-                    elif condition=='three_groups': conn.groups=[(date,2)]*3
-                    elif condition=='too_many_rows': conn.groups=[(date,17)]
+                    elif condition=='65_groups': conn.groups=[(date,2)]*65
+                    elif condition=='too_many_rows': conn.groups=[(date,1025)]
                     elif condition=='snapshot_count_mismatch': conn.duplicate_rows=[values]
                     result=vc._load_cells(conn,'fixture','rates')
                     self.assertEqual('JSON_ARRAY(' in conn.queries[-1],condition=='equal')
                     self.assertEqual(result[1].tolist(),[[1,0,1,0]]*2)
-                    if condition in ('three_groups','too_many_rows'):
-                        self.assertFalse(any('LIMIT 17' in q for q in conn.queries))
+                    if condition in ('65_groups','too_many_rows'):
+                        self.assertFalse(any('LIMIT 1025' in q for q in conn.queries))
+
+    def test_expanded_duplicate_budget_and_conflicting_last_group(self):
+        start=datetime(2025,1,1)
+        values=('0001',None,' 001','0000')
+        for model in (96,98):
+            for groups_count,rows_count,late_conflict,expected in [(3,6,False,True),(64,128,False,True),(64,128,True,False),(1,1024,False,True),(1,1025,False,False),(65,130,False,False)]:
+                with self.subTest(model=model,groups=groups_count,rows=rows_count,conflict=late_conflict):
+                    vc,_=packed_decoder(model)
+                    groups=[(start+timedelta(hours=i),rows_count if groups_count==1 else 2) for i in range(groups_count)]
+                    by_date={date:[values]*count for date,count in groups}
+                    if late_conflict:
+                        date=groups[-1][0]
+                        by_date[date]=[values,('0002',*values[1:])]
+                    conn=PackedConnection([(start,*values)],groups=groups,duplicate_rows=by_date)
+                    vc._load_cells(conn,'fixture','rates')
+                    self.assertEqual('JSON_ARRAY(' in conn.queries[-1],expected)
+                    fetched=sum('LIMIT 1025' in query for query in conn.queries)
+                    self.assertEqual(fetched,groups_count if rows_count<=1024 and groups_count<=64 else 0)
 
     def test_distinct_sql_dates_keep_order_even_when_to_ts_collapses(self):
         for model in (96,98):
@@ -362,17 +380,17 @@ class VisionPackedNativeMysqlTests(unittest.TestCase):
                     vc._describe=describe
                 conn.rollback()
                 # Identical equal-date rows are accepted using exact values.
-                conn.exec_driver_sql(sql,[rows[0]])
+                conn.exec_driver_sql(sql,rows[:4])
                 conn.commit()
                 self.assertEqual(conn.execute(text(f'SELECT COUNT(*) FROM `{table}` WHERE `date`=:date'),{'date':base}).scalar_one(),2)
                 vc,_=packed_decoder(96)
                 original=vc._load_cells(conn,table,'unused')
                 self.assertIn('JSON_ARRAY(',queries[-1])
-                self.assertEqual(len(original[0]),2501)
+                self.assertEqual(len(original[0]),2504)
                 # This same RR transaction already read the complete fixture.
                 # A conflicting committed duplicate cannot invalidate its proof.
                 with engine.connect() as writer:
-                    writer.execute(text('INSERT INTO `'+table+'` (`date`,`1x1`) VALUES (:date,:cell)'),{'date':base,'cell':'9999'})
+                    writer.execute(text('INSERT INTO `'+table+'` (`date`,`1x1`) VALUES (:date,:cell)'),{'date':base+timedelta(hours=3),'cell':'9999'})
                     writer.commit()
                 held=vc._load_cells(conn,table,'unused')
                 self.assertIn('JSON_ARRAY(',queries[-1])
@@ -380,9 +398,9 @@ class VisionPackedNativeMysqlTests(unittest.TestCase):
                 conn.rollback()
                 after_commit=vc._load_cells(conn,table,'unused')
                 self.assertNotIn('JSON_ARRAY(',queries[-1])
-                self.assertEqual(len(after_commit[0]),2502)
+                self.assertEqual(len(after_commit[0]),2505)
                 conn.rollback()
-                conn.execute(text('DELETE FROM `'+table+'` WHERE `date`=:date AND `1x1`=:cell'),{'date':base,'cell':'9999'})
+                conn.execute(text('DELETE FROM `'+table+'` WHERE `date`=:date AND `1x1`=:cell'),{'date':base+timedelta(hours=3),'cell':'9999'})
                 conn.commit()
                 special=[None,'',' 001','001 ','NaN','inf','-inf','１２３４','a\x00b','a"b','a\\b','\t001','😀😀😀😀']
                 conn.exec_driver_sql(sql,[(base-timedelta(hours=i+1),*([value]*144)) for i,value in enumerate(special)])

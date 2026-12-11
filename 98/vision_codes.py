@@ -396,14 +396,14 @@ def _load_cells(conn, index_table: str, rates_table: str, _timing=None) -> tuple
                     and charset == "utf8mb4" and packet >= len(cell_cols) * 28 + 64):
                 duplicate_groups = conn.execute(text(
                     f"SELECT `{date_col}`,COUNT(*) FROM `{index_table}` "
-                    f"GROUP BY `{date_col}` HAVING COUNT(*)>1 ORDER BY `{date_col}` LIMIT 3"
+                    f"GROUP BY `{date_col}` HAVING COUNT(*)>1 ORDER BY `{date_col}` LIMIT 65"
                 )).fetchall()
-                packed = len(duplicate_groups) <= 2 and sum(int(row[1]) for row in duplicate_groups) <= 16
+                packed = len(duplicate_groups) <= 64 and sum(int(row[1]) for row in duplicate_groups) <= 1024
                 if packed:
                     for duplicate_date, count in duplicate_groups:
                         duplicates = conn.execute(text(
                             f"SELECT {bare_cells} FROM `{index_table}` "
-                            f"WHERE `{date_col}` <=> :duplicate_date LIMIT 17"
+                            f"WHERE `{date_col}` <=> :duplicate_date LIMIT 1025"
                         ), {"duplicate_date": duplicate_date}).fetchall()
                         first = tuple(duplicates[0]) if duplicates else ()
                         if (len(duplicates) != count
