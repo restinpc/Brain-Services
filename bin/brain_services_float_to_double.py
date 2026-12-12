@@ -145,6 +145,45 @@ def fingerprint_rows(rows: Iterator[tuple[Any, ...]], metadata: list[dict[str, A
             'sum256': f'{total:064x}', 'xor256': f'{xor:064x}'}
 
 
+def fingerprint_rows_parallel(rows: Iterator[tuple[Any, ...]], metadata: list[dict[str, Any]], workers: int) -> dict[str, Any]:
+    """Keep the V1 digest exact; bound decoded rows and keep DB access in parent."""
+    if workers == 1:
+        return fingerprint_rows(rows, metadata)
+    import collections
+    import concurrent.futures
+    import itertools
+    import multiprocessing
+
+    iterator = iter(rows)
+    first = list(itertools.islice(iterator, 4096))
+    if len(first) < 4096:
+        return fingerprint_rows(iter(first), metadata)
+    source = itertools.chain(first, iterator)
+    result = fingerprint_rows(iter(()), metadata)
+    total = xor = count = 0
+    # spawn does not inherit the parent's MySQL connection or table locks.
+    with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers, mp_context=multiprocessing.get_context('spawn')) as pool:
+        pending = collections.deque()
+        while True:
+            block = list(itertools.islice(source, 1024))
+            if not block:
+                break
+            pending.append(pool.submit(fingerprint_rows, block, metadata))
+            if len(pending) >= 2 * workers:
+                part = pending.popleft().result()  # Any failure aborts; no partial digest.
+                total = (total + int(part['sum256'], 16)) % MODULUS
+                xor ^= int(part['xor256'], 16)
+                count += part['rows']
+        while pending:
+            part = pending.popleft().result()
+            total = (total + int(part['sum256'], 16)) % MODULUS
+            xor ^= int(part['xor256'], 16)
+            count += part['rows']
+    result.update(rows=count, sum256=f'{total:064x}', xor256=f'{xor:064x}')
+    return result
+
+
 def write_journal(path: Path, data: dict[str, Any]) -> None:
     if path.is_symlink():
         raise MigrationError('JOURNAL_SYMLINK_REFUSED')
@@ -185,8 +224,11 @@ def journal_lock(path: Path):
 
 
 class MysqlStore:
-    def __init__(self, connection: Any):
+    def __init__(self, connection: Any, fingerprint_workers: int = 1):
+        if fingerprint_workers not in (1, 4, 8, 16, 32):
+            raise MigrationError("INVALID_FINGERPRINT_WORKERS")
         self.db = connection
+        self.fingerprint_workers = fingerprint_workers
 
     def rows(self, sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         with self.db.cursor() as cur:
@@ -254,7 +296,7 @@ class MysqlStore:
                           else 'HEX(CAST(' + name + ' AS BINARY))')
         with self.db.cursor(pymysql.cursors.SSCursor) as cur:
             cur.execute('SELECT ' + ','.join(select) + ' FROM ' + qid(table))
-            return fingerprint_rows(iter(cur), columns)
+            return fingerprint_rows_parallel(iter(cur), columns, self.fingerprint_workers)
 
     def warnings(self) -> list[dict[str, Any]]:
         return self.rows('SHOW WARNINGS')
@@ -391,6 +433,8 @@ def parser() -> argparse.ArgumentParser:
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--apply', action='store_true')
     mode.add_argument('--verify-only', action='store_true', help='read-only inventory; exit 2 if FLOAT remains')
+    p.add_argument('--fingerprint-workers', type=int, choices=(1, 4, 8, 16, 32), default=1,
+                   help='bounded hash processes; MySQL reads and locks remain in this process')
     p.add_argument('--defaults-file', help='MySQL client credentials file; never printed or copied')
     p.add_argument('--host')
     p.add_argument('--port', type=int)
@@ -431,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
             options[key] = value
     connection = pymysql.connect(**options)
     try:
-        store = MysqlStore(connection)
+        store = MysqlStore(connection, fingerprint_workers=args.fingerprint_workers)
         identity = store.identity()
         version = str(identity['version'])
         match = re.match(r'(\d+)\.(\d+)\.(\d+)', version)
