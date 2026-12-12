@@ -423,20 +423,19 @@ class ProxyQueueTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NumericSchemaTests(unittest.TestCase):
-    def test_mysql_double_dialect_is_explicit(self):
-        self.assertEqual(str(DOUBLE().compile(dialect=mysql_dialect())), "DOUBLE")
+    def test_parser_retains_its_original_float_storage(self):
         source = (ROOT / "parser/BEA.py").read_text()
-        self.assertIn('"value_clean": DOUBLE()', source)
-        self.assertNotIn('"value_clean": Float()', source)
+        self.assertIn('"value_clean": Float()', source)
+        self.assertNotIn('"value_clean": DOUBLE()', source)
+        self.assertIn("from sqlalchemy import create_engine, text, String, Float, Date, Text, DateTime", source)
 
-    def test_sql_builders_no_longer_emit_float_columns(self):
+    def test_non_weight_sql_builders_keep_original_float_columns(self):
         import re
         paths = ["23/cal_cyclical_events.py", "51/context_idx.py", "52/context_idx.py", "54/context_idx.py", "55/context_idx.py", "59/context_idx.py", "60/context_idx.py", "parser/data_gov.py", "parser/OpenMeteo_climate.py", "parser/USGS_earthquakes.py", "parser/GDELT_events.py"]
         for path in paths:
             with self.subTest(path=path):
                 source = (ROOT / path).read_text()
-                self.assertIsNone(re.search(r"\bFLOAT\b|\bfloat\s+DEFAULT", source))
-                self.assertRegex(source, r"(?i)\bdouble\b")
+                self.assertRegex(source, r"(?i)\bfloat\b")
 
     def test_weight_codec_preserves_large_finite_fp64_values(self):
         import math

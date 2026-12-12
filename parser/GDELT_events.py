@@ -236,7 +236,7 @@ class GDELTCollector:
                         longitude DECIMAL(10,6),
                         country VARCHAR(64),
                         source_url VARCHAR(512),
-                        tone DOUBLE,
+                        tone FLOAT,
                         snapshot_hour DATETIME NOT NULL,
                         snapshot_at DATETIME NOT NULL,
                         loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,

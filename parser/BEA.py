@@ -17,8 +17,7 @@ import sys
 import argparse
 import requests
 import pandas as pd
-from sqlalchemy import create_engine, text, String, Date, Text, DateTime
-from sqlalchemy.dialects.mysql import DOUBLE
+from sqlalchemy import create_engine, text, String, Float, Date, Text, DateTime
 from datetime import datetime
 import traceback
 from dotenv import load_dotenv
@@ -343,7 +342,7 @@ def replace_all(table_name, engine, df_new, config):
         dtype={
             "LineDescription": Text(500),
             "SeriesCode": String(50),
-            "value_clean": DOUBLE(),
+            "value_clean": Float(),
             "date_iso": Date(),
             "TimePeriod": String(20),
             "loaded_at": DateTime(),
