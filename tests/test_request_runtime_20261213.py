@@ -28,6 +28,28 @@ def framework():
 
 
 class SingleFlightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_proxy_deadline_opens_circuit_but_client_cancel_does_not(self):
+        coord=framework()['_RuntimeCoordinator'](80,model_limit=1)
+        calls=[]
+        async def stalled():calls.append(1);await asyncio.Event().wait()
+        try:
+            with patch.dict(os.environ,{'VALUES_REQUEST_TIMEOUT':'.02'}):
+                for _ in range(3):
+                    with self.assertRaisesRegex(RuntimeError,'CACHE_UPSTREAM_REQUEST_TIMEOUT'):
+                        await coord.run_proxy_async(stalled)
+                with self.assertRaisesRegex(RuntimeError,'CACHE_UPSTREAM_CIRCUIT_OPEN'):
+                    await coord.run_proxy_async(stalled)
+            self.assertEqual(len(calls),3)
+            self.assertEqual((coord.proxy_active,coord.proxy_waiting),(0,0))
+            coord.upstream_circuit=runtime.UpstreamCircuit()
+            task=asyncio.create_task(coord.run_proxy_async(stalled))
+            while len(calls)<4:await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):await task
+            self.assertEqual(coord.upstream_circuit.failures,0)
+            self.assertEqual((coord.proxy_active,coord.proxy_waiting),(0,0))
+        finally:coord.shutdown()
+
     async def test_underlying_timeout_is_not_reported_as_elapsed_request_budget(self):
         group=runtime.BoundedSingleFlight()
         async def compute():raise TimeoutError()

@@ -1346,11 +1346,13 @@ class _RuntimeCoordinator:
             acquired = True
             self.proxy_waiting -= 1
             self.proxy_active += 1
-            try:
-                async with asyncio.timeout(remaining()):
-                    return await self.upstream_circuit.run(factory)
-            except TimeoutError as error:
-                raise RuntimeError('CACHE_UPSTREAM_REQUEST_TIMEOUT') from error
+            async def bounded_request():
+                try:
+                    async with asyncio.timeout(remaining()):
+                        return await factory()
+                except TimeoutError as error:
+                    raise RuntimeError('CACHE_UPSTREAM_REQUEST_TIMEOUT') from error
+            return await self.upstream_circuit.run(bounded_request)
         finally:
             if acquired:
                 self.proxy_active -= 1
@@ -6903,6 +6905,8 @@ def build_app(model_module) -> FastAPI:
     # ── _build_narrative ──────────────────────────────────────────────────────────
 
     def _build_narrative(payload: dict, date_str: str, day_flag: int, calc_type: int) -> list[str]:
+        from request_runtime import check_deadline
+        check_deadline()
         if not payload:
             return ["Нет данных для текущей даты."]
         target_date = _parse_date(date_str)
@@ -6922,8 +6926,16 @@ def build_app(model_module) -> FastAPI:
 
         groups: dict[tuple, dict] = {}
         unmatched: dict[str, float] = {}
+        # Preserve the first matching context in insertion order, exactly as
+        # the previous per-group scans did. This request-local index avoids
+        # quadratic narrative work on the event loop; no snapshot is mutated.
+        first_context = {}
+        for key, info in s.ctx_index.items():
+            first_context.setdefault(key[0], info)
 
-        for wc, val in payload.items():
+        for position, (wc, val) in enumerate(payload.items()):
+            if position % 256 == 0:
+                check_deadline()
             m = _wc_pat.match(wc)
             if not m:
                 unmatched[wc] = val
@@ -6942,17 +6954,13 @@ def build_app(model_module) -> FastAPI:
                 if not label:
                     label = s._label_cache.get(ctx_id)
                 if not label:
-                    for key, info in s.ctx_index.items():
-                        if key[0] == ctx_id:
-                            label = _build_label_from_row(info, ctx_id)
-                            break
+                    info = first_context.get(ctx_id)
+                    if info is not None:
+                        label = _build_label_from_row(info, ctx_id)
                 if not label:
                     label = f"ctx_id={ctx_id}"
-                occ = 0
-                for key, info in s.ctx_index.items():
-                    if key[0] == ctx_id:
-                        occ = info.get("occurrence_count", 0)
-                        break
+                info = first_context.get(ctx_id)
+                occ = info.get("occurrence_count", 0) if info is not None else 0
                 groups[gk] = {"ctx_id": ctx_id, "shift": shift, "label": label,
                                "occ": occ, "t1": {}, "ext": {}}
             g = groups[gk]
@@ -6972,6 +6980,8 @@ def build_app(model_module) -> FastAPI:
         lines.append("")
 
         for i, g in enumerate(sorted_groups, 1):
+            if i % 256 == 0:
+                check_deadline()
             lines.append(f'{i}. "{g["label"]}" — {_shift_label(g["shift"], day_flag)}')
 
         lines.append("")
@@ -6979,6 +6989,8 @@ def build_app(model_module) -> FastAPI:
         lines.append("")
 
         for i, g in enumerate(sorted_groups, 1):
+            if i % 256 == 0:
+                check_deadline()
             tl      = _shift_label(g["shift"], day_flag)
             t1_sum  = round(sum(g["t1"].values()),  6) if g["t1"]  else None
             ext_sum = round(sum(g["ext"].values()), 6) if g["ext"] else None

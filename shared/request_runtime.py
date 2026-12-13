@@ -228,7 +228,7 @@ class UpstreamCircuit:
             result = await factory()
         except Exception as error:
             reason = str(error)
-            unavailable = reason.startswith(('CACHE_UPSTREAM_CONNECT_', 'CACHE_UPSTREAM_READ_', 'CACHE_UPSTREAM_TRANSPORT_'))
+            unavailable = reason.startswith(('CACHE_UPSTREAM_CONNECT_', 'CACHE_UPSTREAM_READ_', 'CACHE_UPSTREAM_TRANSPORT_', 'CACHE_UPSTREAM_REQUEST_TIMEOUT'))
             if reason.startswith('CACHE_UPSTREAM_HTTP_ERROR status='):
                 status = int(reason.rsplit('=',1)[1])
                 unavailable = status == 429 or status >= 500
