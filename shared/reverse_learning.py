@@ -50,6 +50,7 @@ import concurrent.futures as _cf
 import functools
 import hashlib
 import json as _json
+import math
 import os
 import random
 import threading
@@ -62,6 +63,14 @@ import numpy as np
 from sqlalchemy import text
 from common import auto_model_compute_limit
 from db_runtime import connection_scope, is_connection_error, positive_seconds
+
+
+def _validate_universe(universe, precision):
+    if not isinstance(universe, dict) or not math.isfinite(float(precision)):
+        raise RuntimeError('REVERSE_UNIVERSE_INVALID: non-finite precision or invalid weights')
+    for key, value in universe.items():
+        if value is None or not math.isfinite(float(value)):
+            raise RuntimeError('REVERSE_UNIVERSE_INVALID: non-finite weight key='+str(key))
 
 try:
     from numba import njit as _njit
@@ -1061,7 +1070,7 @@ async def _run_train_records(
     rng_seed: int | None,
 ) -> tuple[dict[str, float], float, int, int]:
     """Run CPU-bound training off the event loop."""
-    loop = asyncio.get_running_loop()
+    from request_runtime import run_worker, check_deadline
     fn = functools.partial(
         _train_records_numba_exact,
         records,
@@ -1076,23 +1085,9 @@ async def _run_train_records(
         unseeded_fn = fn
         def fn():
             with _RL_UNSEEDED_TRAIN_LOCK:
+                check_deadline()
                 return unseeded_fn()
-    future = loop.run_in_executor(_RL_TRAIN_EXECUTOR, fn)
-    try:
-        return await asyncio.shield(future)
-    except asyncio.CancelledError:
-        # A running thread cannot be cancelled. Keep the caller's keyed lock
-        # owned until it exits, so another request cannot train that key in parallel.
-        while not future.done():
-            try:
-                await asyncio.shield(future)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        if not future.cancelled():
-            future.exception()
-        raise
+    return await run_worker(_RL_TRAIN_EXECUTOR, fn)
 
 
 async def train_prebuilt_records(
@@ -1127,6 +1122,7 @@ async def train_prebuilt_records(
     )
 
     result = (universe, float(final_precision), int(iterations_total), int(ext_count))
+    _validate_universe(universe, final_precision)
     _train_at_date_cache[cache_key] = result
     if len(_train_at_date_cache) > _TRAIN_CACHE_MAX:
         del _train_at_date_cache[next(iter(_train_at_date_cache))]
@@ -1260,6 +1256,7 @@ async def train_at_date(
     )
 
     result = (universe, float(final_precision), int(iterations_total), int(ext_count))
+    _validate_universe(universe, final_precision)
     _train_at_date_cache[cache_key] = result
     # Keep cache bounded
     if len(_train_at_date_cache) > _TRAIN_CACHE_MAX:
@@ -1425,9 +1422,12 @@ class ReverseStore:
                     """), params)
                     return res.mappings().first()
 
-            return await asyncio.wait_for(
-                _query(), timeout=positive_seconds("REVERSE_READ_TIMEOUT", 30.0)
-            )
+            try:
+                return await asyncio.wait_for(
+                    _query(), timeout=positive_seconds("REVERSE_READ_TIMEOUT", 30.0)
+                )
+            except TimeoutError as error:
+                raise RuntimeError('REVERSE_READ_TIMEOUT') from error
 
         row = await self._run_with_retry(_fetch)
 
@@ -1442,8 +1442,9 @@ class ReverseStore:
                 _raw_d = _json.loads(_zl.decompress(_b4.b64decode(_uj[2:])))
             else:
                 _raw_d = _json.loads(_uj)
-            universe = {str(k): float(v) for k, v in _raw_d.items() if v is not None}
-            result = universe, float(row["precision_val"] or 0.0)
+            universe = {str(k): float(v) for k, v in _raw_d.items()}
+            result = universe, float(row["precision_val"])
+            _validate_universe(*result)
             self._universe_cache[cache_key] = result
             return result
         except Exception as exc:
@@ -1470,9 +1471,10 @@ class ReverseStore:
         # OPT-C: сжимаем universe_json zlib+base64 (аналог OPT-6 из brain_framework).
         # Совместимость: load_universe декодирует оба формата через _univ_decode().
         import zlib as _zlib_rl, base64 as _b64_rl
+        _validate_universe(universe, precision_val)
         _raw = _json.dumps(
             {k: round(v, 6) for k, v in universe.items() if abs(v) > 1e-12},
-            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
         ).encode()
         payload = "z:" + _b64_rl.b64encode(_zlib_rl.compress(_raw, 6)).decode()
 

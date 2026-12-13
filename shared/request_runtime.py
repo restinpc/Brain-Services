@@ -1,0 +1,246 @@
+"""Request budgets and bounded exact-key work; no model/data transformations."""
+import asyncio
+from contextvars import ContextVar, copy_context
+from functools import wraps
+import inspect
+import math
+import os
+import time
+import threading
+
+_DEADLINE = ContextVar('brain_request_deadline', default=None)
+_CANCEL_EVENT = ContextVar('brain_request_cancel', default=None)
+
+
+def request_seconds():
+    value = float(os.getenv('VALUES_REQUEST_TIMEOUT', '60'))
+    if not math.isfinite(value) or not 0 < value <= 120:
+        raise ValueError('VALUES_REQUEST_TIMEOUT must be positive and at most 120 seconds')
+    return value
+
+
+def remaining(default=60.0):
+    check_deadline()
+    deadline = _DEADLINE.get()
+    value = min(float(default), request_seconds())
+    if deadline is not None:
+        value = min(value, deadline - time.monotonic())
+    if value <= 0:
+        raise RuntimeError('SERVICE_REQUEST_DEADLINE')
+    return value
+
+
+def check_deadline():
+    """Cooperative checkpoints for Python CPU loops running in worker threads."""
+    deadline = _DEADLINE.get()
+    event = _CANCEL_EVENT.get()
+    if event is not None and event.is_set():
+        raise RuntimeError('SERVICE_REQUEST_CANCELLED')
+    if deadline is not None and time.monotonic() >= deadline:
+        raise RuntimeError('SERVICE_REQUEST_DEADLINE')
+
+
+def cancel_worker():
+    event = _CANCEL_EVENT.get()
+    if event is not None:
+        event.set()
+
+
+async def run_worker(executor, function, *args, **kwargs):
+    """Keep the caller's capacity/read lease until its native thread exits."""
+    context = copy_context()
+    def invoke():
+        check_deadline()
+        result = function(*args, **kwargs)
+        try:
+            check_deadline()
+        except BaseException:
+            if inspect.iscoroutine(result):
+                result.close()
+            raise
+        return result
+    future = asyncio.get_running_loop().run_in_executor(executor, lambda: context.run(invoke))
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        cancel_worker()
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not future.cancelled():
+            if future.exception() is None and inspect.iscoroutine(future.result()):
+                future.result().close()
+        raise
+
+
+async def invoke_callback(function):
+    # Calling a sync factory on the event loop before to_thread() defeats the
+    # offload. Await coroutine factories directly; offload actual sync work.
+    result = await function() if inspect.iscoroutinefunction(function) else await run_worker(None, function)
+    return await result if inspect.isawaitable(result) else result
+
+
+def request_budget(on_timeout):
+    def decorate(function):
+        @wraps(function)
+        async def bounded(*args, **kwargs):
+            from common import err_response
+            request = kwargs.get('request')
+            limit = request_seconds()
+            header = getattr(request,'headers',{}).get('x-brain-timeout')
+            if header is not None:
+                try:
+                    supplied = float(header)
+                    if not math.isfinite(supplied) or supplied <= 0:
+                        raise ValueError()
+                    limit = min(limit, supplied)
+                except (TypeError, ValueError):
+                    error = RuntimeError('SERVICE_REQUEST_BUDGET_INVALID')
+                    on_timeout(error)
+                    return err_response(str(error))
+            deadline = time.monotonic() + limit
+            previous = _DEADLINE.get()
+            token = _DEADLINE.set(min(previous, deadline) if previous is not None else deadline)
+            parent = asyncio.current_task()
+            async def watch_disconnect():
+                while True:
+                    if await request.is_disconnected():
+                        parent.cancel()
+                        return
+                    await asyncio.sleep(.1)
+            watcher = asyncio.create_task(watch_disconnect()) if request is not None else None
+            budget = None
+            try:
+                budget = asyncio.timeout(remaining())
+                async with budget:
+                    return await function(*args, **kwargs)
+            except TimeoutError as cause:
+                error = RuntimeError('SERVICE_REQUEST_DEADLINE' if budget.expired() else 'SERVICE_OPERATION_TIMEOUT')
+                error.__cause__ = cause
+                on_timeout(error)
+                return err_response(str(error))
+            finally:
+                if watcher is not None:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+                _DEADLINE.reset(token)
+        # FastAPI resolves postponed annotations against a decorator's globals.
+        # Preserve concrete original annotations (including injected Request).
+        bounded.__signature__ = inspect.signature(function, eval_str=True)
+        return bounded
+    return decorate
+
+
+class BoundedSingleFlight:
+    """Bound leaders and followers, retaining a key until its worker really exits.
+
+    One disconnected waiter cannot cancel another client's result. When the
+    last waiter leaves, cancel the coroutine; uninterruptible native workers
+    keep their original capacity/snapshot lease until they actually finish.
+    """
+    def __init__(self, *, tasks=None, max_keys=64, max_waiters=256):
+        if max_keys < 1 or max_waiters < 1:
+            raise ValueError('singleflight limits must be positive')
+        self.tasks = {} if tasks is None else tasks
+        self.waiters = {}
+        self.cancel_events = {}
+        self.max_keys, self.max_waiters = max_keys, max_waiters
+        self.total_waiters = 0
+
+    def snapshot(self):
+        return dict(keys=len(self.tasks), waiters=self.total_waiters,
+                    draining_keys=sum(bool(task.cancelling()) for task in self.tasks.values()),
+                    key_limit=self.max_keys, waiter_limit=self.max_waiters)
+
+    async def run(self, key, factory):
+        # No await between checking capacity and registering ownership.
+        task = self.tasks.get(key)
+        if self.total_waiters >= self.max_waiters:
+            raise RuntimeError('SERVICE_SINGLEFLIGHT_OVERLOADED')
+        if task is None:
+            if len(self.tasks) >= self.max_keys:
+                raise RuntimeError('SERVICE_SINGLEFLIGHT_OVERLOADED')
+            cancel_event = threading.Event()
+            async def invoke():
+                # This signal belongs to the shared leader, not the first HTTP
+                # waiter. A disconnected follower cannot poison another waiter.
+                token = _CANCEL_EVENT.set(cancel_event)
+                try:
+                    return await factory()
+                finally:
+                    _CANCEL_EVENT.reset(token)
+            task = asyncio.create_task(invoke())
+            self.tasks[key] = task
+            self.cancel_events[task] = cancel_event
+
+            def cleanup(done):
+                if self.tasks.get(key) is done:
+                    self.tasks.pop(key, None)
+                self.cancel_events.pop(done, None)
+                if not done.cancelled():
+                    done.exception()
+            task.add_done_callback(cleanup)
+        elif task.cancelling():
+            # A native worker may still be unwinding. Never start a duplicate.
+            raise RuntimeError('SERVICE_SINGLEFLIGHT_DRAINING')
+        self.total_waiters += 1
+        self.waiters[task] = self.waiters.get(task, 0) + 1
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), remaining())
+        except TimeoutError as error:
+            code = 'SERVICE_OPERATION_TIMEOUT' if task.done() and not task.cancelled() else 'SERVICE_REQUEST_DEADLINE'
+            raise RuntimeError(code) from error
+        finally:
+            self.total_waiters -= 1
+            count = self.waiters[task] - 1
+            if count:
+                self.waiters[task] = count
+            else:
+                self.waiters.pop(task, None)
+                if not task.done():
+                    event = self.cancel_events.get(task)
+                    if event is not None: event.set()
+                    task.cancel()
+
+
+class UpstreamCircuit:
+    def __init__(self, threshold=3, cooldown=15.0):
+        self.threshold, self.cooldown = threshold, cooldown
+        self.failures = 0
+        self.open_until = 0.0
+        self.probing = False
+
+    def snapshot(self):
+        return dict(failures=self.failures, probing=self.probing,
+                    open_seconds=max(0.0, self.open_until-time.monotonic()))
+
+    async def run(self, factory):
+        if time.monotonic() < self.open_until or self.probing:
+            raise RuntimeError('CACHE_UPSTREAM_CIRCUIT_OPEN')
+        probe = self.failures >= self.threshold
+        if probe:
+            self.probing = True
+        try:
+            result = await factory()
+        except Exception as error:
+            reason = str(error)
+            unavailable = reason.startswith(('CACHE_UPSTREAM_CONNECT_', 'CACHE_UPSTREAM_READ_', 'CACHE_UPSTREAM_TRANSPORT_'))
+            if reason.startswith('CACHE_UPSTREAM_HTTP_ERROR status='):
+                status = int(reason.rsplit('=',1)[1])
+                unavailable = status == 429 or status >= 500
+            if unavailable:
+                self.failures += 1
+                if self.failures >= self.threshold:
+                    self.open_until = time.monotonic() + self.cooldown
+            raise
+        else:
+            self.failures = 0
+            self.open_until = 0.0
+            return result
+        finally:
+            if probe:
+                self.probing = False

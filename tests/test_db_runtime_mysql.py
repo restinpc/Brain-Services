@@ -36,7 +36,7 @@ def main():
         checks += 1
     try:
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-            cursor.execute('SELECT @@skip_networking AS offline,@@log_bin AS binlog,@@version AS version')
+            cursor.execute('SELECT @@skip_networking AS offline,@@log_bin AS binlog,@@version AS version,@@max_connections AS max_connections')
             identity = cursor.fetchone()
             if identity['offline'] != 1 or identity['binlog'] != 0:
                 raise RuntimeError('ISOLATED_MYSQL_WITH_NETWORKING_AND_BINLOG_OFF_REQUIRED')
@@ -83,6 +83,43 @@ def main():
                             check(math.isfinite(stored) and stored == value, 'rollback preserves committed DOUBLE')
                         check(pool.checkedout() == 0, 'read returns connection')
                     check(sizes == [20,5,3,10], 'original pool capacities preserved')
+                    owners={};seen=set()
+                    async def parallel_read(index):
+                        async with connection_scope(engines[0]) as conn:
+                            driver=(await conn.get_raw_connection()).driver_connection
+                            identity_key=id(driver)
+                            check(identity_key not in owners,'one driver socket has exactly one task owner')
+                            owners[identity_key]=asyncio.current_task();seen.add(identity_key)
+                            try:
+                                value = (await conn.execute(text('SELECT :id, CONNECTION_ID(), SLEEP(.05)'), {'id':index})).first()
+                                check(owners[identity_key] is asyncio.current_task(),'connection owner remains stable during query')
+                                return value[0]
+                            finally:owners.pop(identity_key)
+                    # The existing private lab intentionally has a small server
+                    # connection limit. Keep its guard and production pools intact.
+                    concurrency = min(12, max(2, identity['max_connections']-6))
+                    tasks = [asyncio.create_task(parallel_read(i)) for i in range(concurrency)]
+                    await asyncio.sleep(.02)
+                    for task in tasks[::2]:
+                        task.cancel()
+                        task.cancel()
+                    values = await asyncio.gather(*tasks, return_exceptions=True)
+                    check(all(isinstance(value,asyncio.CancelledError) if i%2==0 else value==i for i,value in enumerate(values)),
+                          'parallel cancelled reads never share packet streams')
+                    check(engines[0].sync_engine.pool.checkedout() == 0, 'all cancelled and completed reads return or invalidate leases')
+                    check(not owners and len(seen)>=2,'parallel tasks used distinct owned sockets without leaked owners')
+                    with patch.dict(os.environ, {'MYSQL_QUERY_TIMEOUT':'.02'}):
+                        try:
+                            async with connection_scope(engines[0]) as conn:
+                                await conn.execute(text('SELECT SLEEP(.2)'))
+                            raise AssertionError('stalled query exceeded its deadline')
+                        except RuntimeError as error:
+                            check(str(error)=='DB_QUERY_TIMEOUT','query timeout has an explicit phase code')
+                            checks_before_recovery = engines[0].sync_engine.pool.checkedout()
+                            check(checks_before_recovery == 0, 'query deadline completes invalidation and cleanup')
+                    async with connection_scope(engines[0]) as conn:
+                        check((await conn.execute(text('SELECT 42'))).scalar_one() == 42,
+                              'pool recovers after concurrent cancellations')
                     return sizes
                 finally:
                     for engine in engines:

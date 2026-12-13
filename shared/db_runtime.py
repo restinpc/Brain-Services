@@ -10,8 +10,94 @@ import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 import math
 import os
+import random
+import sys
+import time
+import json
+import socket
+import threading
+import weakref
 
 from sqlalchemy.exc import DBAPIError
+from request_runtime import remaining
+
+_POOL_LOOPS = weakref.WeakKeyDictionary()
+_POOL_LOOPS_LOCK = threading.Lock()
+
+
+def _scope_error(engine, code, phase):
+    error = RuntimeError(code)
+    # Exception notes are included in tracebacks without changing the stable
+    # error code/group. Never stringify a URL containing credentials.
+    url = getattr(engine, 'url', None)
+    pool = getattr(getattr(engine, 'sync_engine', None), 'pool', None)
+    context = dict(phase=phase, host=getattr(url,'host',None),
+                   port=getattr(url,'port',None), database=getattr(url,'database',None),
+                   hostname=socket.gethostname(), pid=os.getpid(),
+                   event_loop=id(asyncio.get_running_loop()))
+    for key, method in [('pool_size','size'),('checked_out','checkedout')]:
+        value = getattr(pool, method, None)
+        if callable(value):
+            try: context[key] = value()
+            except Exception: pass
+    error.add_note('DB_SCOPE_CONTEXT '+json.dumps(context,sort_keys=True))
+    return error
+
+
+def _assert_pool_loop(engine):
+    from sqlalchemy.pool import NullPool
+    pool = getattr(getattr(engine, 'sync_engine', None), 'pool', None)
+    if isinstance(pool, NullPool):
+        return
+    # dispose() replaces the public pool, so a disposed engine may be adopted
+    # by its new loop. Existing live pooled connections cannot cross loops.
+    key = pool if pool is not None else engine
+    loop = asyncio.get_running_loop()
+    with _POOL_LOOPS_LOCK:
+        try:
+            owner = _POOL_LOOPS.get(key)
+            if owner is None: _POOL_LOOPS[key] = loop
+            elif owner is not loop:
+                raise _scope_error(engine,'DB_ENGINE_EVENT_LOOP_MISMATCH','ownership')
+        except TypeError:
+            # Test doubles may not support weak references; real SA pools do.
+            pass
+
+
+async def _finish_cleanup(awaitable, driver=None, timeout=5.0):
+    """Repeated cancellation cannot abandon a checked-out connection cleanup."""
+    task = asyncio.create_task(awaitable)
+    cancelled = None
+    expired = False
+    timer = None
+    if driver is not None and type(driver).__module__.startswith('aiomysql.'):
+        def expire():
+            nonlocal expired
+            expired = True
+            # Public aiomysql close() terminates this socket synchronously;
+            # it never sends another SQL command into a pending packet stream.
+            driver.close()
+        timer = asyncio.get_running_loop().call_later(timeout, expire)
+    try:
+        while True:
+            try:
+                result = await asyncio.shield(task)
+                break
+            except asyncio.CancelledError as error:
+                if task.done():
+                    raise
+                cancelled = error
+    except BaseException as error:
+        if expired:
+            raise RuntimeError('DB_CLEANUP_TIMEOUT: transaction outcome must be read back; do not replay writes') from error
+        raise
+    finally:
+        if timer is not None: timer.cancel()
+    if expired:
+        raise RuntimeError('DB_CLEANUP_TIMEOUT: transaction outcome must be read back; do not replay writes')
+    if cancelled is not None:
+        raise cancelled
+    return result
 
 
 def positive_seconds(name: str, default: float) -> float:
@@ -56,28 +142,43 @@ async def connection_scope(engine, *, transaction: bool = False, attempts: int =
     """
     if not 1 <= attempts <= 3:
         raise ValueError("connection attempts must be between 1 and 3")
-    timeout = positive_seconds("MYSQL_ACQUIRE_TIMEOUT", 15.0)
-    async with AsyncExitStack() as stack:
+    _assert_pool_loop(engine)
+    cleanup_timeout = min(5.0, positive_seconds('MYSQL_CLEANUP_TIMEOUT', 5.0))
+    deadline = time.monotonic() + remaining(positive_seconds("MYSQL_ACQUIRE_TIMEOUT", 15.0))
+    stack = AsyncExitStack()
+    driver = None
+    try:
         for attempt in range(attempts):
             try:
+                if time.monotonic() >= deadline:
+                    raise _scope_error(engine,'DB_CONNECT_ACQUIRE_TIMEOUT','checkout_or_handshake')
                 manager = engine.begin() if transaction else engine.connect()
                 conn = await asyncio.wait_for(
-                    stack.enter_async_context(manager), timeout=timeout
+                    stack.enter_async_context(manager), timeout=max(.001, deadline-time.monotonic())
                 )
                 break
             except asyncio.TimeoutError as exc:
-                raise RuntimeError("DB_CONNECT_ACQUIRE_TIMEOUT") from exc
+                raise _scope_error(engine,'DB_CONNECT_ACQUIRE_TIMEOUT','checkout_or_handshake') from exc
             except Exception as exc:
                 if attempt == attempts - 1 or not is_connection_error(exc):
                     raise
-                await asyncio.sleep(0.10 * (2 ** attempt))
+                if time.monotonic() >= deadline:
+                    raise _scope_error(engine,'DB_CONNECT_ACQUIRE_TIMEOUT','checkout_or_handshake') from exc
+                await asyncio.sleep(min(deadline-time.monotonic(), random.uniform(.08,.12) * 2 ** attempt))
+        if hasattr(conn,'get_raw_connection'):
+            driver = (await conn.get_raw_connection()).driver_connection
         try:
-            yield conn
+            async with asyncio.timeout(remaining(positive_seconds('MYSQL_QUERY_TIMEOUT', 30.0))):
+                yield conn
         except BaseException as exc:
-            if is_connection_error(exc):
+            if is_connection_error(exc) or isinstance(exc, (asyncio.CancelledError, TimeoutError)):
                 try:
-                    await conn.invalidate()
+                    await _finish_cleanup(conn.invalidate(), driver, cleanup_timeout)
                 except Exception:
                     # Preserve the original query error, not a cleanup error.
                     pass
+            if isinstance(exc, TimeoutError):
+                raise _scope_error(engine,'DB_QUERY_TIMEOUT','query') from exc
             raise
+    finally:
+        await _finish_cleanup(stack.__aexit__(*sys.exc_info()), driver, cleanup_timeout)

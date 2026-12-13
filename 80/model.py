@@ -1276,8 +1276,11 @@ def _aggregate_analogs_by_var(
     stop_index: int | None = None,
     initial_stats: dict | None = None,
     prepared: tuple[list[datetime | None], np.ndarray] | None = None,
+    rate_index: tuple | None = None,
 ) -> dict[int, tuple[float, float, int, float, float, float]]:
     """Aggregate historical outcomes once while maintaining all var subsets."""
+    from request_runtime import check_deadline
+    check_deadline()
     end = bisect.bisect_left(analog_dates, target_date)
     if stop_index is not None:
         end = min(end, stop_index)
@@ -1296,8 +1299,10 @@ def _aggregate_analogs_by_var(
 
     unit = timedelta(days=1) if is_daily else timedelta(hours=1)
     prepared_frames, prepared_masks = prepared if prepared is not None else (None, None)
-    date_to_idx = _rate_timestamp_first_index(dates_ns)
+    date_to_idx = _rate_timestamp_first_index(dates_ns) if rate_index is None else rate_index[0]
     for j in range(start_index, end):
+        if j % 256 == 0:
+            check_deadline()
         analog_dt = analog_dates[j]
         if analog_dt == current_event_time:
             continue
@@ -1373,6 +1378,8 @@ def _compute_all_slots_for_date(
     dataset_index: dict,
     _batch_prefixes: dict | None = None,
 ) -> dict[tuple[int, int], dict[str, float]]:
+    from request_runtime import check_deadline
+    check_deadline()
     outputs = {(t, v): {} for t in TYPES_RANGE for v in VAR_RANGE}
     if target_date < _nlp_cfg()["train_cutoff"]:
         return outputs
@@ -1387,6 +1394,10 @@ def _compute_all_slots_for_date(
     np_rates = di.get("np_rates")
     if not by_key or not key_dates or not ctx_reverse or not np_rates:
         return outputs
+    # One immutable lookup per prediction, rather than one locked global LRU
+    # access per current-row/shift aggregate. The exact first-duplicate mapping
+    # and fallback for foreign rate arrays remain unchanged.
+    rate_index = (_rate_timestamp_first_index(np_rates.get('dates_ns')),)
 
     is_daily = bool(di.get("is_daily"))
     unit_seconds = 86400 if is_daily else 3600
@@ -1455,6 +1466,7 @@ def _compute_all_slots_for_date(
                 is_daily=is_daily, np_rates=np_rates, ext_name=ext_name,
                 stop_index=prefix_end, prepared=prepared,
                 start_index=start_index, initial_stats=initial_stats,
+                rate_index=rate_index,
             )
             if batch_key is not None:
                 _batch_prefixes[batch_key] = (prefix_end, prefix)
@@ -1464,6 +1476,7 @@ def _compute_all_slots_for_date(
             analog_rows, analog_dates, target_date, event_dt, shift,
             is_daily=is_daily, np_rates=np_rates, ext_name=ext_name,
             start_index=prefix_end, initial_stats=prefix, prepared=prepared,
+            rate_index=rate_index,
         )
 
         for var in VAR_RANGE:

@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy import text
 from sqlalchemy.exc import InternalError, OperationalError
 from db_runtime import connection_scope, is_connection_error
+from request_runtime import BoundedSingleFlight, invoke_callback
 
 log = logging.getLogger(__name__)
 
@@ -35,11 +36,16 @@ _ENGINE_DB_SEMS = weakref.WeakKeyDictionary()
 # Per-process single-flight for identical /values cache misses.
 # Only coordinates execution; it does not transform/re-serialize the leader result.
 _MISS_FLIGHTS: dict[tuple, asyncio.Task] = {}
+_BOUNDED_MISS_FLIGHTS = BoundedSingleFlight(tasks=_MISS_FLIGHTS)
 _MISS_FLIGHTS_GUARD: asyncio.Lock | None = None
 # Empty is a negative cache entry, never perpetual proof of no inputs.
 _EMPTY_CHECKED = OrderedDict()
 _EMPTY_RECHECK_SECONDS = 60.0
 _EMPTY_CHECKED_MAX = 4096
+
+
+def singleflight_status():
+    return _BOUNDED_MISS_FLIGHTS.snapshot()
 
 
 def _get_miss_flights_guard() -> asyncio.Lock:
@@ -55,21 +61,7 @@ async def _run_singleflight(key: tuple, factory):
     The returned top-level response is shallow-copied per waiter because brain_framework appends
     a ``details`` field to the response after cached_values() returns.
     """
-    async with _get_miss_flights_guard():
-        task = _MISS_FLIGHTS.get(key)
-        if task is None:
-            task = asyncio.create_task(factory())
-            _MISS_FLIGHTS[key] = task
-
-            def _cleanup(done_task, *, _key=key):
-                if _MISS_FLIGHTS.get(_key) is done_task:
-                    _MISS_FLIGHTS.pop(_key, None)
-                if not done_task.cancelled():
-                    done_task.exception()
-
-            task.add_done_callback(_cleanup)
-
-    response = await asyncio.shield(task)
+    response = await _BOUNDED_MISS_FLIGHTS.run(key, factory)
     return dict(response)
 
 # Имя таблицы кеша по умолчанию (используется старым кодом без table_name)
@@ -450,11 +442,7 @@ async def cached_values(
                 return err_response(msg)
 
             try:
-                upstream_call = miss_fn()
-                if asyncio.iscoroutine(upstream_call):
-                    result = await upstream_call
-                else:
-                    result = await asyncio.to_thread(lambda: upstream_call)
+                result = await invoke_callback(miss_fn)
             except Exception as exc:
                 msg = (
                     f"Upstream cache fallback failed: {exc} | pair={pair} day={day} "
@@ -475,12 +463,7 @@ async def cached_values(
         # 3. MISS на compute-worker — вычисляем локально и сохраняем в SUPER_* кеш.
         log.debug(f"MISS pair={pair} day={day} date={date} params={extra_params}")
 
-        callable_result = compute_fn()
-
-        if asyncio.iscoroutine(callable_result):
-            result = await callable_result
-        else:
-            result = await asyncio.to_thread(lambda: callable_result)
+        result = await invoke_callback(compute_fn)
 
         if result is None:
             msg = f"Computation returned None | date={date!r} pair={pair} day={day} params={extra_params}"

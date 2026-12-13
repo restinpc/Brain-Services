@@ -32,18 +32,19 @@ class RuntimeConfigTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.resolve(config), 2700)
             self.assertEqual(self.resolve({}, SimpleNamespace(CACHE_UPSTREAM_TIMEOUT=123)), 123)
 
-    async def test_proxy_uses_state_budget_without_changing_connect_timeout(self):
+    async def test_legacy_2700_budget_is_capped_without_changing_connect_timeout(self):
         state, scope, get, _ = proxy_scope({'status': 'ok', 'payLoad': {}})
         state.CACHE_UPSTREAM_TIMEOUT = 2700
         await scope['_proxy_values_to_brain1'](state, **ARGS)
-        self.assertEqual(get.call_args.kwargs['timeout'], (5.0, 2700.0))
+        self.assertEqual(get.call_args.kwargs['timeout'], (5.0, 60.0))
 
     def test_admission_helpers_use_the_same_resolved_budget(self):
+        from request_runtime import remaining
         for name in ('_run_model_offloop', '_model_read_slot'):
             function = next(n for n in ast.walk(TREE) if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
             deadline = next(n for n in function.body if isinstance(n, ast.Assign)
                             and any(isinstance(t, ast.Name) and t.id == 'deadline' for t in n.targets))
-            scope = dict(_time=SimpleNamespace(monotonic=lambda: 10), os=os,
+            scope = dict(_time=SimpleNamespace(monotonic=lambda: 10), os=os, remaining=remaining,
                          s=SimpleNamespace(CACHE_UPSTREAM_TIMEOUT=2700))
             exec(compile(ast.Module(body=[deadline], type_ignores=[]), 'actual-deadline', 'exec'), scope)
-            self.assertEqual(scope['deadline'], 2710)
+            self.assertEqual(scope['deadline'], 70)
