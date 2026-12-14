@@ -62,6 +62,7 @@ def main():
                         raise AssertionError('stalled greeting was admitted')
                 except RuntimeError as error:
                     check(str(error)=='DB_CONNECT_ACQUIRE_TIMEOUT','stalled authentication has bounded acquire error')
+                    check(json.loads(error.__notes__[0].split(' ',1)[1])['phase']=='server_greeting','silent server is greeting wait, not pool exhaustion/authentication')
             await asyncio.wait_for(disconnected.wait(), 1)
             check(db.sync_engine.pool.checkedout()==0,'stalled authentication leaves no checkout')
         finally:
@@ -70,7 +71,7 @@ def main():
     async def packet_faults(bad_connections, stall_command=None):
         attempts = 0
         handlers = set()
-        stall_enabled=False
+        stall_enabled=stall_command in ('SET_NAMES','AUTHENTICATION')
         drop_commit_ack=False
         updates=0
         cleanup_blocked=asyncio.Event()
@@ -84,7 +85,7 @@ def main():
             attempts += 1
             handlers.add(asyncio.current_task()); peer=None; tasks=[]
             try:
-                if attempts <= bad_connections:
+                if attempts <= bad_connections or (stall_enabled and stall_command=='AUTHENTICATION'):
                     # Forward a genuine isolated-server greeting and client
                     # login. Corrupt only its authentication reply, reproducing
                     # the incident's exact got 1 / expected 2 phase, before SQL.
@@ -97,6 +98,8 @@ def main():
                     head,payload=await packet(reader)
                     peer.write(head+payload);await peer.drain()
                     head,payload=await packet(remote)
+                    if stall_command=='AUTHENTICATION':
+                        cleanup_blocked.set();await reader.read();return
                     writer.write(head[:3]+b'\x01'+payload);await writer.drain();return
                 remote, peer = await asyncio.open_unix_connection(socket)
                 async def client_packets():
@@ -107,6 +110,8 @@ def main():
                             payload=await reader.readexactly(int.from_bytes(header[:3],'little'))
                         except asyncio.IncompleteReadError:return
                         if payload.startswith(b'\x03UPDATE '):updates+=1
+                        if stall_enabled and payload.startswith(b'\x03SET NAMES ') and stall_command=='SET_NAMES':
+                            cleanup_blocked.set();await reader.read();return
                         if stall_enabled and payload==b'\x03ROLLBACK' and stall_command=='ROLLBACK':
                             cleanup_blocked.set()
                             await reader.read()  # Wait for the client's bounded force-close.
@@ -134,7 +139,21 @@ def main():
         server = await asyncio.start_server(handler,'127.0.0.1',0)
         db=engine(URL.create('mysql+aiomysql',username='root',host='127.0.0.1',port=server.sockets[0].getsockname()[1]))
         try:
-            if stall_command:
+            if stall_command in ('SET_NAMES','AUTHENTICATION'):
+                with patch.dict(os.environ, {'MYSQL_ACQUIRE_TIMEOUT':'.05'}):
+                    try:
+                        async with connection_scope(db,attempts=1):
+                            raise AssertionError('stalled initialization was admitted')
+                    except RuntimeError as error:
+                        expected='session_init' if stall_command=='SET_NAMES' else 'authentication'
+                        check(str(error)=='DB_CONNECT_ACQUIRE_TIMEOUT' and cleanup_blocked.is_set(),'controlled '+expected+' deadline reproduced')
+                        check(json.loads(error.__notes__[0].split(' ',1)[1])['phase']==expected,'phase distinguishes '+expected+' from checkout/TCP/SQL')
+                check(db.sync_engine.pool.checkedout()==0,'cancelled initialization leaves no checkout')
+                stall_enabled=False
+                async with connection_scope(db) as connection:
+                    check((await connection.execute(text('SELECT 42'))).scalar_one()==42,'pool recovers after '+expected+' timeout')
+                check(attempts==2,'failed initialization is not replayed within one attempt')
+            elif stall_command:
                 with patch.dict(os.environ, {'MYSQL_CLEANUP_TIMEOUT':'.05'}):
                     started=asyncio.get_running_loop().time()
                     try:
@@ -190,13 +209,32 @@ def main():
                         raise AssertionError('stalled pre-ping was admitted')
                 except RuntimeError as error:
                     check(str(error)=='DB_CONNECT_ACQUIRE_TIMEOUT' and entered.is_set(),'existing socket pre-ping deadline reproduced')
+                    check(json.loads(error.__notes__[0].split(' ',1)[1])['phase']=='pre_ping','pre-ping is not new TCP or checkout saturation')
             check(db.sync_engine.pool.checkedout()==0 and driver.closed,'cancelled pre-ping discards affected socket')
             async with connection_scope(db) as connection:
                 check((await connection.execute(text('SELECT 42'))).scalar_one()==42,'pool recovers after pre-ping cancellation')
         finally:await db.dispose()
 
+    async def stalled_pool_checkout():
+        db=engine(URL.create('mysql+aiomysql',username='root',query={'unix_socket':socket}))
+        try:
+            async with connection_scope(db):
+                with patch.dict(os.environ,{'MYSQL_ACQUIRE_TIMEOUT':'.05'}):
+                    try:
+                        async with connection_scope(db,attempts=1):
+                            raise AssertionError('occupied single-connection pool admitted another lease')
+                    except RuntimeError as error:
+                        check(str(error)=='DB_CONNECT_ACQUIRE_TIMEOUT','pool wait respects acquisition policy')
+                        check(json.loads(error.__notes__[0].split(' ',1)[1])['phase']=='pool_checkout','occupied pool classified separately from wire initialization')
+                check(db.sync_engine.pool.checkedout()==1,'original owner retains its sole connection')
+            check(db.sync_engine.pool.checkedout()==0,'owner completion releases pool after rejected waiter')
+        finally:await db.dispose()
+
     async def run():
         await stalled_handshake()
+        await stalled_pool_checkout()
+        await packet_faults(0,'AUTHENTICATION')
+        await packet_faults(0,'SET_NAMES')
         await packet_faults(2)
         await packet_faults(99)
         await packet_faults(0,'ROLLBACK')

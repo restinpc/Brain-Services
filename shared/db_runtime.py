@@ -64,6 +64,36 @@ def _scope_error(engine, code, phase):
     return error
 
 
+def _acquisition_phase(error):
+    """Best known phase from the cancelled driver's traceback, never its locals.
+
+    AsyncEngine checkout includes pre-ping, TCP, greeting, authentication and
+    dialect initialization. Missing/changed driver frames remain explicitly
+    unknown; an acquire timeout is not evidence that the pool was exhausted.
+    """
+    phase = 'checkout_or_handshake'
+    seen = set()
+    while error is not None and id(error) not in seen and len(seen) < 16:
+        seen.add(id(error))
+        trace = error.__traceback__
+        while trace is not None:
+            module = trace.tb_frame.f_globals.get('__name__', '')
+            name = trace.tb_frame.f_code.co_name
+            if module.startswith('sqlalchemy.'):
+                if name == '_do_get': phase = 'pool_checkout'
+                elif name in ('do_ping', '_do_ping_w_event'): phase = 'pre_ping'
+                elif name == 'on_connect': phase = 'session_init'
+            elif module.startswith('aiomysql.'):
+                if name == '_get_server_information': phase = 'server_greeting'
+                elif name == '_request_authentication': phase = 'authentication'
+                elif name == 'ping': phase = 'pre_ping'
+            elif module.startswith('asyncio.') and name in ('open_connection', 'create_connection', '_connect_sock'):
+                phase = 'tcp_connect'
+            trace = trace.tb_next
+        error = error.__cause__ if error.__cause__ is not None else error.__context__
+    return phase
+
+
 def _assert_pool_loop(engine):
     from sqlalchemy.pool import NullPool
     pool = getattr(getattr(engine, 'sync_engine', None), 'pool', None)
@@ -181,7 +211,7 @@ async def connection_scope(engine, *, transaction: bool = False, attempts: int =
                 )
                 break
             except asyncio.TimeoutError as exc:
-                raise _scope_error(engine,'DB_CONNECT_ACQUIRE_TIMEOUT','checkout_or_handshake') from exc
+                raise _scope_error(engine,'DB_CONNECT_ACQUIRE_TIMEOUT',_acquisition_phase(exc)) from exc
             except Exception as exc:
                 if attempt == attempts - 1 or not is_connection_error(exc):
                     raise
