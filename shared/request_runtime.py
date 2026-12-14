@@ -7,6 +7,7 @@ import math
 import os
 import time
 import threading
+from contextlib import contextmanager
 
 _DEADLINE = ContextVar('brain_request_deadline', default=None)
 _CANCEL_EVENT = ContextVar('brain_request_cancel', default=None)
@@ -19,13 +20,19 @@ def request_seconds():
     return value
 
 
-def remaining(default=60.0):
+def remaining(default=None):
+    """Apply an explicit operation limit and, only inside a request, its deadline.
+
+    Background work without a request has no implicit /values time limit.
+    asyncio's timeout/wait_for accept None for that case.
+    """
     check_deadline()
     deadline = _DEADLINE.get()
-    value = min(float(default), request_seconds())
+    value = None if default is None else float(default)
     if deadline is not None:
-        value = min(value, deadline - time.monotonic())
-    if value <= 0:
+        left = deadline - time.monotonic()
+        value = left if value is None else min(value, left)
+    if value is not None and value <= 0:
         raise RuntimeError('SERVICE_REQUEST_DEADLINE')
     return value
 
@@ -44,6 +51,58 @@ def cancel_worker():
     event = _CANCEL_EVENT.get()
     if event is not None:
         event.set()
+
+
+class SharedWorkerBudget:
+    """Subscriber ownership for an existing synchronous shared calculation.
+
+    This creates no worker or queue. A cancelled caller cannot poison another
+    caller of the same Future; once all subscribers leave, the work drains.
+    """
+    def __init__(self):
+        self.deadline = time.monotonic() + request_seconds() if _DEADLINE.get() is not None else None
+        self.lock = threading.Lock()
+        self.subscribers = {}
+        self.draining = False
+
+    def _active(self):
+        now = time.monotonic()
+        return any((deadline is None or now < deadline)
+                   and (event is None or not event.is_set())
+                   for deadline, event in self.subscribers.values())
+
+    def join(self):
+        subscriber = object()
+        with self.lock:
+            if self.subscribers and not self._active():
+                self.draining = True
+            if self.draining:
+                raise RuntimeError('SERVICE_SHARED_WORK_DRAINING')
+            self.subscribers[subscriber] = (_DEADLINE.get(), _CANCEL_EVENT.get())
+        return subscriber
+
+    def leave(self, subscriber):
+        with self.lock:
+            self.subscribers.pop(subscriber, None)
+            if not self._active():
+                self.draining = True
+
+    def is_set(self):
+        with self.lock:
+            if not self._active():
+                self.draining = True
+            return self.draining
+
+    @contextmanager
+    def activate(self):
+        deadline_token = _DEADLINE.set(self.deadline)
+        cancel_token = _CANCEL_EVENT.set(self)
+        try:
+            check_deadline()
+            yield
+        finally:
+            _CANCEL_EVENT.reset(cancel_token)
+            _DEADLINE.reset(deadline_token)
 
 
 async def run_worker(executor, function, *args, **kwargs):
@@ -105,6 +164,8 @@ def request_budget(on_timeout):
             deadline = time.monotonic() + limit
             previous = _DEADLINE.get()
             token = _DEADLINE.set(min(previous, deadline) if previous is not None else deadline)
+            cancel_event = threading.Event()
+            cancel_token = _CANCEL_EVENT.set(cancel_event)
             parent = asyncio.current_task()
             async def watch_disconnect():
                 while True:
@@ -124,10 +185,12 @@ def request_budget(on_timeout):
                 on_timeout(error)
                 return err_response(str(error))
             finally:
+                cancel_event.set()
                 if watcher is not None:
                     watcher.cancel()
                     await asyncio.gather(watcher, return_exceptions=True)
                 _DEADLINE.reset(token)
+                _CANCEL_EVENT.reset(cancel_token)
         # FastAPI resolves postponed annotations against a decorator's globals.
         # Preserve concrete original annotations (including injected Request).
         bounded.__signature__ = inspect.signature(function, eval_str=True)
@@ -165,13 +228,20 @@ class BoundedSingleFlight:
             if len(self.tasks) >= self.max_keys:
                 raise RuntimeError('SERVICE_SINGLEFLIGHT_OVERLOADED')
             cancel_event = threading.Event()
+            # A shared calculation owns its budget. The first waiter's shorter
+            # HTTP deadline belongs only to that waiter, not later subscribers.
+            # Background flights retain their explicit operation policies.
+            work_deadline = time.monotonic() + request_seconds() if _DEADLINE.get() is not None else None
             async def invoke():
                 # This signal belongs to the shared leader, not the first HTTP
                 # waiter. A disconnected follower cannot poison another waiter.
                 token = _CANCEL_EVENT.set(cancel_event)
+                deadline_token = _DEADLINE.set(work_deadline)
                 try:
-                    return await factory()
+                    async with asyncio.timeout(remaining()):
+                        return await factory()
                 finally:
+                    _DEADLINE.reset(deadline_token)
                     _CANCEL_EVENT.reset(token)
             task = asyncio.create_task(invoke())
             self.tasks[key] = task

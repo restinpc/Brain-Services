@@ -61,7 +61,10 @@ class ProxyIncidentTests(unittest.IsolatedAsyncioTestCase):
         expected={'status':'ok','payLoad':{'factor':0.5},'details':'canonical'}
         busy=self.response({'status':'error','error':'SERVICE_BUSY model=102 active=1 waiting=1 limit=1 queue=1'})
         state,scope,get=self.make_scope([busy,busy,self.response(expected)])
-        result=await scope['_proxy_values_to_brain1'](state, **ARGS, include_response=True)
+        import request_runtime
+        token=request_runtime._DEADLINE.set(time.monotonic()+60)
+        try:result=await scope['_proxy_values_to_brain1'](state, **ARGS, include_response=True)
+        finally:request_runtime._DEADLINE.reset(token)
         self.assertEqual(result,expected)
         self.assertEqual(get.call_count,3)
         self.assertLess(get.call_args_list[2].kwargs['timeout'][1],60)

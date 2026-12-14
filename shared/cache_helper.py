@@ -23,7 +23,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy import text
 from sqlalchemy.exc import InternalError, OperationalError
-from db_runtime import connection_scope, is_connection_error
+from db_runtime import execute_query, connection_scope, is_connection_error
 from request_runtime import BoundedSingleFlight, invoke_callback
 
 log = logging.getLogger(__name__)
@@ -212,7 +212,7 @@ async def ensure_cache_table(
     brain_framework передаёт s.cache_table = "vlad_values_cache_svc{PORT}".
     """
     async with connection_scope(engine_vlad) as conn:
-        result = await conn.execute(text("""
+        result = await execute_query(conn, text("""
             SELECT COUNT(*) FROM information_schema.tables
             WHERE table_schema = DATABASE() AND table_name = :tbl
         """), {"tbl": table_name})
@@ -220,7 +220,7 @@ async def ensure_cache_table(
 
     if not exists:
         async with connection_scope(engine_vlad, transaction=True) as conn:
-            await conn.execute(text(_ddl_for_table(table_name)))
+            await execute_query(conn, text(_ddl_for_table(table_name)), timeout=120.0)
         log.info(f" {table_name} создана")
     else:
         log.debug(f"{table_name} уже существует")
@@ -228,7 +228,7 @@ async def ensure_cache_table(
 
 async def load_service_url(engine_super: AsyncEngine, service_id: int) -> str:
     async with connection_scope(engine_super) as conn:
-        row = (await conn.execute(
+        row = (await execute_query(conn,
             text("SELECT url FROM brain_service WHERE id = :sid"),
             {"sid": service_id},
         )).fetchone()
@@ -266,7 +266,7 @@ async def _cache_get(
 
     async def _attempt() -> dict | None:
         async with connection_scope(engine_vlad) as conn:
-            row = (await conn.execute(query, params)).fetchone()
+            row = (await execute_query(conn, query, params)).fetchone()
             if not row or not row[0]:
                 return None
             # Both legacy JSON and zlib+base64 remain supported.
@@ -304,7 +304,7 @@ async def _cache_set(
     """
     INSERT IGNORE в кеш.
 
-    При InternalError — инвалидируем соединение + retry.
+    При transport/COMMIT ошибке запись не повторяется: исход может быть неизвестен.
     При OperationalError 1205/1213 (Lock wait timeout / Deadlock) —
       короткий jitter-sleep + retry.
     """
@@ -331,7 +331,7 @@ async def _cache_set(
 
     async def _attempt() -> None:
         async with connection_scope(engine_vlad, transaction=True) as conn:
-            await conn.execute(insert_sql, row_params)
+            await execute_query(conn, insert_sql, row_params)
 
     sem = await get_db_sem(engine_vlad)
     for attempt in range(1, 4):
@@ -340,14 +340,11 @@ async def _cache_set(
                 await _attempt()
             return
         except InternalError as e:
-            if not is_connection_error(e):
-                raise
-            if attempt < 3:
-                log.warning(f"cache_set InternalError attempt {attempt}, retry: {e}")
-                await asyncio.sleep(0.05 * attempt)
-            else:
-                log.warning("cache_set retry exhausted: %s", type(e).__name__)
-                raise
+            # connection_scope retries only before application SQL. At this
+            # boundary a transport error can be a lost COMMIT acknowledgement;
+            # do not replay even an idempotent cache write with unknown outcome.
+            log.warning("cache_set outcome requires readback: %s", type(e).__name__)
+            raise
         except OperationalError as e:
             orig_args = getattr(e.orig, "args", (None,))
             err_code  = orig_args[0] if orig_args else None

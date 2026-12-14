@@ -30,6 +30,12 @@ class Counted(list):
         type(self).visits += 1
         return super().__getitem__(key)
 
+    def __iter__(self):
+        # Native preparation visits rows by iteration rather than __getitem__.
+        for value in super().__iter__():
+            type(self).visits += 1
+            yield value
+
 
 def fixture(daily=False, aware=False):
     base = datetime(2025, 1, 1, tzinfo=timezone.utc if aware else None)
@@ -65,8 +71,8 @@ class Model80BatchPrefixTest(unittest.TestCase):
         Counted.visits=0; start=time.perf_counter()
         expected=[ns['_compute_all_slots_for_date'](source,dt,index) for dt in dates]
         old_visits=Counted.visits;old_seconds=time.perf_counter()-start
-        Counted.visits=0;start=time.perf_counter();prefixes={}
-        actual=[ns['_compute_all_slots_for_date'](source,dt,index,prefixes) for dt in dates]
+        Counted.visits=0;start=time.perf_counter();prefixes={};native_cache={}
+        actual=[ns['_compute_all_slots_for_date'](source,dt,index,prefixes,native_cache) for dt in dates]
         new_seconds=time.perf_counter()-start;new_visits=Counted.visits
         self.assertEqual(pickle.dumps(actual,protocol=5),pickle.dumps(expected,protocol=5))
         self.assertTrue(any(sum(map(len,cube.values())) for cube in actual),'Vacuous outputs')

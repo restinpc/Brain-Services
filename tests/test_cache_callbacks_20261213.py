@@ -1,13 +1,23 @@
 import asyncio
+from datetime import datetime
 import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
 import cache_helper as ch
-from test_incident_20261211_services import FakeEngine
+from test_incident_20261211_services import FakeEngine, packet_error
 
 
 class CacheCallbackSafety(unittest.IsolatedAsyncioTestCase):
+    async def test_packet_failure_during_cache_commit_never_replays_write(self):
+        engine = FakeEngine(commit_error=packet_error())
+        with self.assertRaises(type(engine.commit_error)):
+            await ch._cache_set(engine, 'fixture-commit', 4, 0,
+                                datetime(2026, 9, 2, 23), {}, 'h', {'x': 1.1583e39})
+        self.assertEqual(engine.entries, 1)
+        self.assertEqual(len(engine.queries), 1)
+        self.assertEqual(engine.active, 0)
+
     async def test_sync_compute_runs_offloop_before_it_produces_a_result(self):
         owner = threading.get_ident()
         entered, release = threading.Event(), threading.Event()

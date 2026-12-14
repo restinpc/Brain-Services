@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from sqlalchemy.engine import URL
 from test_incident_20261211_services import FakeEngine
-from db_runtime import connection_scope
+from db_runtime import connection_scope, execute_query
 
 
 class LoopOwnership(unittest.TestCase):
@@ -30,11 +30,37 @@ class LoopOwnership(unittest.TestCase):
 class CancellationSafety(unittest.IsolatedAsyncioTestCase):
     async def test_query_timeout_has_phase_code_and_returns_connection(self):
         engine=FakeEngine()
+        async def slow(*args,**kwargs):await asyncio.Event().wait()
+        engine.execute=slow
         with patch.dict(os.environ, {'MYSQL_QUERY_TIMEOUT':'.01'}):
             with self.assertRaisesRegex(RuntimeError,'^DB_QUERY_TIMEOUT$'):
-                async with connection_scope(engine): await asyncio.Event().wait()
+                async with connection_scope(engine) as conn: await execute_query(conn,'SELECT fixture')
         self.assertEqual(engine.active,0)
         engine.invalidate.assert_awaited_once()
+
+    async def test_long_background_body_is_not_a_query_timeout(self):
+        engine=FakeEngine()
+        with patch.dict(os.environ, {'MYSQL_QUERY_TIMEOUT':'.01','VALUES_REQUEST_TIMEOUT':'.01'}):
+            async with connection_scope(engine) as conn:
+                await asyncio.sleep(.04)
+                await execute_query(conn,'SELECT fixture')
+                await execute_query(conn,'SELECT fixture')
+        self.assertEqual(engine.active,0)
+        engine.invalidate.assert_not_awaited()
+
+    async def test_explicit_short_transaction_policy(self):
+        engine=FakeEngine()
+        with self.assertRaisesRegex(RuntimeError,'DB_TRANSACTION_TIMEOUT'):
+            async with connection_scope(engine,transaction=True,transaction_timeout=.01):
+                await asyncio.sleep(.1)
+        self.assertEqual(engine.active,0)
+
+    async def test_nested_operation_timeout_is_not_a_transaction_deadline(self):
+        engine=FakeEngine()
+        with self.assertRaisesRegex(TimeoutError,'nested operation'):
+            async with connection_scope(engine,transaction=True):
+                raise TimeoutError('nested operation')
+        self.assertEqual(engine.active,0)
 
     async def test_repeated_cancel_cannot_abandon_connection_exit(self):
         entered, exiting, release=asyncio.Event(),asyncio.Event(),asyncio.Event()

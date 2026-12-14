@@ -62,7 +62,7 @@ from typing import Awaitable, Callable, Literal
 import numpy as np
 from sqlalchemy import text
 from common import auto_model_compute_limit
-from db_runtime import connection_scope, is_connection_error, positive_seconds
+from db_runtime import execute_query, connection_scope, is_connection_error, positive_seconds
 
 
 def _validate_universe(universe, precision):
@@ -1322,7 +1322,7 @@ class ReverseStore:
             return
         async def _do():
             async with connection_scope(self.engine, transaction=True, attempts=1) as conn:
-                await conn.execute(text(f"""
+                await execute_query(conn, text(f"""
                 CREATE TABLE IF NOT EXISTS `{self.universe_table}` (
                     `id`                BIGINT       NOT NULL AUTO_INCREMENT,
                     `pair`              INT          NOT NULL,
@@ -1349,9 +1349,9 @@ class ReverseStore:
                         (`pair`, `day_flag`, `control_date`),
                     KEY `idx_params_hash` (`params_hash`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            """))
+            """), timeout=positive_seconds("MYSQL_DDL_TIMEOUT", 120.0))
 
-                await conn.execute(text(f"""
+                await execute_query(conn, text(f"""
                     CREATE TABLE IF NOT EXISTS `{self.jobs_table}` (
                         `id`                  BIGINT       NOT NULL AUTO_INCREMENT,
                         `pair`                INT          NOT NULL,
@@ -1383,7 +1383,7 @@ class ReverseStore:
                         KEY `idx_pair_day_date`
                             (`pair`, `day_flag`, `control_date`)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-                """))
+                """), timeout=positive_seconds("MYSQL_DDL_TIMEOUT", 120.0))
 
         async with self._tables_lock:
             if not self._tables_ready:
@@ -1411,7 +1411,7 @@ class ReverseStore:
             # The query releases its connection before any training begins.
             async def _query():
                 async with connection_scope(self._read_engine, attempts=1) as conn:
-                    res = await conn.execute(text(f"""
+                    res = await execute_query(conn, text(f"""
                         SELECT universe_json, precision_val
                         FROM `{self.universe_table}`
                         WHERE pair = :pair
@@ -1479,7 +1479,7 @@ class ReverseStore:
         payload = "z:" + _b64_rl.b64encode(_zlib_rl.compress(_raw, 6)).decode()
 
         async with connection_scope(self.engine, transaction=True) as conn:
-            await conn.execute(text(f"""
+            await execute_query(conn, text(f"""
                 INSERT INTO `{self.universe_table}` (
                     pair, day_flag, control_date, params_hash,
                     universe_json, precision_val, iterations, extremum_count,
@@ -1546,7 +1546,7 @@ class ReverseStore:
         """
         await self.ensure_tables()
         async with connection_scope(self.engine, transaction=True) as conn:
-            res = await conn.execute(text(f"""
+            res = await execute_query(conn, text(f"""
                 INSERT IGNORE INTO `{self.jobs_table}` (
                     pair, day_flag, control_date, params_hash,
                     state, triggered_by,
@@ -1577,7 +1577,7 @@ class ReverseStore:
                 return True
 
             # Если job уже есть, но он не running, можно перезаписать как running.
-            upd = await conn.execute(text(f"""
+            upd = await execute_query(conn, text(f"""
                 UPDATE `{self.jobs_table}`
                 SET state = 'running',
                     triggered_by = :triggered_by,
@@ -1633,7 +1633,7 @@ class ReverseStore:
         target_precision: float = 0.95,
     ) -> None:
         async with connection_scope(self.engine, transaction=True) as conn:
-            await conn.execute(text(f"""
+            await execute_query(conn, text(f"""
                 UPDATE `{self.jobs_table}`
                 SET state = :state,
                     error_msg = :error_msg,

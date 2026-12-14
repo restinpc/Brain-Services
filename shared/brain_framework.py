@@ -1340,7 +1340,7 @@ class _RuntimeCoordinator:
         acquired = False
         try:
             try:
-                await asyncio.wait_for(self.proxy_sem.acquire(), remaining())
+                await asyncio.wait_for(self.proxy_sem.acquire(), remaining(float(os.getenv('CACHE_UPSTREAM_TIMEOUT','480'))))
             except TimeoutError as error:
                 raise RuntimeError('CACHE_UPSTREAM_ADMISSION_TIMEOUT') from error
             acquired = True
@@ -1348,7 +1348,7 @@ class _RuntimeCoordinator:
             self.proxy_active += 1
             async def bounded_request():
                 try:
-                    async with asyncio.timeout(remaining()):
+                    async with asyncio.timeout(remaining(float(os.getenv('CACHE_UPSTREAM_TIMEOUT','480')))):
                         return await factory()
                 except TimeoutError as error:
                     raise RuntimeError('CACHE_UPSTREAM_REQUEST_TIMEOUT') from error
@@ -2782,7 +2782,6 @@ async def _proxy_values_to_brain1(
     # its deadline comfortably below the PHP -> service request deadline so the
     # service has time to serialize a useful JSON error instead of the caller
     # receiving "0 bytes received" at the exact same deadline.
-    read_timeout = remaining(float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv('CACHE_UPSTREAM_TIMEOUT', '60'))))
     url = f"{s.cache_upstream_url.rstrip('/')}/values"
     params = {
         "pair": pair, "day": day, "date": date,
@@ -2790,13 +2789,13 @@ async def _proxy_values_to_brain1(
         "_cache_hop": 1,
     }
 
-    deadline = _time.monotonic() + read_timeout
+    deadline = None  # initialized by the shared owner, not its first waiter
     from brain_explanations.provenance import final_requested
     if final_requested():
         params['_explain'] = 1
 
     async def _request():
-        left = min(remaining(), deadline - _time.monotonic())
+        left = remaining(deadline - _time.monotonic())
         if left <= 0:
             raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT")
         try:
@@ -2831,6 +2830,8 @@ async def _proxy_values_to_brain1(
     if coordinator is None:
         raise RuntimeError("runtime coordinator is not initialized")
     async def fetch():
+        nonlocal deadline
+        deadline = _time.monotonic() + remaining(float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "60"))))
         # Only a proven rejection before computation is retryable. Never replay
         # a timed-out admitted request whose reverse-learning commit is unknown.
         import random
@@ -2842,7 +2843,7 @@ async def _proxy_values_to_brain1(
                     raise
                 if attempt == 2:
                     raise RuntimeError('CACHE_UPSTREAM_ADMISSION_TIMEOUT') from error
-                await asyncio.sleep(min(remaining(), random.uniform(.1, .2) * 2 ** attempt))
+                await asyncio.sleep(remaining(random.uniform(.1, .2) * 2 ** attempt))
     key = ('proxy-values', pair, day, date, calc_type, calc_var, param,
            include_response, final_requested())
     return await coordinator.singleflight(key, fetch)

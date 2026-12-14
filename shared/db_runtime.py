@@ -17,12 +17,32 @@ import json
 import socket
 import threading
 import weakref
+from functools import lru_cache
 
 from sqlalchemy.exc import DBAPIError
 from request_runtime import remaining
 
 _POOL_LOOPS = weakref.WeakKeyDictionary()
 _POOL_LOOPS_LOCK = threading.Lock()
+
+
+@lru_cache(maxsize=8192)
+def _mysql_datetime(value):
+    # DATETIME/TIMESTAMP wire values and their decoded objects are immutable.
+    # Keep the driver's exact parser, including invalid/zero-date behaviour.
+    from pymysql.converters import convert_datetime
+    return convert_datetime(value)
+
+
+def mysql_conversions():
+    """Public aiomysql/PyMySQL conv option; numeric/JSON decoders unchanged."""
+    from pymysql.converters import conversions, convert_datetime
+    result = dict(conversions)
+    if os.getenv('MYSQL_DATETIME_CACHE', '1') != '0':
+        for field, converter in result.items():
+            if converter is convert_datetime:
+                result[field] = _mysql_datetime
+    return result
 
 
 def _scope_error(engine, code, phase):
@@ -133,7 +153,8 @@ def install_disconnect_handler(engine) -> None:
 
 
 @asynccontextmanager
-async def connection_scope(engine, *, transaction: bool = False, attempts: int = 3):
+async def connection_scope(engine, *, transaction: bool = False, attempts: int = 3,
+                           transaction_timeout: float | None = None):
     """Acquire with bounded retries, then yield exactly once.
 
     This wraps both connect() and begin() context managers so failure during
@@ -142,6 +163,8 @@ async def connection_scope(engine, *, transaction: bool = False, attempts: int =
     """
     if not 1 <= attempts <= 3:
         raise ValueError("connection attempts must be between 1 and 3")
+    if transaction_timeout is not None and (not math.isfinite(transaction_timeout) or transaction_timeout <= 0):
+        raise ValueError('transaction_timeout must be positive and finite, or None')
     _assert_pool_loop(engine)
     cleanup_timeout = min(5.0, positive_seconds('MYSQL_CLEANUP_TIMEOUT', 5.0))
     deadline = time.monotonic() + remaining(positive_seconds("MYSQL_ACQUIRE_TIMEOUT", 15.0))
@@ -167,8 +190,12 @@ async def connection_scope(engine, *, transaction: bool = False, attempts: int =
                 await asyncio.sleep(min(deadline-time.monotonic(), random.uniform(.08,.12) * 2 ** attempt))
         if hasattr(conn,'get_raw_connection'):
             driver = (await conn.get_raw_connection()).driver_connection
+        body_budget = asyncio.timeout(transaction_timeout)
         try:
-            async with asyncio.timeout(remaining(positive_seconds('MYSQL_QUERY_TIMEOUT', 30.0))):
+            # Acquiring, executing SQL and finishing COMMIT are distinct phases.
+            # A long background load/rebuild must not inherit a 30s body limit.
+            # HTTP cancellation still propagates; cleanup owns its own budget.
+            async with body_budget:
                 yield conn
         except BaseException as exc:
             if is_connection_error(exc) or isinstance(exc, (asyncio.CancelledError, TimeoutError)):
@@ -177,8 +204,31 @@ async def connection_scope(engine, *, transaction: bool = False, attempts: int =
                 except Exception:
                     # Preserve the original query error, not a cleanup error.
                     pass
-            if isinstance(exc, TimeoutError):
-                raise _scope_error(engine,'DB_QUERY_TIMEOUT','query') from exc
+            if isinstance(exc, TimeoutError) and body_budget.expired():
+                raise _scope_error(engine,'DB_TRANSACTION_TIMEOUT','transaction_body') from exc
             raise
     finally:
         await _finish_cleanup(stack.__aexit__(*sys.exc_info()), driver, cleanup_timeout)
+
+
+async def execute_query(conn, statement, parameters=None, *, timeout=None):
+    """One buffered SQL operation, never a retry or a whole-block deadline.
+
+    Streaming/rebuild callers use their explicit operation policy instead of
+    putting an arbitrary HTTP limit around cursor consumption. Result decoding
+    for execute() is included by the driver; COMMIT/rollback use owned cleanup.
+    """
+    limit = positive_seconds('MYSQL_QUERY_TIMEOUT', 30.0) if timeout is None else timeout
+    budget = asyncio.timeout(remaining(limit))
+    # Capture the owned driver before cancellation. SQLAlchemy may already mark
+    # the transaction invalid on timeout; asking for a raw connection afterwards
+    # would try to revalidate it and hide the original deadline error.
+    driver = (await conn.get_raw_connection()).driver_connection if hasattr(conn,'get_raw_connection') else None
+    try:
+        async with budget:
+            return await conn.execute(statement, parameters)
+    except TimeoutError as error:
+        if not budget.expired():
+            raise
+        await _finish_cleanup(conn.invalidate(), driver)
+        raise _scope_error(getattr(conn,'engine',conn),'DB_QUERY_TIMEOUT','query') from error

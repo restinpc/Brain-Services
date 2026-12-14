@@ -36,7 +36,9 @@ class SingleFlightTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ,{'VALUES_REQUEST_TIMEOUT':'.02'}):
                 for _ in range(3):
                     with self.assertRaisesRegex(RuntimeError,'CACHE_UPSTREAM_REQUEST_TIMEOUT'):
-                        await coord.run_proxy_async(stalled)
+                        token=runtime._DEADLINE.set(time.monotonic()+.02)
+                        try:await coord.run_proxy_async(stalled)
+                        finally:runtime._DEADLINE.reset(token)
                 with self.assertRaisesRegex(RuntimeError,'CACHE_UPSTREAM_CIRCUIT_OPEN'):
                     await coord.run_proxy_async(stalled)
             self.assertEqual(len(calls),3)
@@ -106,6 +108,33 @@ class SingleFlightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.json()['error'],'SERVICE_REQUEST_BUDGET_INVALID')
         self.assertEqual(calls,[1,1])
 
+    def test_background_remaining_has_only_explicit_operation_limit(self):
+        self.assertIsNone(runtime.remaining())
+        self.assertEqual(runtime.remaining(7200),7200)
+
+    async def test_background_flight_does_not_inherit_values_timeout(self):
+        group=runtime.BoundedSingleFlight()
+        async def compute():await asyncio.sleep(.04);return 'complete'
+        with patch.dict(os.environ,{'VALUES_REQUEST_TIMEOUT':'.01'}):
+            self.assertEqual(await group.run('background',compute),'complete')
+        self.assertEqual(group.snapshot()['keys'],0)
+
+    async def test_short_first_waiter_does_not_limit_later_waiter(self):
+        group=runtime.BoundedSingleFlight();entered=asyncio.Event();calls=[]
+        async def compute():
+            calls.append(1);entered.set();await asyncio.sleep(.08)
+            runtime.check_deadline();return 3.1872852e41
+        async def caller(seconds):
+            token=runtime._DEADLINE.set(time.monotonic()+seconds)
+            try:return await group.run('shared-budget',compute)
+            finally:runtime._DEADLINE.reset(token)
+        short=asyncio.create_task(caller(.03));await entered.wait()
+        long=asyncio.create_task(caller(.5))
+        with self.assertRaisesRegex(RuntimeError,'SERVICE_REQUEST_DEADLINE'):await short
+        self.assertEqual(await long,3.1872852e41)
+        self.assertEqual(calls,[1]);await asyncio.sleep(0)
+        self.assertEqual(group.snapshot()['keys'],0)
+
     async def test_cancel_one_follower_preserves_exact_result_for_other(self):
         group = runtime.BoundedSingleFlight()
         entered, release = asyncio.Event(), asyncio.Event()
@@ -157,7 +186,9 @@ class SingleFlightTests(unittest.IsolatedAsyncioTestCase):
             try: await asyncio.Event().wait()
             except asyncio.CancelledError: await drain.wait(); raise
         with patch.dict(os.environ, {'VALUES_REQUEST_TIMEOUT': '.03'}):
+            token=runtime._DEADLINE.set(time.monotonic()+.015)
             one = asyncio.create_task(group.run('key', native_like)); await entered.wait()
+            runtime._DEADLINE.reset(token)
             with self.assertRaisesRegex(RuntimeError, 'DEADLINE'): await one
             with self.assertRaisesRegex(RuntimeError, 'DRAINING'): await group.run('key', native_like)
             self.assertEqual(calls, [1]); self.assertEqual(len(group.tasks), 1)
@@ -225,7 +256,9 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, {'VALUES_REQUEST_TIMEOUT': '.1'}):
                 started = time.monotonic()
                 with self.assertRaisesRegex(RuntimeError, 'DEADLINE|READ_TIMEOUT|REQUEST_TIMEOUT'):
-                    await self.ns['_proxy_values_to_brain1'](state, pair=4, day=0, date='2026-09-02 23:00:00', calc_type=0, calc_var=3, param='')
+                    token=runtime._DEADLINE.set(time.monotonic()+.1)
+                    try:await self.ns['_proxy_values_to_brain1'](state, pair=4, day=0, date='2026-09-02 23:00:00', calc_type=0, calc_var=3, param='')
+                    finally:runtime._DEADLINE.reset(token)
                 self.assertLess(time.monotonic()-started, 1)
             await asyncio.wait_for(closed.wait(), 1)
             await asyncio.sleep(.01)

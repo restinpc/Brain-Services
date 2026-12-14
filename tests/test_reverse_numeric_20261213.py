@@ -25,6 +25,16 @@ class ReverseNumericSafety(unittest.IsolatedAsyncioTestCase):
                 await store.load_universe(pair=4, day_flag=0, control_date=datetime(2026,1,1), params_hash='fixture')
             self.assertEqual(store._universe_cache, {})
 
+    async def test_plain_and_compressed_legacy_formats_preserve_finite_weights(self):
+        import base64,zlib
+        expected={'large':-5.1e53,'zero':0.0,'negative':-.25,'integer':3.0,'numeric-string':1.1583e39}
+        plain=json.dumps(dict(expected,**{'numeric-string':'1.1583e39'}))
+        for payload in (plain,'z:'+base64.b64encode(zlib.compress(plain.encode())).decode()):
+            engine=FakeEngine(row={'universe_json':payload,'precision_val':'0.95'})
+            store=rl.ReverseStore(engine,port=8942)
+            weights,precision=await store.load_universe(pair=4,day_flag=0,control_date=datetime(2026,1,1),params_hash='fixture')
+            self.assertEqual(weights,expected);self.assertEqual(precision,.95)
+
     def test_large_finite_weights_remain_valid_without_clipping(self):
         weights = {'x':-5.1e53,'y':1.1583e39,'z':3.1872852e41}
         before = dict(weights)

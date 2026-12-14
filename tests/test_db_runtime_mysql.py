@@ -50,7 +50,7 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'shared'))
         with patch.dict(os.environ, config):
             from common import build_engines, build_cache_engine
-            from db_runtime import connection_scope
+            from db_runtime import execute_query, connection_scope
 
             async def exercise():
                 engines = [*build_engines(), build_cache_engine()]
@@ -111,7 +111,7 @@ def main():
                     with patch.dict(os.environ, {'MYSQL_QUERY_TIMEOUT':'.02'}):
                         try:
                             async with connection_scope(engines[0]) as conn:
-                                await conn.execute(text('SELECT SLEEP(.2)'))
+                                await execute_query(conn,text('SELECT SLEEP(.2)'))
                             raise AssertionError('stalled query exceeded its deadline')
                         except RuntimeError as error:
                             check(str(error)=='DB_QUERY_TIMEOUT','query timeout has an explicit phase code')
@@ -120,6 +120,33 @@ def main():
                     async with connection_scope(engines[0]) as conn:
                         check((await conn.execute(text('SELECT 42'))).scalar_one() == 42,
                               'pool recovers after concurrent cancellations')
+                    from cache_helper import ensure_cache_table, cached_values
+                    cache_engine = engines[-1]
+                    await ensure_cache_table(cache_engine, table_name='values_probe')
+                    computations = []
+                    expected = {'finite':3.1872852e41, 'negative':-5.1e53}
+                    async def compute():
+                        computations.append(1)
+                        check(cache_engine.sync_engine.pool.checkedout() == 0,
+                              'SQL cache read lease released before long computation')
+                        await asyncio.sleep(.04)
+                        return expected
+                    async def values():
+                        return await cached_values(cache_engine, 'synthetic-model80', 4, 0,
+                            '2026-09-02 23:00:00', {}, compute, table_name='values_probe')
+                    # The background computation has no HTTP request context.
+                    with patch.dict(os.environ, {'VALUES_REQUEST_TIMEOUT':'.01'}):
+                        replies = await asyncio.gather(*[values() for _ in range(concurrency)])
+                    check(len(computations) == 1, 'real SQL cold cache misses compute one exact key once')
+                    check(all(reply['payLoad'] == expected for reply in replies),
+                          'SQL cache followers retain exact finite large values')
+                    check((await values())['payLoad'] == expected and len(computations) == 1,
+                          'real SQL warmed key returns without recomputation')
+                    async with connection_scope(cache_engine) as conn:
+                        check((await conn.execute(text('SELECT COUNT(*) FROM values_probe'))).scalar_one() == 1,
+                              'one derived cache row committed')
+                    check(cache_engine.sync_engine.pool.checkedout() == 0,
+                          'SQL cache leaves no checked-out connection')
                     return sizes
                 finally:
                     for engine in engines:
