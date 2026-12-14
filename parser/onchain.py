@@ -24,6 +24,8 @@ from datetime import date, datetime, timedelta, timezone
 import math
 import os
 import sys
+import tempfile
+import time
 
 import mysql.connector
 from mysql.connector.errorcode import ER_NO_SUCH_TABLE
@@ -220,6 +222,38 @@ class BigQuerySource:
             self.client.close()
 
 
+def wait_blockchair_slot():
+    # Blockchair's shared free limit is 30 requests/minute and 1800/hour.
+    # Reserve starts across the independent table writers, including retries.
+    path = os.path.join(tempfile.gettempdir(), 'brain-blockchair-http-rate.lock')
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    with os.fdopen(fd, 'r+b') as state:
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(state.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(state, fcntl.LOCK_EX)
+        try:
+            raw = state.read(64).strip()
+            previous = float(raw) if raw else 0.0
+            now = time.monotonic()
+            if not math.isfinite(previous) or previous < 0:
+                raise RuntimeError('BLOCKCHAIR_RATE_STATE_INVALID')
+            if 0 < previous <= now:
+                time.sleep(max(0.0, 2.1 - (now - previous)))
+            state.seek(0)
+            state.write(str(time.monotonic()).encode('ascii'))
+            state.truncate()
+            state.flush()
+        finally:
+            state.seek(0)
+            if os.name == 'nt':
+                msvcrt.locking(state.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(state, fcntl.LOCK_UN)
+
+
 def read_json(http, url: str, params: dict | None = None, *, use_proxy=False):
     proxies = None
     if use_proxy:
@@ -227,7 +261,20 @@ def read_json(http, url: str, params: dict | None = None, *, use_proxy=False):
         proxy_port = os.getenv("HTTP_PROXY_PORT", "3128").strip()
         proxy = f"http://{proxy_host}:{proxy_port}"
         proxies = {"http": proxy, "https": proxy} if proxy_host else None
-    response = http.get(url, params=params, proxies=proxies, timeout=(10, 30))
+    blockchair = url == BLOCKCHAIR_ETH_BLOCKS
+    for attempt in range(3 if blockchair else 1):
+        if blockchair:
+            wait_blockchair_slot()
+        try:
+            response = http.get(url, params=params, proxies=proxies, timeout=(10, 30))
+        except (requests.ConnectionError, requests.Timeout):
+            if not blockchair or attempt == 2:
+                raise
+            continue
+        if blockchair and attempt < 2 and response.status_code in (429, 500, 502, 503, 504):
+            response.close()
+            continue
+        break
     if not response.ok:
         raise requests.HTTPError(f"{url} HTTP {response.status_code}", response=response)
     return response.json()
@@ -639,6 +686,8 @@ def main() -> int:
             retry = Retry(total=3, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504),
                           allowed_methods={"GET"}, raise_on_status=False)
             http.mount("https://", HTTPAdapter(max_retries=retry))
+            # Every Blockchair retry must reserve its own shared request slot.
+            http.mount(BLOCKCHAIR_ETH_BLOCKS, HTTPAdapter(max_retries=0))
             for table in targets:
                 dataset = DATASETS[table]
                 if args.table_name == "public" and dataset.feed in QUERIES:

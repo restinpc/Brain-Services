@@ -2,6 +2,9 @@
 import io
 import math
 import os
+import tempfile
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta, timezone
@@ -88,7 +91,7 @@ class ParserMonitorTests(unittest.TestCase):
         daily = {'details': {'timeseries': {'daily': {'types': ['unix', 'value'],
                  'data': [[1797120000000, 123.0]]}}}}
         get = Mock(return_value=SimpleNamespace(ok=True, json=lambda: daily))
-        ns = dict(os=os, datetime=datetime, timezone=timezone)
+        ns = dict(os=os, datetime=datetime, timezone=timezone, BLOCKCHAIR_ETH_BLOCKS='https://api.blockchair.com/ethereum/blocks')
         definitions('onchain.py', {'fetch_public', 'read_json', 'get_json', 'utc_day'}, ns)
         with patch.dict(os.environ, {'HTTP_PROXY_HOST': 'proxy.test', 'HTTP_PROXY_PORT': '3128'}):
             for field in ('txcount', 'daa'):
@@ -102,8 +105,8 @@ class ParserMonitorTests(unittest.TestCase):
     def test_burn_proxy_preserves_exact_integer_block_sum_and_coverage(self):
         blocks = [{'id': 100, 'time': '2026-12-13 00:00:00', 'gas_used': 21000, 'base_fee_per_gas': 1000000001},
                   {'id': 101, 'time': '2026-12-13 00:00:12', 'gas_used': 22000, 'base_fee_per_gas': 2000000003}]
-        get = Mock(return_value=SimpleNamespace(ok=True, json=lambda: {'data': blocks}))
-        ns = dict(os=os, date=date, BLOCKCHAIR_ETH_BLOCKS='https://api.blockchair.com/ethereum/blocks')
+        get = Mock(return_value=SimpleNamespace(ok=True, status_code=200, json=lambda: {'data': blocks}))
+        ns = dict(os=os, date=date, BLOCKCHAIR_ETH_BLOCKS='https://api.blockchair.com/ethereum/blocks', wait_blockchair_slot=Mock())
         definitions('onchain.py', {'execution_burn_from_blocks', 'read_json', 'get_json'}, ns)
         with patch.dict(os.environ, {'HTTP_PROXY_HOST': 'proxy.test', 'HTTP_PROXY_PORT': '3128'}):
             total = ns['execution_burn_from_blocks'](SimpleNamespace(get=get), date(2026, 12, 13), 100, 101)
@@ -113,6 +116,60 @@ class ParserMonitorTests(unittest.TestCase):
             blocks.pop()
             with self.assertRaisesRegex(ValueError, 'Неполный список блоков'):
                 ns['execution_burn_from_blocks'](SimpleNamespace(get=get), date(2026, 12, 13), 100, 101)
+
+    def test_blockchair_slots_survive_independent_invocations(self):
+        clock = [100.0]
+        fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        with tempfile.TemporaryDirectory() as root:
+            ns = dict(os=os, math=math, time=fake_time, tempfile=SimpleNamespace(gettempdir=lambda: root))
+            definitions('onchain.py', {'wait_blockchair_slot'}, ns)
+            ns['wait_blockchair_slot']()
+            ns['wait_blockchair_slot']()
+            self.assertAlmostEqual(clock[0], 102.1)
+            # A separately loaded caller shares the same reserved start.
+            second = dict(ns)
+            definitions('onchain.py', {'wait_blockchair_slot'}, second)
+            second['wait_blockchair_slot']()
+            self.assertAlmostEqual(clock[0], 104.2)
+
+    def test_blockchair_separate_processes_share_request_limit(self):
+        code = '''import ast,math,os,sys,tempfile,time
+from types import SimpleNamespace
+tree=ast.parse(open(sys.argv[2],encoding='utf-8').read())
+body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='wait_blockchair_slot']
+ns=dict(os=os,math=math,time=time,tempfile=SimpleNamespace(gettempdir=lambda:sys.argv[1]))
+exec(compile(ast.Module(body=body,type_ignores=[]),'rate_fixture','exec'),ns)
+ns['wait_blockchair_slot']()
+print(time.monotonic())
+'''
+        with tempfile.TemporaryDirectory() as root:
+            children = [subprocess.Popen([sys.executable, '-c', code, root, str(ROOT / 'onchain.py')],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+            starts = []
+            for child in children:
+                stdout, stderr = child.communicate(timeout=20)
+                self.assertEqual(child.returncode, 0, stderr)
+                starts.append(float(stdout.strip()))
+            starts.sort()
+            self.assertTrue(all(b - a >= 2.0 for a, b in zip(starts, starts[1:])), starts)
+
+    def test_blockchair_retries_reserve_slots_and_payment_errors_stay_errors(self):
+        class HttpError(Exception):
+            def __init__(self, message, **kwargs):
+                super().__init__(message)
+        response = SimpleNamespace(ok=True, status_code=200, json=lambda: {'data': []})
+        failed = SimpleNamespace(ok=False, status_code=503, close=Mock())
+        get = Mock(side_effect=[failed, response])
+        wait = Mock()
+        ns = dict(os=os, BLOCKCHAIR_ETH_BLOCKS='https://api.blockchair.com/ethereum/blocks', wait_blockchair_slot=wait,
+                  requests=SimpleNamespace(ConnectionError=ConnectionError, Timeout=TimeoutError, HTTPError=HttpError))
+        definitions('onchain.py', {'read_json'}, ns)
+        self.assertEqual(ns['read_json'](SimpleNamespace(get=get), ns['BLOCKCHAIR_ETH_BLOCKS']), {'data': []})
+        self.assertEqual(wait.call_count, 2)
+        get.side_effect = None
+        get.return_value = SimpleNamespace(ok=False, status_code=402)
+        with self.assertRaisesRegex(HttpError, 'HTTP 402'):
+            ns['read_json'](SimpleNamespace(get=get), ns['BLOCKCHAIR_ETH_BLOCKS'])
 
     def test_coindesk_primary_and_fallback_keep_proxy_and_http_errors(self):
         class HttpError(Exception):
