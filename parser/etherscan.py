@@ -28,6 +28,11 @@ NODE_NAME  = os.getenv("NODE_NAME", "etherscan")
 EMAIL      = os.getenv("ALERT_EMAIL", "samuray150305@gmail.com")
 
 ETHERSCAN_API_KEY = os.getenv("ETHERSCAN_API_KEY")
+HTTP_PROXY_HOST = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
+HTTP_PROXY_PORT = os.getenv("HTTP_PROXY_PORT", "3128").strip()
+HTTP_PROXIES = ({"http": f"http://{HTTP_PROXY_HOST}:{HTTP_PROXY_PORT}",
+                 "https": f"http://{HTTP_PROXY_HOST}:{HTTP_PROXY_PORT}"}
+                if HTTP_PROXY_HOST else None)
 if not ETHERSCAN_API_KEY:
     print(" Ошибка: ETHERSCAN_API_KEY не указан в .env файле")
     sys.exit(1)
@@ -155,7 +160,8 @@ def fetch_data(config: dict):
             "apikey": ETHERSCAN_API_KEY,
         }
 
-        response = requests.get("https://api.etherscan.io/v2/api", params=params, timeout=25)
+        response = requests.get("https://api.etherscan.io/v2/api", params=params,
+                                proxies=HTTP_PROXIES, timeout=25)
 
         if response.status_code != 200:
             print(f" HTTP ошибка: {response.status_code}")

@@ -220,15 +220,15 @@ class BigQuerySource:
             self.client.close()
 
 
-def read_json(http, url: str, params: dict | None = None):
-    response = http.get(url, params=params, timeout=(10, 30))
+def read_json(http, url: str, params: dict | None = None, *, proxies=None):
+    response = http.get(url, params=params, proxies=proxies, timeout=(10, 30))
     if not response.ok:
         raise requests.HTTPError(f"{url} HTTP {response.status_code}", response=response)
     return response.json()
 
 
-def get_json(http, url: str, params: dict | None = None) -> dict:
-    data = read_json(http, url, params)
+def get_json(http, url: str, params: dict | None = None, *, proxies=None) -> dict:
+    data = read_json(http, url, params, proxies=proxies)
     if not isinstance(data, dict):
         raise RuntimeError(f"{url} вернул неожиданный JSON")
     return data
@@ -256,7 +256,12 @@ def fetch_public(http, dataset: Series, start: date, end: date):
         return ((utc_day(item["x"]), item["y"]) for item in data["values"])
 
     if dataset.feed == "growthepie":
-        data = get_json(http, f"https://api.growthepie.com/v1/metrics/chains/ethereum/{field}.json")
+        proxy_host = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
+        proxy_port = os.getenv("HTTP_PROXY_PORT", "3128").strip()
+        proxy = f"http://{proxy_host}:{proxy_port}"
+        proxies = {"http": proxy, "https": proxy} if proxy_host else None
+        data = get_json(http, f"https://api.growthepie.com/v1/metrics/chains/ethereum/{field}.json",
+                        proxies=proxies)
         daily = data["details"]["timeseries"]["daily"]
         fields = daily["types"]
         date_index, value_index = fields.index("unix"), fields.index("value")
@@ -588,6 +593,10 @@ def process(table: str, dataset: Series, args, end: date, http, bq: BigQuerySour
         repair_start = max(dataset.first_day, args.start or min(start, oldest or start))
         known = storage.known_dates(table, repair_start, end) if storage else public_dates
         fill_btc_gaps(table, dataset, http, bq, storage, known, repair_start, end, block_cache)
+        # Gap recovery returns only after every missing day has been committed.
+        # Dry runs cannot attest a saved result.
+        if storage and windows and repair_start < end:
+            print(f"{table}: BTC fetch/save завершён, покрытие [{repair_start}, {end}) UTC", flush=True)
 
 
 def main() -> int:

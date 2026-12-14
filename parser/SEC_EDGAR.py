@@ -89,6 +89,11 @@ def sec_session():
         raise ValueError("Укажите SEC_USER_AGENT с названием организации и контактным email")
     session = requests.Session()
     session.headers["User-Agent"] = user_agent
+    proxy_host = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
+    proxy_port = os.getenv("HTTP_PROXY_PORT", "3128").strip()
+    if proxy_host:
+        proxy = f"http://{proxy_host}:{proxy_port}"
+        session.proxies.update({"http": proxy, "https": proxy})
     return session
 
 

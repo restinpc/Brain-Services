@@ -1,0 +1,104 @@
+"""Exercise actual BTC recovery/commit ordering and parser proxy configuration."""
+import io
+import math
+import os
+import unittest
+from contextlib import redirect_stdout
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from test_parser_schema_bootstrap import ROOT, definitions
+
+
+class ParserMonitorTests(unittest.TestCase):
+    def btc_run(self, *, dry_run=False, fail_save=False, fail_fetch=False):
+        day = date(2026, 12, 13)
+        storage = Mock()
+        storage.date_bounds.return_value = (day - timedelta(days=2), day - timedelta(days=1))
+        storage.known_dates.return_value = {day - timedelta(days=2), day - timedelta(days=1)}
+        if fail_save:
+            storage.save.side_effect = RuntimeError('COMMIT_FAILED')
+        ns = dict(date=date, timedelta=timedelta, ONE_DAY=timedelta(days=1), math=math,
+                  BTC_FIELDS={'metric': 'value'}, QUERIES={}, ETH_PUBLIC_BLOCK_FEEDS=set(),
+                  requests=SimpleNamespace(RequestException=OSError), fetch_public=Mock(return_value=[]),
+                  bitcoin_block_totals=Mock(return_value={'value': 5.0}))
+        if fail_fetch:
+            ns['bitcoin_block_totals'].side_effect = OSError('SOURCE_UNAVAILABLE')
+        definitions('onchain.py', {'process', 'fill_btc_gaps', 'missing_dates', 'select_rows', 'report_window'}, ns)
+        output = io.StringIO()
+        dataset = SimpleNamespace(feed='blockchain', field='metric', early_feed=None,
+                                  first_day=date(2009, 1, 3), description='daily')
+        args = SimpleNamespace(start=day - timedelta(days=2) if dry_run else None)
+        error = None
+        with redirect_stdout(output):
+            try:
+                ns['process']('sasha_onchain_btc_daily_tx_count', dataset, args,
+                              day + timedelta(days=1), None, SimpleNamespace(project=None),
+                              None if dry_run else storage, {})
+            except RuntimeError as exc:
+                error = str(exc)
+        return output.getvalue(), error, storage
+
+    def test_receipt_follows_committed_recovery(self):
+        output, error, storage = self.btc_run()
+        self.assertIsNone(error)
+        storage.save.assert_called_once()
+        self.assertIn('BTC fetch/save завершён, покрытие [2026-12-11, 2026-12-14) UTC', output)
+
+    def test_failed_commit_never_emits_receipt(self):
+        output, error, _ = self.btc_run(fail_save=True)
+        self.assertEqual(error, 'COMMIT_FAILED')
+        self.assertNotIn('fetch/save завершён', output)
+
+    def test_missing_source_day_never_emits_receipt(self):
+        output, error, _ = self.btc_run(fail_fetch=True)
+        self.assertIn('PARTIAL_SOURCE_FETCH', error)
+        self.assertNotIn('fetch/save завершён', output)
+
+    def test_dry_run_never_attests_commit(self):
+        # Bound the dry-run period; no persisted history is available in this mode.
+        output, _, storage = self.btc_run(dry_run=True, fail_fetch=True)
+        storage.save.assert_not_called()
+        self.assertNotIn('fetch/save завершён', output)
+
+    def test_sec_shared_session_uses_existing_proxy_and_contact_header(self):
+        session = SimpleNamespace(headers={}, proxies={})
+        ns = dict(os=os, EMAIL='', requests=SimpleNamespace(Session=lambda: session))
+        definitions('SEC_EDGAR.py', {'sec_session'}, ns)
+        with patch.dict(os.environ, {'SEC_USER_AGENT': 'Test contact', 'HTTP_PROXY_HOST': 'proxy.test', 'HTTP_PROXY_PORT': '3129'}):
+            self.assertIs(ns['sec_session'](), session)
+        self.assertEqual(session.headers['User-Agent'], 'Test contact')
+        self.assertEqual(session.proxies, {'http': 'http://proxy.test:3129', 'https': 'http://proxy.test:3129'})
+        session.proxies.clear()
+        with patch.dict(os.environ, {'SEC_USER_AGENT': 'Test contact', 'HTTP_PROXY_HOST': ''}):
+            ns['sec_session']()
+        self.assertEqual(session.proxies, {})
+
+    def test_etherscan_request_uses_proxy_without_changing_query(self):
+        get = Mock(return_value=SimpleNamespace(status_code=200, json=lambda: {'status': '1', 'result': {'ethusd': '1'}}))
+        ns = dict(requests=SimpleNamespace(get=get), ETHERSCAN_API_KEY='test-only', HTTP_PROXIES={'https': 'http://proxy.test:3128'})
+        definitions('etherscan.py', {'fetch_data'}, ns)
+        result = ns['fetch_data']({'module': 'stats', 'action': 'ethprice'})
+        self.assertEqual(result, {'ethusd': '1'})
+        self.assertEqual(get.call_args.kwargs['proxies'], ns['HTTP_PROXIES'])
+        self.assertEqual(get.call_args.kwargs['params'], {'chainid': '1', 'module': 'stats', 'action': 'ethprice', 'apikey': 'test-only'})
+
+    def test_growthepie_proxy_preserves_utc_metric_values(self):
+        daily = {'details': {'timeseries': {'daily': {'types': ['unix', 'value'],
+                 'data': [[1797120000000, 123.0]]}}}}
+        get = Mock(return_value=SimpleNamespace(ok=True, json=lambda: daily))
+        ns = dict(os=os, datetime=datetime, timezone=timezone)
+        definitions('onchain.py', {'fetch_public', 'read_json', 'get_json', 'utc_day'}, ns)
+        with patch.dict(os.environ, {'HTTP_PROXY_HOST': 'proxy.test', 'HTTP_PROXY_PORT': '3128'}):
+            for field in ('txcount', 'daa'):
+                rows = list(ns['fetch_public'](SimpleNamespace(get=get),
+                    SimpleNamespace(feed='growthepie', field=field), date(2026, 12, 1), date(2026, 12, 14)))
+                self.assertEqual(rows, [(date(2026, 12, 13), 123.0)])
+                self.assertTrue(get.call_args.args[0].endswith('/' + field + '.json'))
+                self.assertEqual(get.call_args.kwargs['proxies'],
+                                 {'http': 'http://proxy.test:3128', 'https': 'http://proxy.test:3128'})
+
+
+if __name__ == '__main__':
+    unittest.main()
