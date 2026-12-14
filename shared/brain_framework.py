@@ -83,7 +83,7 @@ except ImportError:
 
 import numpy as np
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query
 from sqlalchemy import text
 from dotenv import load_dotenv
 from dataclasses import dataclass
@@ -1022,7 +1022,7 @@ from common import (
     resolve_workers, build_engines, build_cache_engine,
     auto_model_compute_limit, write_service_capacity, remove_service_capacity,
 )
-from cache_helper import ensure_cache_table, load_service_url, cached_values, singleflight_status, drain_singleflight
+from cache_helper import ensure_cache_table, load_service_url, cached_values
 import reverse_learning as rl
 
 # Лимит _ml_active_cache: без него _prewarm_ml_active_cache кешировал всю
@@ -1221,14 +1221,11 @@ class _RuntimeCoordinator:
     chronologically stateful remain serial automatically.
     """
 
-    def __init__(self, service_id: int, *, model_limit: int = 1, model_limit_source: str = "default",
-                 model_queue_limit=None, proxy_queue_limit=None):
+    def __init__(self, service_id: int, *, model_limit: int = 1, model_limit_source: str = "default"):
         self.service_id = int(service_id)
         self.model_limit = max(1, int(model_limit))
         self.model_limit_source = str(model_limit_source)
-        self.model_queue_limit = (max(0, _env_int("MODEL_COMPUTE_QUEUE", min(self.model_limit, 8)))
-                                  if model_queue_limit is None else int(model_queue_limit))
-        if not 0 <= self.model_queue_limit <= 64: raise ValueError('Invalid model queue limit')
+        self.model_queue_limit = max(0, _env_int("MODEL_COMPUTE_QUEUE", min(self.model_limit, 8)))
         self.model_admission_limit = self.model_limit + self.model_queue_limit
         self.proxy_limit = max(1, int(os.getenv("CACHE_UPSTREAM_CONCURRENCY", str(self.model_limit))))
         self.model_executor = _cf.ThreadPoolExecutor(
@@ -1250,16 +1247,8 @@ class _RuntimeCoordinator:
         self.proxy_waiting = 0
         self._flights: dict[tuple, asyncio.Task] = {}
         self._flights_lock = asyncio.Lock()
-        from request_runtime import BoundedSingleFlight, UpstreamCircuit
-        self._bounded_flights = BoundedSingleFlight(tasks=self._flights)
-        self.upstream_circuit = UpstreamCircuit()
-        self.proxy_queue_limit = min(self.proxy_limit,8) if proxy_queue_limit is None else int(proxy_queue_limit)
-        if not 0 <= self.proxy_queue_limit <= 64: raise ValueError('Invalid proxy queue limit')
-        self.proxy_admission_limit = self.proxy_limit + self.proxy_queue_limit
-        self.proxy_admission_sem = asyncio.Semaphore(self.proxy_admission_limit)
 
     async def _run_bounded(self, sem, executor, kind: str, fn, *args, **kwargs):
-        from request_runtime import remaining
         waiting_attr = f"{kind}_waiting"
         active_attr = f"{kind}_active"
         setattr(self, waiting_attr, getattr(self, waiting_attr) + 1)
@@ -1268,7 +1257,7 @@ class _RuntimeCoordinator:
             try:
                 await asyncio.wait_for(
                     sem.acquire(),
-                    timeout=remaining(max(1.0, float(os.getenv("CACHE_UPSTREAM_TIMEOUT", "480")))),
+                    timeout=max(1.0, float(os.getenv("CACHE_UPSTREAM_TIMEOUT", "480"))),
                 )
             except asyncio.TimeoutError as exc:
                 raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT") from exc
@@ -1284,8 +1273,23 @@ class _RuntimeCoordinator:
                 setattr(self, waiting_attr, max(0, getattr(self, waiting_attr) - 1))
 
     async def _run_worker(self, executor, fn, *args, **kwargs):
-        from request_runtime import run_worker
-        return await run_worker(executor, fn, *args, **kwargs)
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            # Cancellation cannot stop a running native thread. Even repeated
+            # cancellation must not release its slot or pinned snapshot early.
+            while not fut.done():
+                try:
+                    await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not fut.cancelled():
+                fut.exception()  # retrieve any worker failure before propagating cancel
+            raise
 
     async def acquire_model_slot(self):
         """Reserve capacity before acquiring a snapshot; reenter in the same task."""
@@ -1327,49 +1331,26 @@ class _RuntimeCoordinator:
             self.release_model_slot(acquired)
 
     async def run_proxy(self, fn, *args, **kwargs):
-        if self.proxy_admission_sem.locked():
-            raise RuntimeError('CACHE_UPSTREAM_ADMISSION_TIMEOUT')
-        await self.proxy_admission_sem.acquire()
-        try:
-            return await self._run_bounded(
-                self.proxy_sem, self.proxy_executor, "proxy", fn, *args, **kwargs
-            )
-        finally:
-            self.proxy_admission_sem.release()
-
-    async def run_proxy_async(self, factory):
-        from request_runtime import remaining
-        if self.proxy_admission_sem.locked():
-            raise RuntimeError('CACHE_UPSTREAM_ADMISSION_TIMEOUT')
-        await self.proxy_admission_sem.acquire()
-        self.proxy_waiting += 1
-        acquired = False
-        try:
-            try:
-                await asyncio.wait_for(self.proxy_sem.acquire(), remaining(float(os.getenv('CACHE_UPSTREAM_TIMEOUT','480'))))
-            except TimeoutError as error:
-                raise RuntimeError('CACHE_UPSTREAM_ADMISSION_TIMEOUT') from error
-            acquired = True
-            self.proxy_waiting -= 1
-            self.proxy_active += 1
-            async def bounded_request():
-                try:
-                    async with asyncio.timeout(remaining(float(os.getenv('CACHE_UPSTREAM_TIMEOUT','480')))):
-                        return await factory()
-                except TimeoutError as error:
-                    raise RuntimeError('CACHE_UPSTREAM_REQUEST_TIMEOUT') from error
-            return await self.upstream_circuit.run(bounded_request)
-        finally:
-            if acquired:
-                self.proxy_active -= 1
-                self.proxy_sem.release()
-            else:
-                self.proxy_waiting -= 1
-            self.proxy_admission_sem.release()
+        return await self._run_bounded(
+            self.proxy_sem, self.proxy_executor, "proxy", fn, *args, **kwargs
+        )
 
     async def singleflight(self, key: tuple, factory):
         """Run one coroutine per exact live key and share its result with waiters."""
-        return await self._bounded_flights.run(key, factory)
+        async with self._flights_lock:
+            task = self._flights.get(key)
+            if task is None:
+                task = asyncio.create_task(factory())
+                self._flights[key] = task
+
+                def _cleanup(done_task, *, _key=key):
+                    if self._flights.get(_key) is done_task:
+                        self._flights.pop(_key, None)
+                    if not done_task.cancelled():
+                        done_task.exception()
+
+                task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     def snapshot(self) -> dict:
         return {
@@ -1384,16 +1365,11 @@ class _RuntimeCoordinator:
             "proxy_active": self.proxy_active,
             "proxy_waiting": self.proxy_waiting,
             "singleflight_keys": len(self._flights),
-            "singleflight": self._bounded_flights.snapshot(),
-            "upstream_circuit": self.upstream_circuit.snapshot(),
         }
 
     def shutdown(self) -> None:
         self.model_executor.shutdown(wait=False, cancel_futures=True)
         self.proxy_executor.shutdown(wait=False, cancel_futures=True)
-
-    async def drain(self):
-        await self._bounded_flights.drain()
 
 # ══════════════════════════════════════════════════════════════════════════════
 # NUMPY-УТИЛИТЫ
@@ -2756,8 +2732,7 @@ async def _retry_service_admission(operation, deadline: float):
     # Only an explicit pre-compute rejection is safe to retry. Wait outside
     # the existing executor/admission slots; never repeat an admitted failure.
     delay = 0.25
-    import random
-    for attempt in range(3):
+    while True:
         if _time.monotonic() >= deadline:
             raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT")
         try:
@@ -2765,12 +2740,10 @@ async def _retry_service_admission(operation, deadline: float):
         except RuntimeError as exc:
             if not str(exc).startswith("SERVICE_BUSY model="):
                 raise
-            if attempt == 2:
-                raise RuntimeError('CACHE_UPSTREAM_ADMISSION_TIMEOUT') from exc
         remaining = deadline - _time.monotonic()
         if remaining <= 0:
             raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT")
-        await asyncio.sleep(min(random.uniform(.8, 1.2) * delay, remaining))
+        await asyncio.sleep(min(delay, remaining))
         delay = min(delay * 2, 2.0)
 
 
@@ -2779,8 +2752,8 @@ async def _proxy_values_to_brain1(
     calc_type: int, calc_var: int, param: str, include_response: bool = False,
 ) -> dict:
     """Получает cache MISS с Brain 1, не исполняя локальную model()."""
-    import httpx
-    from request_runtime import remaining
+    if _requests is None:
+        raise RuntimeError("requests package is not installed")
     if not s.cache_upstream_url:
         raise RuntimeError(
             "CACHE_UPSTREAM_URL is empty and SUPER_HOST is not configured"
@@ -2791,6 +2764,7 @@ async def _proxy_values_to_brain1(
     # its deadline comfortably below the PHP -> service request deadline so the
     # service has time to serialize a useful JSON error instead of the caller
     # receiving "0 bytes received" at the exact same deadline.
+    read_timeout = max(1.0, float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "480"))))
     url = f"{s.cache_upstream_url.rstrip('/')}/values"
     params = {
         "pair": pair, "day": day, "date": date,
@@ -2798,36 +2772,27 @@ async def _proxy_values_to_brain1(
         "_cache_hop": 1,
     }
 
-    deadline = None  # initialized by the shared owner, not its first waiter
+    deadline = _time.monotonic() + read_timeout
     from brain_explanations.provenance import final_requested
     if final_requested():
         params['_explain'] = 1
 
-    async def _request():
-        left = remaining(deadline - _time.monotonic())
-        if left <= 0:
+    def _request():
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
             raise RuntimeError("CACHE_UPSTREAM_ADMISSION_TIMEOUT")
         try:
-            # Per-call context owns the socket through response decoding and
-            # closes it on cancellation. No executor thread survives an HTTP wait.
-            timeout = httpx.Timeout(left, connect=min(connect_timeout, left))
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=True,
-                    limits=httpx.Limits(max_connections=1, max_keepalive_connections=0)) as client:
-                response = await client.get(url, params=params,
-                    headers={'X-Brain-Timeout':format(max(.001,left-.25),'.3f')})
-                response.raise_for_status()
-                data = response.json()
-        except httpx.ConnectTimeout as exc:
+            response = _requests.get(url, params=params, timeout=(
+                min(connect_timeout, remaining), min(read_timeout, remaining)))
+        except _requests.exceptions.ConnectTimeout as exc:
             raise RuntimeError("CACHE_UPSTREAM_CONNECT_TIMEOUT") from exc
-        except httpx.ReadTimeout as exc:
+        except _requests.exceptions.ReadTimeout as exc:
             raise RuntimeError("CACHE_UPSTREAM_READ_TIMEOUT") from exc
-        except httpx.HTTPStatusError as exc:
-            raise RuntimeError('CACHE_UPSTREAM_HTTP_ERROR status='+str(exc.response.status_code)) from exc
-        except httpx.TransportError as exc:
-            raise RuntimeError("CACHE_UPSTREAM_TRANSPORT_ERROR") from exc
+        response.raise_for_status()
+        data = response.json()
         if not isinstance(data, dict) or data.get("status") != "ok":
             raise RuntimeError(
-                (data.get("error") or "CACHE_UPSTREAM_ERROR_WITHOUT_MESSAGE")
+                data.get("error", "invalid response from Brain 1")
                 if isinstance(data, dict) else "invalid JSON response from Brain 1"
             )
         payload = data.get("payLoad")
@@ -2838,24 +2803,7 @@ async def _proxy_values_to_brain1(
     coordinator = s.runtime_coordinator
     if coordinator is None:
         raise RuntimeError("runtime coordinator is not initialized")
-    async def fetch():
-        nonlocal deadline
-        deadline = _time.monotonic() + remaining(float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "60"))))
-        # Only a proven rejection before computation is retryable. Never replay
-        # a timed-out admitted request whose reverse-learning commit is unknown.
-        import random
-        for attempt in range(3):
-            try:
-                return await coordinator.run_proxy_async(_request)
-            except RuntimeError as error:
-                if not str(error).startswith('SERVICE_BUSY model='):
-                    raise
-                if attempt == 2:
-                    raise RuntimeError('CACHE_UPSTREAM_ADMISSION_TIMEOUT') from error
-                await asyncio.sleep(remaining(random.uniform(.1, .2) * 2 ** attempt))
-    key = ('proxy-values', pair, day, date, calc_type, calc_var, param,
-           include_response, final_requested())
-    return await coordinator.singleflight(key, fetch)
+    return await _retry_service_admission(lambda: coordinator.run_proxy(_request), deadline)
 
 
 def _params_hash(params: dict) -> str:
@@ -3666,10 +3614,7 @@ def build_app(model_module) -> FastAPI:
         s.SERVICE_ID,
         model_limit=_model_limit,
         model_limit_source=_model_limit_source,
-        model_queue_limit=_get('runtime','model_compute_queue','MODEL_COMPUTE_QUEUE','',None),
-        proxy_queue_limit=_get('runtime','proxy_queue_limit','CACHE_UPSTREAM_QUEUE','',None),
     )
-    s.HTTP_INFLIGHT_LIMIT = int(_get('runtime','http_inflight_limit','HTTP_INFLIGHT_LIMIT','',0))
 
     # Почта разработчика конкретной модели. Стандартный ключ:
     #   [developer]
@@ -3686,9 +3631,6 @@ def build_app(model_module) -> FastAPI:
     # ── Кеш ───────────────────────────────────────────────────────────────────
     s.CACHE_UPSTREAM_TIMEOUT = max(1.0, float(_get(
         "cache", "upstream_timeout", "CACHE_UPSTREAM_TIMEOUT", "CACHE_UPSTREAM_TIMEOUT", 480)))
-    from request_runtime import positive_budget
-    s.VALUES_REQUEST_TIMEOUT = positive_budget(_get('runtime','values_request_timeout','VALUES_REQUEST_TIMEOUT','',60), 'VALUES_REQUEST_TIMEOUT',120)
-    s.VALUES_WORK_TIMEOUT = positive_budget(_get('runtime','values_work_timeout','VALUES_WORK_TIMEOUT','',s.VALUES_REQUEST_TIMEOUT), 'VALUES_WORK_TIMEOUT')
     s.CACHE_DATE_FROM  =      _get("cache", "date_from",        "CACHE_DATE_FROM",  "", "2025-01-15")
     s.CACHE_FRESH_LAG_DAYS = max(0, int(_get("cache", "fresh_lag_days", "CACHE_FRESH_LAG_DAYS", "", 14)))
     s.CACHE_LEGACY_COMPATIBLE = _config_bool(
@@ -3893,11 +3835,10 @@ def build_app(model_module) -> FastAPI:
     _model_state_gate = s.state_gate
 
     async def _run_model_offloop(fn, *args, **kwargs):
-        from request_runtime import remaining
         coordinator = s.runtime_coordinator
         if coordinator is None:
             raise RuntimeError("runtime coordinator is not initialized")
-        deadline = _time.monotonic() + remaining(max(1.0, float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "480")))))
+        deadline = _time.monotonic() + max(1.0, float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "480"))))
         operation = lambda: coordinator.run_model(fn, *args, **kwargs)
         if _explanations.config.enabled:
             from contextvars import copy_context
@@ -3914,13 +3855,12 @@ def build_app(model_module) -> FastAPI:
 
     @asynccontextmanager
     async def _model_read_slot():
-        from request_runtime import remaining
         # Admission precedes the read lease. Retry only before accepting work;
         # nested model/provider calls reuse the reservation of this asyncio task.
         coordinator = s.runtime_coordinator
         if coordinator is None:
             raise RuntimeError("runtime coordinator is not initialized")
-        deadline = _time.monotonic() + remaining(max(1.0, float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "480")))))
+        deadline = _time.monotonic() + max(1.0, float(getattr(s, "CACHE_UPSTREAM_TIMEOUT", os.getenv("CACHE_UPSTREAM_TIMEOUT", "480"))))
         acquired = await _retry_service_admission(coordinator.acquire_model_slot, deadline)
         try:
             async with _model_state_gate.read():
@@ -3967,7 +3907,6 @@ def build_app(model_module) -> FastAPI:
             dataset_index_dict = {
                 "dates": s.dataset_dates,
                 "by_key": s.dataset_by_key,
-                "native_snapshot_token": s.dataset_by_key,
                 "key_dates": s.dataset_key_dates,
                 "key_field": s.dataset_key_field,
                 "np_rates": np_r,
@@ -4043,7 +3982,6 @@ def build_app(model_module) -> FastAPI:
                 dataset_index_live = {
                     "dates": s.dataset_dates,
                     "by_key": s.dataset_by_key,
-                    "native_snapshot_token": s.dataset_by_key,
                     "key_dates": s.dataset_key_dates,
                     "key_field": s.dataset_key_field,
                     "np_rates": np_r_live,
@@ -4079,7 +4017,6 @@ def build_app(model_module) -> FastAPI:
             di = {
                 "dates": s.dataset_dates,
                 "by_key": s.dataset_by_key,
-                "native_snapshot_token": s.dataset_by_key,
                 "key_dates": s.dataset_key_dates,
                 "key_field": s.dataset_key_field,
                 "np_rates": np_r,
@@ -4161,8 +4098,6 @@ def build_app(model_module) -> FastAPI:
                             request_context=True,
                         )
                 except Exception as _prewarm_exc:
-                    if str(_prewarm_exc) in ('SERVICE_REQUEST_DEADLINE', 'SERVICE_REQUEST_CANCELLED'):
-                        raise
                     # Provider fallback below remains authoritative on any batch error.
                     log(f"   ML batch prewarm {target_date}: {_prewarm_exc}",
                         s.NODE_NAME, level="warning")
@@ -5232,7 +5167,6 @@ def build_app(model_module) -> FastAPI:
             dataset_index_dict = {
                 "dates": s_state.dataset_dates,
                 "by_key": s_state.dataset_by_key,
-                "native_snapshot_token": s_state.dataset_by_key,
                 "key_dates": s_state.dataset_key_dates,
                 "key_field": s_state.dataset_key_field,
                 "np_rates": np_rates_pd,
@@ -5331,7 +5265,6 @@ def build_app(model_module) -> FastAPI:
         dataset_index_dict = {
             "dates": s_state.dataset_dates,
             "by_key": s_state.dataset_by_key,
-            "native_snapshot_token": s_state.dataset_by_key,
             "key_dates": s_state.dataset_key_dates,
             "key_field": s_state.dataset_key_field,
             "np_rates": np_rates_pd,
@@ -5656,7 +5589,6 @@ def build_app(model_module) -> FastAPI:
             dataset_index_dict = {
                 "dates":              s.dataset_dates,
                 "by_key":             s.dataset_by_key,
-                "native_snapshot_token": s.dataset_by_key,
                 "key_dates":          s.dataset_key_dates,
                 "key_field":          s.dataset_key_field,
                 "np_rates":           np_r,
@@ -6239,7 +6171,6 @@ def build_app(model_module) -> FastAPI:
                                 dataset_index_dict_b = {
                                     "dates": s.dataset_dates,
                                     "by_key": s.dataset_by_key,
-                                    "native_snapshot_token": s.dataset_by_key,
                                     "key_dates": s.dataset_key_dates,
                                     "key_field": s.dataset_key_field,
                                     "np_rates": np_rates_pd,
@@ -6769,19 +6700,14 @@ def build_app(model_module) -> FastAPI:
 
     def _capacity_file_payload() -> dict:
         rc = s.runtime_coordinator
-        configured_http = getattr(s,'HTTP_INFLIGHT_LIMIT',0)
-        maximum_http = (rc.proxy_admission_limit if s.compute_worker is False else rc.model_admission_limit) if rc else 1
-        if configured_http < 0 or configured_http > maximum_http:
-            raise ValueError('HTTP inflight capacity exceeds bounded runtime admission')
         return {
             "service_id": int(s.SERVICE_ID),
             "port": int(s.PORT),
             "pid": int(os.getpid()),
             "framework_version": FRAMEWORK_VERSION,
             "model_compute_concurrency": int(rc.model_limit if rc else 1),
-            "http_inflight_limit": int(configured_http or ((rc.proxy_limit if s.compute_worker is False else rc.model_limit) if rc else 1)),
+            "http_inflight_limit": int((rc.proxy_limit if s.compute_worker is False else rc.model_limit) if rc else 1),
             "model_queue_limit": int(rc.model_queue_limit if rc else 0),
-            "values_request_timeout": getattr(s,'VALUES_REQUEST_TIMEOUT',60),
         }
 
     def _write_capacity_file() -> None:
@@ -6789,8 +6715,7 @@ def build_app(model_module) -> FastAPI:
             data = _capacity_file_payload()
             s.capacity_file = write_service_capacity(data['service_id'], data['port'],
                 data['model_compute_concurrency'], http_inflight_limit=data['http_inflight_limit'],
-                model_queue_limit=data['model_queue_limit'], framework_version=data['framework_version'],
-                values_request_timeout=data['values_request_timeout'])
+                model_queue_limit=data['model_queue_limit'], framework_version=data['framework_version'])
         except Exception as exc:
             log(f" capacity file write failed: {exc}", s.NODE_NAME, level="warning")
 
@@ -6814,13 +6739,9 @@ def build_app(model_module) -> FastAPI:
         aux_task = (asyncio.create_task(_bg_dynamic_aux())
                     if not s.init_cache_client and s.DYNAMIC_SYNC_ENABLED else None)
         yield
-        s.fill_cancel.set()
+        await _explanations.close()
         if task is not None:
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
         if aux_task is not None:
             aux_task.cancel()
             try:
@@ -6839,13 +6760,7 @@ def build_app(model_module) -> FastAPI:
                 await dynamic_task
             except asyncio.CancelledError:
                 pass
-        # HTTP observers can finish before their useful shared computation.
-        # Drain outer cache leaders first; they may still need model leaders,
-        # explanation capture and live DB engines to publish their result.
-        await drain_singleflight()
-        if s.runtime_coordinator is not None:
-            await s.runtime_coordinator.drain()
-        await _explanations.close()
+        s.fill_cancel.set()
         _remove_capacity_file()
         if s.runtime_coordinator is not None:
             s.runtime_coordinator.shutdown()
@@ -6907,9 +6822,7 @@ def build_app(model_module) -> FastAPI:
                 "cache_storage":      "SUPER_*",
                 "cache_table":        s.cache_table,
                 "cache_upstream":     s.cache_upstream_url if not s.compute_worker else None,
-                "cache_upstream_timeout": min(s.CACHE_UPSTREAM_TIMEOUT, request_seconds()),
-                "cache_upstream_configured_timeout": s.CACHE_UPSTREAM_TIMEOUT,
-                "cache_singleflight": singleflight_status(),
+                "cache_upstream_timeout": s.CACHE_UPSTREAM_TIMEOUT,
                 "last_reload":        s.last_reload.isoformat() if s.last_reload else None,
                 "last_rebuild":       s.last_rebuild.isoformat() if s.last_rebuild else None,
                 "dynamic_dataset":      dict(s.dynamic_status),
@@ -6944,8 +6857,6 @@ def build_app(model_module) -> FastAPI:
     # ── _build_narrative ──────────────────────────────────────────────────────────
 
     def _build_narrative(payload: dict, date_str: str, day_flag: int, calc_type: int) -> list[str]:
-        from request_runtime import check_deadline
-        check_deadline()
         if not payload:
             return ["Нет данных для текущей даты."]
         target_date = _parse_date(date_str)
@@ -6965,16 +6876,8 @@ def build_app(model_module) -> FastAPI:
 
         groups: dict[tuple, dict] = {}
         unmatched: dict[str, float] = {}
-        # Preserve the first matching context in insertion order, exactly as
-        # the previous per-group scans did. This request-local index avoids
-        # quadratic narrative work on the event loop; no snapshot is mutated.
-        first_context = {}
-        for key, info in s.ctx_index.items():
-            first_context.setdefault(key[0], info)
 
-        for position, (wc, val) in enumerate(payload.items()):
-            if position % 256 == 0:
-                check_deadline()
+        for wc, val in payload.items():
             m = _wc_pat.match(wc)
             if not m:
                 unmatched[wc] = val
@@ -6993,13 +6896,17 @@ def build_app(model_module) -> FastAPI:
                 if not label:
                     label = s._label_cache.get(ctx_id)
                 if not label:
-                    info = first_context.get(ctx_id)
-                    if info is not None:
-                        label = _build_label_from_row(info, ctx_id)
+                    for key, info in s.ctx_index.items():
+                        if key[0] == ctx_id:
+                            label = _build_label_from_row(info, ctx_id)
+                            break
                 if not label:
                     label = f"ctx_id={ctx_id}"
-                info = first_context.get(ctx_id)
-                occ = info.get("occurrence_count", 0) if info is not None else 0
+                occ = 0
+                for key, info in s.ctx_index.items():
+                    if key[0] == ctx_id:
+                        occ = info.get("occurrence_count", 0)
+                        break
                 groups[gk] = {"ctx_id": ctx_id, "shift": shift, "label": label,
                                "occ": occ, "t1": {}, "ext": {}}
             g = groups[gk]
@@ -7019,8 +6926,6 @@ def build_app(model_module) -> FastAPI:
         lines.append("")
 
         for i, g in enumerate(sorted_groups, 1):
-            if i % 256 == 0:
-                check_deadline()
             lines.append(f'{i}. "{g["label"]}" — {_shift_label(g["shift"], day_flag)}')
 
         lines.append("")
@@ -7028,8 +6933,6 @@ def build_app(model_module) -> FastAPI:
         lines.append("")
 
         for i, g in enumerate(sorted_groups, 1):
-            if i % 256 == 0:
-                check_deadline()
             tl      = _shift_label(g["shift"], day_flag)
             t1_sum  = round(sum(g["t1"].values()),  6) if g["t1"]  else None
             ext_sum = round(sum(g["ext"].values()), 6) if g["ext"] else None
@@ -7138,12 +7041,8 @@ def build_app(model_module) -> FastAPI:
 
     from brain_explanations.provenance import final_request, final_requested
 
-    from request_runtime import request_budget, request_seconds
-
     @app.get("/values")
     @final_request
-    @request_budget(lambda error: send_error_trace(error, node=s.NODE_NAME, script='get_values'),
-                    timeout=lambda:s.VALUES_REQUEST_TIMEOUT, work_timeout=lambda:s.VALUES_WORK_TIMEOUT)
     async def ep_values(
         pair: int = Query(1), day: int = Query(1),
         date: str = Query(...),
@@ -7152,7 +7051,6 @@ def build_app(model_module) -> FastAPI:
         param: str = Query(""),
         _cache_hop: int = Query(0, ge=0, le=1, include_in_schema=False),
         _explain: bool = Query(False, include_in_schema=False),
-        request: Request = None,
     ):
         if s.TYPES_RANGE and type not in s.TYPES_RANGE:
             return err_response(f"type={type} не входит в TYPES_RANGE={s.TYPES_RANGE}")
@@ -7218,7 +7116,7 @@ def build_app(model_module) -> FastAPI:
             return resp
         except Exception as e:
             send_error_trace(e, node=s.NODE_NAME, script="get_values")
-            return err_response(str(e) or type(e).__name__+': service operation failed without a message')
+            return err_response(str(e))
 
     @app.post("/compute_batch")
     async def ep_compute_batch(
@@ -8046,7 +7944,6 @@ def build_app(model_module) -> FastAPI:
             dataset_index_dict2 = {
                 "dates": s.dataset_dates,
                 "by_key": s.dataset_by_key,
-                "native_snapshot_token": s.dataset_by_key,
                 "key_dates": s.dataset_key_dates,
                 "key_field": s.dataset_key_field,
                 "np_rates": _np2,
@@ -8172,7 +8069,6 @@ def build_app(model_module) -> FastAPI:
                         dataset_index_dict3 = {
                             "dates": s.dataset_dates,
                             "by_key": s.dataset_by_key,
-                            "native_snapshot_token": s.dataset_by_key,
                             "key_dates": s.dataset_key_dates,
                             "key_field": s.dataset_key_field,
                             "np_rates": _np3,

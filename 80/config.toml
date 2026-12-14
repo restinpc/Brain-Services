@@ -26,12 +26,7 @@ ml_batch_size = 2000
 batch_model_size = 1000
 
 [runtime]
-model_compute_concurrency = 2
-model_compute_queue = 8
-proxy_queue_limit = 8
-http_inflight_limit = 10
-values_request_timeout = 120
-values_work_timeout = 180
+model_compute_concurrency = 0
 
 [dataset]
 parser_table = "brain_cnn_news"
