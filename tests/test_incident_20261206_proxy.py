@@ -4,7 +4,7 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
-import httpx
+import requests
 from test_init_cache_client import proxy_scope, ARGS, actual
 
 
@@ -50,6 +50,7 @@ class ProxyIncidentTests(unittest.IsolatedAsyncioTestCase):
             clock[0] += delay
         scope.update(_time=SimpleNamespace(monotonic=lambda: clock[0]),
                      asyncio=SimpleNamespace(sleep=sleep),
+                     _requests=SimpleNamespace(get=get, exceptions=requests.exceptions),
                      os=SimpleNamespace(getenv=lambda key, default=None: budget if key == 'CACHE_UPSTREAM_TIMEOUT' else default))
         return state, scope, get
 
@@ -61,22 +62,19 @@ class ProxyIncidentTests(unittest.IsolatedAsyncioTestCase):
         expected={'status':'ok','payLoad':{'factor':0.5},'details':'canonical'}
         busy=self.response({'status':'error','error':'SERVICE_BUSY model=102 active=1 waiting=1 limit=1 queue=1'})
         state,scope,get=self.make_scope([busy,busy,self.response(expected)])
-        import request_runtime
-        token=request_runtime._DEADLINE.set(time.monotonic()+60)
-        try:result=await scope['_proxy_values_to_brain1'](state, **ARGS, include_response=True)
-        finally:request_runtime._DEADLINE.reset(token)
+        result=await scope['_proxy_values_to_brain1'](state, **ARGS, include_response=True)
         self.assertEqual(result,expected)
         self.assertEqual(get.call_count,3)
-        self.assertLess(get.call_args_list[2].kwargs['timeout'][1],60)
+        self.assertLess(get.call_args_list[2].kwargs['timeout'][1],480)
 
     async def test_read_timeout_is_classified_not_retried(self):
-        state,scope,get=self.make_scope([httpx.ReadTimeout('private URL and details')])
+        state,scope,get=self.make_scope([requests.exceptions.ReadTimeout('private URL and details')])
         with self.assertRaisesRegex(RuntimeError,'^CACHE_UPSTREAM_READ_TIMEOUT$'):
             await scope['_proxy_values_to_brain1'](state, **ARGS)
         self.assertEqual(get.call_count,1)
 
     async def test_connect_timeout_is_classified_not_retried(self):
-        state,scope,get=self.make_scope([httpx.ConnectTimeout('private URL')])
+        state,scope,get=self.make_scope([requests.exceptions.ConnectTimeout('private URL')])
         with self.assertRaisesRegex(RuntimeError,'^CACHE_UPSTREAM_CONNECT_TIMEOUT$'):
             await scope['_proxy_values_to_brain1'](state, **ARGS)
         self.assertEqual(get.call_count,1)

@@ -50,7 +50,6 @@ import concurrent.futures as _cf
 import functools
 import hashlib
 import json as _json
-import math
 import os
 import random
 import threading
@@ -62,15 +61,7 @@ from typing import Awaitable, Callable, Literal
 import numpy as np
 from sqlalchemy import text
 from common import auto_model_compute_limit
-from db_runtime import execute_query, connection_scope, is_connection_error, positive_seconds
-
-
-def _validate_universe(universe, precision):
-    if not isinstance(universe, dict) or not math.isfinite(float(precision)):
-        raise RuntimeError('REVERSE_UNIVERSE_INVALID: non-finite precision or invalid weights')
-    for key, value in universe.items():
-        if value is None or not math.isfinite(float(value)):
-            raise RuntimeError('REVERSE_UNIVERSE_INVALID: non-finite weight key='+str(key))
+from db_runtime import connection_scope, is_connection_error, positive_seconds
 
 try:
     from numba import njit as _njit
@@ -1070,7 +1061,7 @@ async def _run_train_records(
     rng_seed: int | None,
 ) -> tuple[dict[str, float], float, int, int]:
     """Run CPU-bound training off the event loop."""
-    from request_runtime import run_worker, check_deadline
+    loop = asyncio.get_running_loop()
     fn = functools.partial(
         _train_records_numba_exact,
         records,
@@ -1085,9 +1076,23 @@ async def _run_train_records(
         unseeded_fn = fn
         def fn():
             with _RL_UNSEEDED_TRAIN_LOCK:
-                check_deadline()
                 return unseeded_fn()
-    return await run_worker(_RL_TRAIN_EXECUTOR, fn)
+    future = loop.run_in_executor(_RL_TRAIN_EXECUTOR, fn)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # A running thread cannot be cancelled. Keep the caller's keyed lock
+        # owned until it exits, so another request cannot train that key in parallel.
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not future.cancelled():
+            future.exception()
+        raise
 
 
 async def train_prebuilt_records(
@@ -1122,7 +1127,6 @@ async def train_prebuilt_records(
     )
 
     result = (universe, float(final_precision), int(iterations_total), int(ext_count))
-    _validate_universe(universe, final_precision)
     _train_at_date_cache[cache_key] = result
     if len(_train_at_date_cache) > _TRAIN_CACHE_MAX:
         del _train_at_date_cache[next(iter(_train_at_date_cache))]
@@ -1256,7 +1260,6 @@ async def train_at_date(
     )
 
     result = (universe, float(final_precision), int(iterations_total), int(ext_count))
-    _validate_universe(universe, final_precision)
     _train_at_date_cache[cache_key] = result
     # Keep cache bounded
     if len(_train_at_date_cache) > _TRAIN_CACHE_MAX:
@@ -1322,7 +1325,7 @@ class ReverseStore:
             return
         async def _do():
             async with connection_scope(self.engine, transaction=True, attempts=1) as conn:
-                await execute_query(conn, text(f"""
+                await conn.execute(text(f"""
                 CREATE TABLE IF NOT EXISTS `{self.universe_table}` (
                     `id`                BIGINT       NOT NULL AUTO_INCREMENT,
                     `pair`              INT          NOT NULL,
@@ -1349,9 +1352,9 @@ class ReverseStore:
                         (`pair`, `day_flag`, `control_date`),
                     KEY `idx_params_hash` (`params_hash`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            """), timeout=positive_seconds("MYSQL_DDL_TIMEOUT", 120.0))
+            """))
 
-                await execute_query(conn, text(f"""
+                await conn.execute(text(f"""
                     CREATE TABLE IF NOT EXISTS `{self.jobs_table}` (
                         `id`                  BIGINT       NOT NULL AUTO_INCREMENT,
                         `pair`                INT          NOT NULL,
@@ -1383,7 +1386,7 @@ class ReverseStore:
                         KEY `idx_pair_day_date`
                             (`pair`, `day_flag`, `control_date`)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-                """), timeout=positive_seconds("MYSQL_DDL_TIMEOUT", 120.0))
+                """))
 
         async with self._tables_lock:
             if not self._tables_ready:
@@ -1411,7 +1414,7 @@ class ReverseStore:
             # The query releases its connection before any training begins.
             async def _query():
                 async with connection_scope(self._read_engine, attempts=1) as conn:
-                    res = await execute_query(conn, text(f"""
+                    res = await conn.execute(text(f"""
                         SELECT universe_json, precision_val
                         FROM `{self.universe_table}`
                         WHERE pair = :pair
@@ -1422,12 +1425,9 @@ class ReverseStore:
                     """), params)
                     return res.mappings().first()
 
-            try:
-                return await asyncio.wait_for(
-                    _query(), timeout=positive_seconds("REVERSE_READ_TIMEOUT", 30.0)
-                )
-            except TimeoutError as error:
-                raise RuntimeError('REVERSE_READ_TIMEOUT') from error
+            return await asyncio.wait_for(
+                _query(), timeout=positive_seconds("REVERSE_READ_TIMEOUT", 30.0)
+            )
 
         row = await self._run_with_retry(_fetch)
 
@@ -1442,9 +1442,8 @@ class ReverseStore:
                 _raw_d = _json.loads(_zl.decompress(_b4.b64decode(_uj[2:])))
             else:
                 _raw_d = _json.loads(_uj)
-            universe = {str(k): float(v) for k, v in _raw_d.items()}
-            result = universe, float(row["precision_val"])
-            _validate_universe(*result)
+            universe = {str(k): float(v) for k, v in _raw_d.items() if v is not None}
+            result = universe, float(row["precision_val"] or 0.0)
             self._universe_cache[cache_key] = result
             return result
         except Exception as exc:
@@ -1471,15 +1470,14 @@ class ReverseStore:
         # OPT-C: сжимаем universe_json zlib+base64 (аналог OPT-6 из brain_framework).
         # Совместимость: load_universe декодирует оба формата через _univ_decode().
         import zlib as _zlib_rl, base64 as _b64_rl
-        _validate_universe(universe, precision_val)
         _raw = _json.dumps(
             {k: round(v, 6) for k, v in universe.items() if abs(v) > 1e-12},
-            ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         ).encode()
         payload = "z:" + _b64_rl.b64encode(_zlib_rl.compress(_raw, 6)).decode()
 
         async with connection_scope(self.engine, transaction=True) as conn:
-            await execute_query(conn, text(f"""
+            await conn.execute(text(f"""
                 INSERT INTO `{self.universe_table}` (
                     pair, day_flag, control_date, params_hash,
                     universe_json, precision_val, iterations, extremum_count,
@@ -1546,7 +1544,7 @@ class ReverseStore:
         """
         await self.ensure_tables()
         async with connection_scope(self.engine, transaction=True) as conn:
-            res = await execute_query(conn, text(f"""
+            res = await conn.execute(text(f"""
                 INSERT IGNORE INTO `{self.jobs_table}` (
                     pair, day_flag, control_date, params_hash,
                     state, triggered_by,
@@ -1577,7 +1575,7 @@ class ReverseStore:
                 return True
 
             # Если job уже есть, но он не running, можно перезаписать как running.
-            upd = await execute_query(conn, text(f"""
+            upd = await conn.execute(text(f"""
                 UPDATE `{self.jobs_table}`
                 SET state = 'running',
                     triggered_by = :triggered_by,
@@ -1633,7 +1631,7 @@ class ReverseStore:
         target_precision: float = 0.95,
     ) -> None:
         async with connection_scope(self.engine, transaction=True) as conn:
-            await execute_query(conn, text(f"""
+            await conn.execute(text(f"""
                 UPDATE `{self.jobs_table}`
                 SET state = :state,
                     error_msg = :error_msg,

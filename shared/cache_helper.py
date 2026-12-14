@@ -23,8 +23,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy import text
 from sqlalchemy.exc import InternalError, OperationalError
-from db_runtime import execute_query, connection_scope, is_connection_error
-from request_runtime import BoundedSingleFlight, invoke_callback
+from db_runtime import connection_scope, is_connection_error
 
 log = logging.getLogger(__name__)
 
@@ -36,16 +35,11 @@ _ENGINE_DB_SEMS = weakref.WeakKeyDictionary()
 # Per-process single-flight for identical /values cache misses.
 # Only coordinates execution; it does not transform/re-serialize the leader result.
 _MISS_FLIGHTS: dict[tuple, asyncio.Task] = {}
-_BOUNDED_MISS_FLIGHTS = BoundedSingleFlight(tasks=_MISS_FLIGHTS)
 _MISS_FLIGHTS_GUARD: asyncio.Lock | None = None
 # Empty is a negative cache entry, never perpetual proof of no inputs.
 _EMPTY_CHECKED = OrderedDict()
 _EMPTY_RECHECK_SECONDS = 60.0
 _EMPTY_CHECKED_MAX = 4096
-
-
-def singleflight_status():
-    return _BOUNDED_MISS_FLIGHTS.snapshot()
 
 
 def _get_miss_flights_guard() -> asyncio.Lock:
@@ -61,7 +55,21 @@ async def _run_singleflight(key: tuple, factory):
     The returned top-level response is shallow-copied per waiter because brain_framework appends
     a ``details`` field to the response after cached_values() returns.
     """
-    response = await _BOUNDED_MISS_FLIGHTS.run(key, factory)
+    async with _get_miss_flights_guard():
+        task = _MISS_FLIGHTS.get(key)
+        if task is None:
+            task = asyncio.create_task(factory())
+            _MISS_FLIGHTS[key] = task
+
+            def _cleanup(done_task, *, _key=key):
+                if _MISS_FLIGHTS.get(_key) is done_task:
+                    _MISS_FLIGHTS.pop(_key, None)
+                if not done_task.cancelled():
+                    done_task.exception()
+
+            task.add_done_callback(_cleanup)
+
+    response = await asyncio.shield(task)
     return dict(response)
 
 # Имя таблицы кеша по умолчанию (используется старым кодом без table_name)
@@ -212,7 +220,7 @@ async def ensure_cache_table(
     brain_framework передаёт s.cache_table = "vlad_values_cache_svc{PORT}".
     """
     async with connection_scope(engine_vlad) as conn:
-        result = await execute_query(conn, text("""
+        result = await conn.execute(text("""
             SELECT COUNT(*) FROM information_schema.tables
             WHERE table_schema = DATABASE() AND table_name = :tbl
         """), {"tbl": table_name})
@@ -220,7 +228,7 @@ async def ensure_cache_table(
 
     if not exists:
         async with connection_scope(engine_vlad, transaction=True) as conn:
-            await execute_query(conn, text(_ddl_for_table(table_name)), timeout=120.0)
+            await conn.execute(text(_ddl_for_table(table_name)))
         log.info(f" {table_name} создана")
     else:
         log.debug(f"{table_name} уже существует")
@@ -228,7 +236,7 @@ async def ensure_cache_table(
 
 async def load_service_url(engine_super: AsyncEngine, service_id: int) -> str:
     async with connection_scope(engine_super) as conn:
-        row = (await execute_query(conn,
+        row = (await conn.execute(
             text("SELECT url FROM brain_service WHERE id = :sid"),
             {"sid": service_id},
         )).fetchone()
@@ -266,7 +274,7 @@ async def _cache_get(
 
     async def _attempt() -> dict | None:
         async with connection_scope(engine_vlad) as conn:
-            row = (await execute_query(conn, query, params)).fetchone()
+            row = (await conn.execute(query, params)).fetchone()
             if not row or not row[0]:
                 return None
             # Both legacy JSON and zlib+base64 remain supported.
@@ -304,7 +312,7 @@ async def _cache_set(
     """
     INSERT IGNORE в кеш.
 
-    При transport/COMMIT ошибке запись не повторяется: исход может быть неизвестен.
+    При InternalError — инвалидируем соединение + retry.
     При OperationalError 1205/1213 (Lock wait timeout / Deadlock) —
       короткий jitter-sleep + retry.
     """
@@ -331,7 +339,7 @@ async def _cache_set(
 
     async def _attempt() -> None:
         async with connection_scope(engine_vlad, transaction=True) as conn:
-            await execute_query(conn, insert_sql, row_params)
+            await conn.execute(insert_sql, row_params)
 
     sem = await get_db_sem(engine_vlad)
     for attempt in range(1, 4):
@@ -340,11 +348,14 @@ async def _cache_set(
                 await _attempt()
             return
         except InternalError as e:
-            # connection_scope retries only before application SQL. At this
-            # boundary a transport error can be a lost COMMIT acknowledgement;
-            # do not replay even an idempotent cache write with unknown outcome.
-            log.warning("cache_set outcome requires readback: %s", type(e).__name__)
-            raise
+            if not is_connection_error(e):
+                raise
+            if attempt < 3:
+                log.warning(f"cache_set InternalError attempt {attempt}, retry: {e}")
+                await asyncio.sleep(0.05 * attempt)
+            else:
+                log.warning("cache_set retry exhausted: %s", type(e).__name__)
+                raise
         except OperationalError as e:
             orig_args = getattr(e.orig, "args", (None,))
             err_code  = orig_args[0] if orig_args else None
@@ -439,7 +450,11 @@ async def cached_values(
                 return err_response(msg)
 
             try:
-                result = await invoke_callback(miss_fn)
+                upstream_call = miss_fn()
+                if asyncio.iscoroutine(upstream_call):
+                    result = await upstream_call
+                else:
+                    result = await asyncio.to_thread(lambda: upstream_call)
             except Exception as exc:
                 msg = (
                     f"Upstream cache fallback failed: {exc} | pair={pair} day={day} "
@@ -460,7 +475,12 @@ async def cached_values(
         # 3. MISS на compute-worker — вычисляем локально и сохраняем в SUPER_* кеш.
         log.debug(f"MISS pair={pair} day={day} date={date} params={extra_params}")
 
-        result = await invoke_callback(compute_fn)
+        callable_result = compute_fn()
+
+        if asyncio.iscoroutine(callable_result):
+            result = await callable_result
+        else:
+            result = await asyncio.to_thread(lambda: callable_result)
 
         if result is None:
             msg = f"Computation returned None | date={date!r} pair={pair} day={day} params={extra_params}"

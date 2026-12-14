@@ -172,14 +172,13 @@ def _database_url(prefix: str, default_database: str = ""):
 
 def _service_engine(prefix: str, *, size: int, overflow: int, database: str = ""):
     from sqlalchemy.ext.asyncio import create_async_engine
-    from db_runtime import install_disconnect_handler, positive_seconds, mysql_conversions
+    from db_runtime import install_disconnect_handler, positive_seconds
     engine = create_async_engine(
         _database_url(prefix, database),
         pool_size=size, max_overflow=overflow,
         pool_pre_ping=True, pool_recycle=900,
         pool_timeout=positive_seconds("MYSQL_POOL_TIMEOUT", 30.0),
-        connect_args={"connect_timeout": positive_seconds("MYSQL_CONNECT_TIMEOUT", 10.0),
-                      "conv": mysql_conversions()},
+        connect_args={"connect_timeout": positive_seconds("MYSQL_CONNECT_TIMEOUT", 10.0)},
         echo=False,
     )
     install_disconnect_handler(engine)
