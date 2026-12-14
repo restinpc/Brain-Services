@@ -64,6 +64,8 @@ _SINGLE_FLIGHTS: dict[tuple, Future] = {}
 _BATCH_CACHE = OrderedDict()
 _BATCH_CACHE_MAX = 1
 _BATCH_FLIGHTS: dict[tuple, Future] = {}
+_NATIVE_PREP_CACHE = OrderedDict()
+_NATIVE_PREP_FLIGHTS: dict[tuple, Future] = {}
 
 # Bounded cache for exact timestamp -> first index lookups in immutable
 # np_rates snapshots.  Brain Framework refreshes rates with np.append(), so a
@@ -1276,8 +1278,24 @@ def _aggregate_analogs_by_var(
     stop_index: int | None = None,
     initial_stats: dict | None = None,
     prepared: tuple[list[datetime | None], np.ndarray] | None = None,
+    rate_index: tuple | None = None,
+    native_cache: dict | None = None,
 ) -> dict[int, tuple[float, float, int, float, float, float]]:
     """Aggregate historical outcomes once while maintaining all var subsets."""
+    from request_runtime import check_deadline
+    check_deadline()
+    if native_cache is not None:
+        try:
+            from analog_native import aggregate
+        except ImportError:
+            pass
+        else:
+            native = aggregate(analog_rows, analog_dates, target_date,
+                current_event_time, shift, is_daily, np_rates, ext_name,
+                start_index, stop_index, initial_stats, native_cache,
+                _var_eligibility_mask)
+            if native is not None:
+                return native
     end = bisect.bisect_left(analog_dates, target_date)
     if stop_index is not None:
         end = min(end, stop_index)
@@ -1296,8 +1314,10 @@ def _aggregate_analogs_by_var(
 
     unit = timedelta(days=1) if is_daily else timedelta(hours=1)
     prepared_frames, prepared_masks = prepared if prepared is not None else (None, None)
-    date_to_idx = _rate_timestamp_first_index(dates_ns)
+    date_to_idx = _rate_timestamp_first_index(dates_ns) if rate_index is None else rate_index[0]
     for j in range(start_index, end):
+        if j % 256 == 0:
+            check_deadline()
         analog_dt = analog_dates[j]
         if analog_dt == current_event_time:
             continue
@@ -1372,7 +1392,10 @@ def _compute_all_slots_for_date(
     target_date: datetime,
     dataset_index: dict,
     _batch_prefixes: dict | None = None,
+    _batch_native: dict | None = None,
 ) -> dict[tuple[int, int], dict[str, float]]:
+    from request_runtime import check_deadline
+    check_deadline()
     outputs = {(t, v): {} for t in TYPES_RANGE for v in VAR_RANGE}
     if target_date < _nlp_cfg()["train_cutoff"]:
         return outputs
@@ -1387,6 +1410,10 @@ def _compute_all_slots_for_date(
     np_rates = di.get("np_rates")
     if not by_key or not key_dates or not ctx_reverse or not np_rates:
         return outputs
+    # One immutable lookup per prediction, rather than one locked global LRU
+    # access per current-row/shift aggregate. The exact first-duplicate mapping
+    # and fallback for foreign rate arrays remain unchanged.
+    rate_index = (_rate_timestamp_first_index(np_rates.get('dates_ns')),)
 
     is_daily = bool(di.get("is_daily"))
     unit_seconds = 86400 if is_daily else 3600
@@ -1405,6 +1432,7 @@ def _compute_all_slots_for_date(
     )
     prefixes = {}
     prepared_by_type = {}
+    native_cache = {} if _batch_native is None else _batch_native
 
     for row in current:
         event_dt = row.get("date") or row.get("date_dt")
@@ -1455,6 +1483,8 @@ def _compute_all_slots_for_date(
                 is_daily=is_daily, np_rates=np_rates, ext_name=ext_name,
                 stop_index=prefix_end, prepared=prepared,
                 start_index=start_index, initial_stats=initial_stats,
+                rate_index=rate_index,
+                native_cache=native_cache,
             )
             if batch_key is not None:
                 _batch_prefixes[batch_key] = (prefix_end, prefix)
@@ -1464,6 +1494,8 @@ def _compute_all_slots_for_date(
             analog_rows, analog_dates, target_date, event_dt, shift,
             is_daily=is_daily, np_rates=np_rates, ext_name=ext_name,
             start_index=prefix_end, initial_stats=prefix, prepared=prepared,
+            rate_index=rate_index,
+            native_cache=native_cache,
         )
 
         for var in VAR_RANGE:
@@ -1516,19 +1548,30 @@ def _runtime_cache_token(dataset: list[dict], dataset_index: dict, target_dates:
 
 def _cached_cube(cache, flights, limit, key, compute):
     """Share one exact snapshot calculation across simultaneous type/var requests."""
+    from request_runtime import SharedWorkerBudget, check_deadline
+    check_deadline()
     with _CACHE_LOCK:
         cached = cache.get(key)
         if cached is not None:
             cache.move_to_end(key)
             return cached
-        flight = flights.get(key)
-        owner = flight is None
+        entry = flights.get(key)
+        owner = entry is None
         if owner:
-            flight = flights[key] = Future()
-    if not owner:
-        return flight.result()
+            entry = flights[key] = (Future(), SharedWorkerBudget())
+        flight, budget = entry
+        subscriber = budget.join()
     try:
-        result = compute()
+        if not owner:
+            while True:
+                check_deadline()
+                try:
+                    return flight.result(timeout=.05)
+                except TimeoutError:
+                    if flight.done():
+                        raise
+        with budget.activate():
+            result = compute()
         with _CACHE_LOCK:
             cache[key] = result
             cache.move_to_end(key)
@@ -1537,11 +1580,14 @@ def _cached_cube(cache, flights, limit, key, compute):
         flight.set_result(result)
         return result
     except BaseException as error:
-        flight.set_exception(error)
+        if owner:
+            flight.set_exception(error)
         raise
     finally:
-        with _CACHE_LOCK:
-            flights.pop(key, None)
+        budget.leave(subscriber)
+        if owner:
+            with _CACHE_LOCK:
+                flights.pop(key, None)
 
 
 def model(
@@ -1567,9 +1613,22 @@ def model(
     token = _runtime_cache_token(dataset, di) + (int(date.timestamp()),)
     all_slots = _cached_cube(
         _SINGLE_CACHE, _SINGLE_FLIGHTS, _SINGLE_CACHE_MAX, token,
-        lambda: _compute_all_slots_for_date(dataset, date, di),
+        lambda: _compute_all_slots_for_date(dataset, date, di, _batch_native=_native_cache_for(di)),
     )
     return dict(all_slots.get((calc_type, calc_var), {}))
+
+
+def _native_cache_for(di):
+    # Framework publishes copy-on-write groups. Standalone/foreign callers
+    # without this ownership contract keep the original batch-local path.
+    owner = di.get('native_snapshot_token')
+    if owner is None or owner is not di.get('by_key'):
+        return {}
+    import analog_native
+    key = (id(owner), id(di.get('key_dates')), id(di.get('full_dataset')), bool(di.get('is_daily')))
+    prepared = _cached_cube(_NATIVE_PREP_CACHE, _NATIVE_PREP_FLIGHTS, 1, key,
+                           lambda: analog_native.prepare_snapshot(di, _var_eligibility_mask))
+    return analog_native.batch_cache(prepared)
 
 
 def batch_model(
@@ -1603,11 +1662,12 @@ def batch_model(
         # This cache belongs only to this batch's pinned dataset/rates snapshot.
         # Extending original row-order sums keeps every FP64 operation unchanged.
         prefixes = {}
+        native_cache = _native_cache_for(di)
         # ReverseStore may request newest-first providers. Reuse the existing
         # monotone prefix internally; the public mapping retains caller order.
         compute_dates = sorted(dates) if all(dt.tzinfo is None for dt in dates) else dates
         for dt in compute_dates:
-            for slot, value in _compute_all_slots_for_date(dataset, dt, di, prefixes).items():
+            for slot, value in _compute_all_slots_for_date(dataset, dt, di, prefixes, native_cache).items():
                 cube[slot][dt] = value
         return cube
 

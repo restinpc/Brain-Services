@@ -30,7 +30,7 @@ def auto_model_compute_limit() -> int:
 
 
 def write_service_capacity(service_id, port, model_limit, *, http_inflight_limit=None,
-                           model_queue_limit=0, framework_version='legacy') -> str:
+                           model_queue_limit=0, framework_version='legacy', values_request_timeout=None) -> str:
     """Publish the existing PHP admission ABI atomically; no service bootstrap."""
     service_id, port, model_limit = int(service_id), int(port), int(model_limit)
     http_limit = model_limit if http_inflight_limit is None else int(http_inflight_limit)
@@ -42,6 +42,9 @@ def write_service_capacity(service_id, port, model_limit, *, http_inflight_limit
     payload = dict(service_id=service_id, port=port, pid=os.getpid(),
                    framework_version=str(framework_version), model_compute_concurrency=model_limit,
                    http_inflight_limit=http_limit, model_queue_limit=queue_limit)
+    if values_request_timeout is not None:
+        from request_runtime import positive_budget
+        payload['values_request_timeout'] = positive_budget(values_request_timeout, 'HTTP budget', 3600)
     try:
         with open(tmp, 'w', encoding='utf-8') as fh:
             json.dump(payload, fh, separators=(',', ':'))
@@ -172,13 +175,14 @@ def _database_url(prefix: str, default_database: str = ""):
 
 def _service_engine(prefix: str, *, size: int, overflow: int, database: str = ""):
     from sqlalchemy.ext.asyncio import create_async_engine
-    from db_runtime import install_disconnect_handler, positive_seconds
+    from db_runtime import install_disconnect_handler, positive_seconds, mysql_conversions
     engine = create_async_engine(
         _database_url(prefix, database),
         pool_size=size, max_overflow=overflow,
         pool_pre_ping=True, pool_recycle=900,
         pool_timeout=positive_seconds("MYSQL_POOL_TIMEOUT", 30.0),
-        connect_args={"connect_timeout": positive_seconds("MYSQL_CONNECT_TIMEOUT", 10.0)},
+        connect_args={"connect_timeout": positive_seconds("MYSQL_CONNECT_TIMEOUT", 10.0),
+                      "conv": mysql_conversions()},
         echo=False,
     )
     install_disconnect_handler(engine)

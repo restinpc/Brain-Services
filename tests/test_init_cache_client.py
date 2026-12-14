@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'shared/brain_framework.py'
@@ -69,9 +69,12 @@ class Coordinator:
     def __init__(self):
         self.calls = 0
 
-    async def run_proxy(self, callback):
+    async def run_proxy_async(self, callback):
         self.calls += 1
-        return callback()
+        return await callback()
+
+    async def singleflight(self, key, factory):
+        return await factory()
 
 
 def proxy_scope(data):
@@ -84,6 +87,18 @@ def proxy_scope(data):
                    os=SimpleNamespace(getenv=lambda key, default=None: default),
                    _time=SimpleNamespace(monotonic=lambda: 0.0),
                    _requests=SimpleNamespace(get=get))
+    # Mock the new async transport boundary; never send a fixture to production.
+    class Client:
+        def __init__(self, *, timeout, **kwargs): self.timeout = timeout
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def get(self, url, *, params, headers):
+            return get(url, params=params, timeout=(self.timeout.connect,self.timeout.read), headers=headers)
+    original = scope['_proxy_values_to_brain1']
+    async def proxy(*args, **kwargs):
+        with patch('httpx.AsyncClient', Client):
+            return await original(*args, **kwargs)
+    scope['_proxy_values_to_brain1'] = proxy
     return state, scope, get, response
 
 
@@ -143,7 +158,7 @@ class InitCacheClientTests(unittest.IsolatedAsyncioTestCase):
         state.dynamic_poller = object()
         state.DYNAMIC_SYNC_ENABLED = True
         state.fill_cancel = SimpleNamespace(set=Mock())
-        state.runtime_coordinator = SimpleNamespace(shutdown=Mock())
+        state.runtime_coordinator = SimpleNamespace(shutdown=Mock(),drain=AsyncMock())
         for name in ('engine_vlad', 'engine_brain', 'engine_super', 'engine_cache'):
             setattr(state, name, SimpleNamespace(dispose=AsyncMock()))
         scope.update(s=state, custom_snapshot=object(),
@@ -151,7 +166,7 @@ class InitCacheClientTests(unittest.IsolatedAsyncioTestCase):
                      asyncio=SimpleNamespace(create_task=forbidden),
                      _bg_reload=forbidden, _bg_dynamic_dataset=forbidden,
                      _bg_dynamic_rates=forbidden, _bg_dynamic_aux=forbidden,
-                     _write_capacity_file=Mock(), _remove_capacity_file=Mock(),
+                     _write_capacity_file=Mock(), _remove_capacity_file=Mock(),drain_singleflight=AsyncMock(),
                      _BATCH_MODEL_EXECUTOR=SimpleNamespace(shutdown=Mock()))
         scope = actual(['lifespan'], **scope)
         async with asynccontextmanager(scope['lifespan'])(object()):
@@ -160,6 +175,8 @@ class InitCacheClientTests(unittest.IsolatedAsyncioTestCase):
                 loader.assert_awaited_once_with(state)
         state.fill_cancel.set.assert_called_once_with()
         state.runtime_coordinator.shutdown.assert_called_once_with()
+        state.runtime_coordinator.drain.assert_awaited_once_with()
+        scope['drain_singleflight'].assert_awaited_once_with()
 
     async def test_proxy_full_response_preserves_empty_payload_and_details(self):
         data = dict(status='ok', payLoad={}, details={'text': 'B1 canonical'}, extra=17)
@@ -170,7 +187,7 @@ class InitCacheClientTests(unittest.IsolatedAsyncioTestCase):
         response.raise_for_status.assert_called_once_with()
         get.assert_called_once_with('http://B1:9102/values', params={
             'pair': 7, 'day': 1, 'date': ARGS['date'], 'type': 0, 'var': 1,
-            'param': '1', '_cache_hop': 1}, timeout=(5.0, 480.0))
+            'param': '1', '_cache_hop': 1}, timeout=(5.0, 480.0), headers={'X-Brain-Timeout':'479.750'})
 
     async def test_proxy_default_api_still_returns_only_payload(self):
         for payload in ({}, {'value': 1.25}):
@@ -185,6 +202,11 @@ class InitCacheClientTests(unittest.IsolatedAsyncioTestCase):
                 state, scope, _, _ = proxy_scope(data)
                 with self.assertRaises(RuntimeError):
                     await scope['_proxy_values_to_brain1'](state, **ARGS, include_response=True)
+
+    async def test_upstream_blank_error_retains_explicit_failure(self):
+        state,scope,_,_=proxy_scope({'status':'error','error':''})
+        with self.assertRaisesRegex(RuntimeError,'^CACHE_UPSTREAM_ERROR_WITHOUT_MESSAGE$'):
+            await scope['_proxy_values_to_brain1'](state,**ARGS)
 
     async def test_h1_d1_values_proxy_precedes_local_cutoff_revision_and_model(self):
         for day in (0, 1):

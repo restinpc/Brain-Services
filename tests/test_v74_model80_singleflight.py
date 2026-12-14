@@ -30,7 +30,7 @@ class Model80CacheConcurrencyTest(unittest.TestCase):
         calls = []
         lock = threading.Lock()
 
-        def compute(dataset, date, index, _batch_prefixes=None):
+        def compute(dataset, date, index, _batch_prefixes=None, _batch_native=None):
             with lock:
                 calls.append(date)
                 if len(calls) > 1:
