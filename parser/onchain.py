@@ -220,15 +220,21 @@ class BigQuerySource:
             self.client.close()
 
 
-def read_json(http, url: str, params: dict | None = None, *, proxies=None):
+def read_json(http, url: str, params: dict | None = None, *, use_proxy=False):
+    proxies = None
+    if use_proxy:
+        proxy_host = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
+        proxy_port = os.getenv("HTTP_PROXY_PORT", "3128").strip()
+        proxy = f"http://{proxy_host}:{proxy_port}"
+        proxies = {"http": proxy, "https": proxy} if proxy_host else None
     response = http.get(url, params=params, proxies=proxies, timeout=(10, 30))
     if not response.ok:
         raise requests.HTTPError(f"{url} HTTP {response.status_code}", response=response)
     return response.json()
 
 
-def get_json(http, url: str, params: dict | None = None, *, proxies=None) -> dict:
-    data = read_json(http, url, params, proxies=proxies)
+def get_json(http, url: str, params: dict | None = None, *, use_proxy=False) -> dict:
+    data = read_json(http, url, params, use_proxy=use_proxy)
     if not isinstance(data, dict):
         raise RuntimeError(f"{url} вернул неожиданный JSON")
     return data
@@ -256,12 +262,8 @@ def fetch_public(http, dataset: Series, start: date, end: date):
         return ((utc_day(item["x"]), item["y"]) for item in data["values"])
 
     if dataset.feed == "growthepie":
-        proxy_host = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
-        proxy_port = os.getenv("HTTP_PROXY_PORT", "3128").strip()
-        proxy = f"http://{proxy_host}:{proxy_port}"
-        proxies = {"http": proxy, "https": proxy} if proxy_host else None
         data = get_json(http, f"https://api.growthepie.com/v1/metrics/chains/ethereum/{field}.json",
-                        proxies=proxies)
+                        use_proxy=True)
         daily = data["details"]["timeseries"]["daily"]
         fields = daily["types"]
         date_index, value_index = fields.index("unix"), fields.index("value")
@@ -323,7 +325,7 @@ def execution_burn_from_blocks(http, day: date, first: int, last: int) -> int:
             "q": f"id({start_height}..{end_height})",
             "s": "id(asc)",
             "limit": end_height - start_height + 1,
-        })
+        }, use_proxy=True)
         rows = data["data"]
         if [row["id"] for row in rows] != list(range(start_height, end_height + 1)):
             raise ValueError(f"Неполный список блоков Ethereum за {day}: {start_height}–{end_height}")

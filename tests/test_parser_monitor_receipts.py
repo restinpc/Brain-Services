@@ -99,6 +99,41 @@ class ParserMonitorTests(unittest.TestCase):
                 self.assertEqual(get.call_args.kwargs['proxies'],
                                  {'http': 'http://proxy.test:3128', 'https': 'http://proxy.test:3128'})
 
+    def test_burn_proxy_preserves_exact_integer_block_sum_and_coverage(self):
+        blocks = [{'id': 100, 'time': '2026-12-13 00:00:00', 'gas_used': 21000, 'base_fee_per_gas': 1000000001},
+                  {'id': 101, 'time': '2026-12-13 00:00:12', 'gas_used': 22000, 'base_fee_per_gas': 2000000003}]
+        get = Mock(return_value=SimpleNamespace(ok=True, json=lambda: {'data': blocks}))
+        ns = dict(os=os, date=date, BLOCKCHAIR_ETH_BLOCKS='https://api.blockchair.com/ethereum/blocks')
+        definitions('onchain.py', {'execution_burn_from_blocks', 'read_json', 'get_json'}, ns)
+        with patch.dict(os.environ, {'HTTP_PROXY_HOST': 'proxy.test', 'HTTP_PROXY_PORT': '3128'}):
+            total = ns['execution_burn_from_blocks'](SimpleNamespace(get=get), date(2026, 12, 13), 100, 101)
+            self.assertEqual(total, 21000 * 1000000001 + 22000 * 2000000003)
+            self.assertIsInstance(total, int)
+            self.assertEqual(get.call_args.kwargs['proxies']['https'], 'http://proxy.test:3128')
+            blocks.pop()
+            with self.assertRaisesRegex(ValueError, 'Неполный список блоков'):
+                ns['execution_burn_from_blocks'](SimpleNamespace(get=get), date(2026, 12, 13), 100, 101)
+
+    def test_coindesk_primary_and_fallback_keep_proxy_and_http_errors(self):
+        class HttpError(Exception):
+            def __init__(self, response):
+                self.response = response
+        primary = SimpleNamespace(status_code=429, url='https://primary.test/rss')
+        error = HttpError(primary)
+        get = Mock(side_effect=[error, SimpleNamespace(raise_for_status=lambda: None, content=b'<rss/>')])
+        requests = SimpleNamespace(get=get, HTTPError=HttpError, Timeout=TimeoutError, ConnectionError=OSError)
+        ns = dict(requests=requests, time=SimpleNamespace(sleep=Mock()), urlsplit=__import__('urllib.parse', fromlist=['urlsplit']).urlsplit,
+                  RSS_URL=primary.url, FEEDBURNER_RSS_URL='https://fallback.test/rss', REQUEST_TIMEOUT=30,
+                  HTTP_PROXIES={'https': 'http://proxy.test:3128'})
+        definitions('coindesk_crypto_news.py', {'fetch_rss_url', 'fetch_rss_xml'}, ns)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(ns['fetch_rss_xml'](), b'<rss/>')
+        self.assertEqual(get.call_count, 2)
+        self.assertTrue(all(call.kwargs['proxies'] == ns['HTTP_PROXIES'] for call in get.call_args_list))
+        get.side_effect = HttpError(SimpleNamespace(status_code=403, url=primary.url))
+        with self.assertRaises(HttpError):
+            ns['fetch_rss_xml']()
+
 
 if __name__ == '__main__':
     unittest.main()

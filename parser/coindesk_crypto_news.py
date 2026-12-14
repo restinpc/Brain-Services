@@ -50,6 +50,11 @@ RSS_URL = os.getenv("COINDESK_RSS_URL", "https://www.coindesk.com/arc/outboundfe
 FEEDBURNER_RSS_URL = "https://feeds.feedburner.com/CoinDesk"
 REQUEST_TIMEOUT = int(os.getenv("COINDESK_REQUEST_TIMEOUT", "30"))
 DEFAULT_LIMIT = int(os.getenv("COINDESK_MAX_ITEMS", "0"))  # 0 = все элементы RSS
+HTTP_PROXY_HOST = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
+HTTP_PROXY_PORT = os.getenv("HTTP_PROXY_PORT", "3128").strip()
+HTTP_PROXIES = ({"http": f"http://{HTTP_PROXY_HOST}:{HTTP_PROXY_PORT}",
+                 "https": f"http://{HTTP_PROXY_HOST}:{HTTP_PROXY_PORT}"}
+                if HTTP_PROXY_HOST else None)
 
 
 def send_error_trace(exc: Exception, script_name: str = "coindesk_crypto_news.py"):
@@ -260,7 +265,7 @@ def fetch_rss_url(url):
     }
     for attempt in range(3):
         try:
-            response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+            response = requests.get(url, headers=headers, proxies=HTTP_PROXIES, timeout=REQUEST_TIMEOUT)
             response.raise_for_status()
             return response.content
         except (requests.Timeout, requests.ConnectionError):
