@@ -81,6 +81,18 @@ def storage_inputs(row):
     """One compact-input policy for database writes and explicit JSONL export."""
     raw = row.get("raw_payload")
     if isinstance(raw, dict) and raw.get("_encoding_errors"):
+        errors = raw["_encoding_errors"]
+        # Extras is not consumed by any typed GKG input. Preserve its exact
+        # source bytes in the durable diagnostic before compacting the payload.
+        retained = (row.get("provider") == "gdelt"
+                    and row.get("record_type") == "article_metadata"
+                    and isinstance(errors, dict) and set(errors) == {"26"}
+                    and any(e.get("column") == "Extras"
+                            and e.get("error") == "INVALID_UTF8"
+                            and e.get("source_base64") == errors["26"]
+                            for e in row.get("feature_parse_errors") or []))
+        if retained:
+            return feature_payload(row["record_type"], raw)
         raise ValueError("GDELT_INPUT_ENCODING_INVALID record_key="
                          + str(row.get("record_key"))[:64]
                          + " source_sha256=" + digest(raw))
@@ -119,6 +131,12 @@ def record(provider, kind, raw, **fields):
     row["record_key"] = digest([provider, kind, raw])
     errors = row.get("feature_parse_errors") or []
     encoding_errors = raw.get("_encoding_errors") if isinstance(raw, dict) else None
+    if (provider == "gdelt" and kind == "article_metadata"
+            and isinstance(encoding_errors, dict) and set(encoding_errors) == {"26"}):
+        # Do not reinterpret malformed bytes as a guessed character encoding.
+        errors = list(errors) + [{"column": "Extras", "error": "INVALID_UTF8",
+                                  "source_base64": encoding_errors["26"]}]
+        row["feature_parse_errors"] = errors
     projected = feature_payload(kind, raw)
     # Incomplete auxiliary/encoding interpretation retains the original source,
     # following the current canonical ingestion policy. Only complete records
