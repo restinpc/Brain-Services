@@ -833,7 +833,8 @@ def process(args, sink):
                 partial = index.with_suffix(index.suffix + ".part")
                 partial.unlink(missing_ok=True)
                 print("GDELT: обновляем кэш masterfilelist.txt", flush=True)
-                download(session, MANIFEST, partial)
+                if not (args.recent_hours and download_recent_index(session, partial, args.start)):
+                    download(session, MANIFEST, partial)
                 partial.replace(index)
                 print(f"GDELT: кэш обновлён ({index.stat().st_size:,} байт)", flush=True)
         if index is None:
