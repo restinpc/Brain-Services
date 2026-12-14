@@ -17,6 +17,18 @@ exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionD
 
 
 class CapacityMetadataTests(unittest.TestCase):
+    def test_http_budget_published_only_after_validation(self):
+        opened=mock_open()
+        with patch.dict(ns,open=opened),patch.object(os,'fsync'),patch.object(os,'replace'),patch.object(os,'chmod'):
+            ns['write_service_capacity'](80,8942,2,http_inflight_limit=10,model_queue_limit=8,values_request_timeout=120)
+        payload=json.loads(''.join(c.args[0] for c in opened().write.call_args_list))
+        self.assertEqual(payload['values_request_timeout'],120)
+        for invalid in (0,-1,float('nan'),float('inf'),121):
+            opened=Mock()
+            with patch.dict(ns,open=opened),self.assertRaises(ValueError):
+                ns['write_service_capacity'](80,8942,2,values_request_timeout=invalid)
+            opened.assert_not_called()
+
     def test_auto_policy_and_strict_state_remain_general(self):
         with patch.dict(os.environ,{},clear=True),patch.object(os,'sched_getaffinity',return_value=set(range(112)),create=True):
             self.assertEqual(ns['auto_model_compute_limit'](),28)

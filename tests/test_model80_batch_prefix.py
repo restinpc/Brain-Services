@@ -12,13 +12,14 @@ from tests.test_model80_hotloop_candidate import _module_for, _SOURCE
 
 EXTRA = {'_ctx_reverse', '_current_rows', '_previous_direction', '_mode1_score',
          '_add_code', '_compute_all_slots_for_date', '_dataset_token',
-         '_runtime_cache_token', '_cached_cube', 'batch_model'}
+         '_runtime_cache_token', '_cached_cube', '_native_cache_for', 'batch_model'}
 
 
 def module(source=_SOURCE):
     ns = _module_for(source, extra_functions=EXTRA)
     ns.update(TYPES_RANGE=list(range(5)), Future=Future,
               _BATCH_CACHE=OrderedDict(), _BATCH_FLIGHTS={}, _BATCH_CACHE_MAX=1,
+              _NATIVE_PREP_CACHE=OrderedDict(), _NATIVE_PREP_FLIGHTS={},
               _nlp_cfg=lambda: {'train_cutoff': datetime(2000, 1, 1)})
     return ns
 
@@ -29,6 +30,12 @@ class Counted(list):
     def __getitem__(self, key):
         type(self).visits += 1
         return super().__getitem__(key)
+
+    def __iter__(self):
+        # Native preparation visits rows by iteration rather than __getitem__.
+        for value in super().__iter__():
+            type(self).visits += 1
+            yield value
 
 
 def fixture(daily=False, aware=False):
@@ -65,8 +72,8 @@ class Model80BatchPrefixTest(unittest.TestCase):
         Counted.visits=0; start=time.perf_counter()
         expected=[ns['_compute_all_slots_for_date'](source,dt,index) for dt in dates]
         old_visits=Counted.visits;old_seconds=time.perf_counter()-start
-        Counted.visits=0;start=time.perf_counter();prefixes={}
-        actual=[ns['_compute_all_slots_for_date'](source,dt,index,prefixes) for dt in dates]
+        Counted.visits=0;start=time.perf_counter();prefixes={};native_cache={}
+        actual=[ns['_compute_all_slots_for_date'](source,dt,index,prefixes,native_cache) for dt in dates]
         new_seconds=time.perf_counter()-start;new_visits=Counted.visits
         self.assertEqual(pickle.dumps(actual,protocol=5),pickle.dumps(expected,protocol=5))
         self.assertTrue(any(sum(map(len,cube.values())) for cube in actual),'Vacuous outputs')
