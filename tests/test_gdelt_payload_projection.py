@@ -60,6 +60,7 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
     def test_jsonl_uses_the_same_compact_policy_without_mutating_identity(self):
         import io
         store = object.__new__(writer.NewsSink)
+        store.args = types.SimpleNamespace(recent_hours=0)
         store.out = io.StringIO()
         raw = {"Confidence": "75", "MentionDocTone": "-0.0", "unused_blob": "not-retained"}
         row = writer.record("gdelt", "mention", raw,
@@ -74,6 +75,7 @@ class GdeltPayloadProjectionTests(unittest.TestCase):
     def test_jsonl_rejects_undecodable_input_before_persisting_source(self):
         import io
         store = object.__new__(writer.NewsSink)
+        store.args = types.SimpleNamespace(recent_hours=0)
         store.out = io.StringIO()
         row = writer.record("gdelt", "event", {"_encoding_errors": {"1": "private-original-bytes"}})
         with self.assertRaisesRegex(ValueError, "GDELT_INPUT_ENCODING_INVALID") as raised:

@@ -3,6 +3,9 @@ import os
 import asyncio
 import threading
 import time
+import gc
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 from pathlib import Path
 import pickle
@@ -71,6 +74,43 @@ class SharedCubeCancellation(unittest.IsolatedAsyncioTestCase):
 
 
 class NativeAnalogParity(unittest.TestCase):
+    def test_nine_readers_share_one_readonly_preparation(self):
+        rows,index,_=fixture();index['native_snapshot_token']=index['by_key']
+        ns=module();barrier=threading.Barrier(9)
+        original=analog_native.prepare_snapshot
+        def prepare(*args):
+            time.sleep(.025)
+            return original(*args)
+        def read():
+            barrier.wait(timeout=5)
+            cache=ns['_native_cache_for'](dict(index))
+            return cache,tuple(tuple(a.tobytes() for a in c)for c in cache['entries'].values())
+        with patch.object(analog_native,'prepare_snapshot',side_effect=prepare)as called:
+            with ThreadPoolExecutor(max_workers=9)as pool:values=list(pool.map(lambda _:read(),range(9)))
+        self.assertEqual(called.call_count,1)
+        self.assertTrue(all(v[1]==values[0][1] for v in values))
+        self.assertEqual(len({id(v[0]['entries'])for v in values}),9)
+        self.assertFalse(ns['_NATIVE_PREP_FLIGHTS'])
+        column=next(iter(values[0][0]['entries'].values()))[0]
+        self.assertFalse(column.flags.writeable)
+        with self.assertRaises(ValueError):column[0]=0
+
+    def test_refresh_generation_pins_old_reader_then_releases_old_arrays(self):
+        rows,index,_=fixture();index['native_snapshot_token']=index['by_key']
+        ns=module();old_reader=ns['_native_cache_for'](index)
+        old_column=weakref.ref(next(iter(old_reader['entries'].values()))[0])
+        old_bits=old_column().tobytes()
+        # Framework's refresh contract replaces group/date/source containers.
+        rows2,index2,_=fixture();index2['native_snapshot_token']=index2['by_key']
+        new_reader=ns['_native_cache_for'](index2)
+        self.assertEqual(len(ns['_NATIVE_PREP_CACHE']),1)
+        self.assertIs(next(iter(ns['_NATIVE_PREP_CACHE'].values()))['owner'],index2['by_key'])
+        self.assertEqual(old_column().tobytes(),old_bits)
+        self.assertIsNot(old_column(),next(iter(new_reader['entries'].values()))[0])
+        del old_reader;gc.collect()
+        self.assertIsNone(old_column(),'evicted generation must not leak arrays')
+        self.assertTrue(new_reader['entries'])
+
     def test_explicit_snapshot_preparation_reused_and_generation_change_rebuilt(self):
         rows,index,base=fixture();index['native_snapshot_token']=index['by_key']
         ns=module();dates=[base+timedelta(hours=h) for h in (500,505,510)]

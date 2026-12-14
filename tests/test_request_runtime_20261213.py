@@ -28,6 +28,30 @@ def framework():
 
 
 class SingleFlightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_model_slot_fifo_survives_cancelled_middle_waiter(self):
+        coord=framework()['_RuntimeCoordinator'](80,model_limit=2,model_queue_limit=8)
+        gate=asyncio.Event();order=[];tasks=[]
+        async def caller(index):
+            lease=await coord.acquire_model_slot()
+            try:order.append(index);await gate.wait()
+            finally:coord.release_model_slot(lease)
+        try:
+            for index in range(9):
+                tasks.append(asyncio.create_task(caller(index)))
+                await asyncio.sleep(0)
+            self.assertEqual(order,[0,1])
+            self.assertEqual((coord.model_active,coord.model_waiting),(2,7))
+            tasks[4].cancel()
+            with self.assertRaises(asyncio.CancelledError):await tasks[4]
+            gate.set();await asyncio.gather(*tasks,return_exceptions=True)
+            self.assertEqual(order,[0,1,2,3,5,6,7,8])
+            self.assertEqual((coord.model_active,coord.model_waiting),(0,0))
+            self.assertFalse(coord._model_slot_owners)
+            self.assertEqual(coord.model_sem._value,2)
+            self.assertEqual(coord.model_admission_sem._value,10)
+        finally:
+            gate.set();await asyncio.gather(*tasks,return_exceptions=True);coord.shutdown()
+
     async def test_real_proxy_deadline_opens_circuit_but_client_cancel_does_not(self):
         coord=framework()['_RuntimeCoordinator'](80,model_limit=1)
         calls=[]
