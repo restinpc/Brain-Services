@@ -175,7 +175,10 @@ def request_budget(on_timeout, *, timeout=None, work_timeout=None):
                 # not a new HTTP observer. It may tighten its model-work policy
                 # but must not reintroduce a short client's HTTP deadline.
                 parent_limit = _WORK_LIMIT.get()
-                work_limit = min(parent_limit, work_limit) if parent_limit is not None else work_limit
+                if work_timeout is None:
+                    work_limit = parent_limit
+                else:
+                    work_limit = min(parent_limit, work_limit) if parent_limit is not None else work_limit
                 limit = work_limit
             header = getattr(request,'headers',{}).get('x-brain-timeout')
             if header is not None and not shared_call:
@@ -188,9 +191,11 @@ def request_budget(on_timeout, *, timeout=None, work_timeout=None):
                     error = RuntimeError('SERVICE_REQUEST_BUDGET_INVALID')
                     on_timeout(error)
                     return err_response(str(error))
-            deadline = time.monotonic() + limit
+            deadline = time.monotonic() + limit if limit is not None else None
             previous = _DEADLINE.get()
-            token = _DEADLINE.set(min(previous, deadline) if previous is not None else deadline)
+            effective = (min(previous, deadline) if previous is not None and deadline is not None else
+                         previous if deadline is None else deadline)
+            token = _DEADLINE.set(effective)
             cancel_event = _CANCEL_EVENT.get() if shared_call else threading.Event()
             cancel_token = _CANCEL_EVENT.set(cancel_event)
             work_token = _WORK_LIMIT.set(work_limit)

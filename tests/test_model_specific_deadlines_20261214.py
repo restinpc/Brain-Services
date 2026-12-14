@@ -79,6 +79,24 @@ class IndependentObservers(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(value,.05)
         self.assertLessEqual(value,.120001)
 
+    async def test_nested_http_only_policy_inherits_shared_work_budget(self):
+        group=runtime.BoundedSingleFlight()
+        @runtime.request_budget(lambda error:None,timeout=.005)
+        async def nested():
+            await asyncio.sleep(.035);return 42
+        @runtime.request_budget(lambda error:None,timeout=.2,work_timeout=.25)
+        async def endpoint():return await group.run('same',nested)
+        self.assertEqual(await endpoint(),42)
+        await group.drain()
+
+    async def test_background_nested_http_only_policy_has_no_implicit_deadline(self):
+        group=runtime.BoundedSingleFlight()
+        @runtime.request_budget(lambda error:None,timeout=.005)
+        async def nested():
+            await asyncio.sleep(.035);return runtime.remaining(),runtime.work_seconds()
+        self.assertEqual(await group.run('background',nested),(None,None))
+        await group.drain()
+
     async def test_first_and_last_clients_leave_then_rejoin_one_native_save(self):
         group=runtime.BoundedSingleFlight();started=asyncio.Event();release=asyncio.Event();writes=[]
         async def useful():started.set();await release.wait();writes.append(1);return 42
