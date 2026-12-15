@@ -7,6 +7,7 @@ sequence failures invalidate the affected connection, not every service pool.
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 import math
 import os
@@ -60,7 +61,11 @@ def _scope_error(engine, code, phase):
         if callable(value):
             try: context[key] = value()
             except Exception: pass
-    error.add_note('DB_SCOPE_CONTEXT '+json.dumps(context,sort_keys=True))
+    note = 'DB_SCOPE_CONTEXT '+json.dumps(context,sort_keys=True)
+    error.add_note(note)
+    # Callers that log str(error) omit exception notes; retain the safe phase
+    # locally without changing the stable error code or exposing SQL/credentials.
+    logging.getLogger(__name__).warning('%s %s', code, note)
     return error
 
 
