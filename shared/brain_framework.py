@@ -6986,8 +6986,11 @@ def build_app(model_module) -> FastAPI:
         # the previous per-group scans did. This request-local index avoids
         # quadratic narrative work on the event loop; no snapshot is mutated.
         first_context = {}
-        for key, info in s.ctx_index.items():
-            first_context.setdefault(key[0], info)
+        # Unmatched feature codes never consume context labels/occurrences.
+        # Avoid scanning the entire historical index on this response path.
+        if any(_wc_pat.match(wc) for wc in payload):
+            for key, info in s.ctx_index.items():
+                first_context.setdefault(key[0], info)
 
         for position, (wc, val) in enumerate(payload.items()):
             if position % 256 == 0:
