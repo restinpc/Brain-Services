@@ -123,6 +123,10 @@ async def _finish_cleanup(awaitable, driver=None, timeout=5.0):
     if driver is not None and type(driver).__module__.startswith('aiomysql.'):
         def expire():
             nonlocal expired
+            # Cleanup may have completed while its observer was delayed by the
+            # event loop. The driver can already belong to a new pool borrower.
+            if task.done():
+                return
             expired = True
             # Public aiomysql close() terminates this socket synchronously;
             # it never sends another SQL command into a pending packet stream.
