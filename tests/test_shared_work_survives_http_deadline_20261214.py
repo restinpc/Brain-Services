@@ -34,6 +34,7 @@ class DurableSharedWork(unittest.IsolatedAsyncioTestCase):
             async def close(self):
                 self_test.assertIn('published',events);events.append('explanations_closed')
         async def preload():pass
+        async def remove_capacity():events.append('capacity_closed')
         self_test=self;engine=Engine()
         state=SimpleNamespace(init_cache_client=True,runtime_coordinator=coordinator,
                               fill_cancel=threading.Event(),engine_vlad=engine,engine_brain=engine,
@@ -42,7 +43,7 @@ class DurableSharedWork(unittest.IsolatedAsyncioTestCase):
         lifespan=next(n for n in ast.walk(tree) if isinstance(n,ast.AsyncFunctionDef) and n.name=='lifespan')
         namespace=dict(asynccontextmanager=asynccontextmanager,asyncio=asyncio,FastAPI=object,s=state,
                        _preload=preload,_write_capacity_file=lambda:None,_explanations=Explanations(),
-                       _remove_capacity_file=lambda:None,drain_singleflight=group.drain)
+                       _remove_capacity_file=remove_capacity,drain_singleflight=group.drain)
         exec(compile(ast.Module(body=[lifespan],type_ignores=[]),'<actual lifespan>','exec'),namespace)
         manager=namespace['lifespan'](object());await manager.__aenter__()
         caller=asyncio.create_task(self.waiter(group,'cached',cache_miss,.02))
@@ -53,7 +54,7 @@ class DurableSharedWork(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(exit_task.done());self.assertNotIn('engine_closed',events)
         finally:release.set()
         await exit_task
-        self.assertEqual(events,['published','explanations_closed']+['engine_closed']*4)
+        self.assertEqual(events,['capacity_closed','published','explanations_closed']+['engine_closed']*4)
 
     async def test_shutdown_drains_useful_work_before_admission_closes_permanently(self):
         group=runtime.BoundedSingleFlight();started=asyncio.Event();release=asyncio.Event();published=[]

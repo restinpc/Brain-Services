@@ -36,7 +36,8 @@ from brain_framework import (
     _AsyncRWGate, _RuntimeCoordinator, _resolve_model_compute_limit,
     _retry_service_admission,
 )
-from common import write_service_capacity, remove_service_capacity
+from common import write_service_capacity, remove_service_capacity, schedule_service_capacity, stop_service_capacity, service_capacity_ready
+_CAPACITY_TASK = None
 
 SERVICE_ID = 34
 NODE_NAME  = os.getenv("NODE_NAME", "brain-market-tech-microservice")
@@ -457,25 +458,30 @@ async def background_reload_data():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _CAPACITY_TASK
     try:
         await preload_all_data()
     except Exception as e:
         log(f" Initial data load failed, server continues: {e}",
             NODE_NAME, level="error", force=True)
 
-    capacity_path = write_service_capacity(SERVICE_ID, PORT, _RUNTIME.model_limit,
+        raise  # No ready capacity after a failed initial data load.
+
+    capacity_task = schedule_service_capacity(SERVICE_ID, PORT, _RUNTIME.model_limit,
                                            model_queue_limit=_RUNTIME.model_queue_limit,
                                            framework_version="legacy+shared-coordinator")
+    _CAPACITY_TASK = capacity_task
     task = asyncio.create_task(background_reload_data())
     try:
         yield
     finally:
+        await stop_service_capacity(capacity_task, SERVICE_ID)
+        _CAPACITY_TASK = None
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
-        remove_service_capacity(capacity_path)
         _RUNTIME.shutdown()
 
         for _name, _eng in [("vlad", engine_vlad), ("brain", engine_brain), ("super", engine_super)]:
@@ -677,7 +683,10 @@ async def _get_metadata_unlocked():
             "bb_zone":     "0=UNKNOWN 1=UPPER 2=MID 3=LOWER",
             "mode":        "0=T1 1=Extremum",
         },
+        "service_id": SERVICE_ID,
         "metadata": {
+            "pid": os.getpid(),
+            "capacity_ready": service_capacity_ready(_CAPACITY_TASK),
             "ctx_index_rows":     len(GLOBAL_CTX_INDEX),
             "weight_codes":       len(GLOBAL_WEIGHT_CODES),
             "instruments_loaded": list(GLOBAL_MKT_BY_INSTR.keys()),

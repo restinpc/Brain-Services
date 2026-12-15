@@ -28,6 +28,42 @@ def framework():
 
 
 class SingleFlightTests(unittest.IsolatedAsyncioTestCase):
+    async def _watcher_cancel_collision(self,late_disconnect):
+        class Request:
+            headers={}
+            def __init__(self):self.entered=asyncio.Event();self.swallow=True
+            async def is_disconnected(self):
+                self.entered.set()
+                try:await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    # Fault injection for the observed Starlette/AnyIO peek
+                    # collision: an internal scope may consume Task.cancel().
+                    if self.swallow:
+                        self.swallow=False
+                        return late_disconnect
+                    raise
+        request=Request()
+        @runtime.request_budget(lambda error:None,timeout=1,work_timeout=900)
+        async def values(request):
+            await request.entered.wait()
+            return {'status':'ok','payLoad':{'durable':42}}
+        task=asyncio.create_task(values(request=request))
+        try:
+            done,_=await asyncio.wait({task},timeout=.25)
+            self.assertIn(task,done,'Completed result is stuck draining its cancelled watcher')
+            self.assertFalse(task.cancelled(),'Late disconnect cancelled an already completed response')
+            self.assertEqual(task.result()['payLoad'],{'durable':42})
+        finally:
+            request.swallow=False
+            if not task.done():task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
+    async def test_cancelled_disconnect_peek_cannot_leave_cleanup_polling_forever(self):
+        await self._watcher_cancel_collision(False)
+
+    async def test_late_disconnect_during_cleanup_cannot_cancel_completed_result(self):
+        await self._watcher_cancel_collision(True)
+
     async def test_model_slot_fifo_survives_cancelled_middle_waiter(self):
         coord=framework()['_RuntimeCoordinator'](80,model_limit=2,model_queue_limit=8)
         gate=asyncio.Event();order=[];tasks=[]
@@ -270,28 +306,42 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(importlib.util.find_spec('httpx'), 'requires installed production HTTPX')
     async def test_unresponsive_upstream_closes_socket_without_worker_thread(self):
-        closed = asyncio.Event()
+        import httpx
+        entered,closed = asyncio.Event(),asyncio.Event()
         async def server(reader, writer):
             try:
                 await reader.readuntil(b'\r\n\r\n')
+                entered.set()
                 await reader.read()
             finally:
                 writer.close(); await writer.wait_closed(); closed.set()
         listener = await asyncio.start_server(server, '127.0.0.1', 0)
         state = SimpleNamespace(cache_upstream_url='http://127.0.0.1:'+str(listener.sockets[0].getsockname()[1]), CACHE_UPSTREAM_TIMEOUT=2700, runtime_coordinator=self.coord)
+        # Construct TLS/client machinery before the tiny fault-injection clock.
+        # Otherwise a cold import/SSL setup can consume the whole budget before
+        # any socket exists, which cannot prove socket cancellation. The real
+        # HTTPX client and real TCP transport still perform the request/cleanup.
+        client=httpx.AsyncClient(trust_env=False,follow_redirects=True,
+            limits=httpx.Limits(max_connections=1,max_keepalive_connections=0))
         try:
-            with patch.dict(os.environ, {'VALUES_REQUEST_TIMEOUT': '.1'}):
+            with patch.dict(os.environ, {'VALUES_REQUEST_TIMEOUT': '.1'}),patch.object(httpx,'AsyncClient',return_value=client):
                 started = time.monotonic()
+                work_token=runtime._WORK_LIMIT.set(.2)
                 with self.assertRaisesRegex(RuntimeError, 'DEADLINE|READ_TIMEOUT|REQUEST_TIMEOUT'):
                     token=runtime._DEADLINE.set(time.monotonic()+.1)
                     try:await self.ns['_proxy_values_to_brain1'](state, pair=4, day=0, date='2026-09-02 23:00:00', calc_type=0, calc_var=3, param='')
-                    finally:runtime._DEADLINE.reset(token)
+                    finally:
+                        runtime._DEADLINE.reset(token)
+                        runtime._WORK_LIMIT.reset(work_token)
                 self.assertLess(time.monotonic()-started, 1)
+            self.assertTrue(entered.is_set(),'fault injection must reach the upstream socket')
             await asyncio.wait_for(closed.wait(), 1)
             await asyncio.sleep(.01)
             self.assertEqual((self.coord.proxy_active, self.coord.proxy_waiting), (0, 0))
             self.assertEqual(len(self.coord.proxy_executor._threads), 0)
         finally:
+            await self.coord.drain()
+            await client.aclose()
             listener.close(); await listener.wait_closed()
 
 

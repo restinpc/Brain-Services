@@ -200,9 +200,16 @@ def request_budget(on_timeout, *, timeout=None, work_timeout=None):
             cancel_token = _CANCEL_EVENT.set(cancel_event)
             work_token = _WORK_LIMIT.set(work_limit)
             parent = asyncio.current_task()
+            watcher_stopped = False
             async def watch_disconnect():
-                while True:
-                    if await request.is_disconnected():
+                while not watcher_stopped:
+                    disconnected = await request.is_disconnected()
+                    # The peek owns a cancelling scope; a collision may consume
+                    # Task.cancel(). Cleanup must also have explicit ownership,
+                    # and a late disconnect must not cancel a finished result.
+                    if watcher_stopped:
+                        return
+                    if disconnected:
                         parent.cancel()
                         return
                     await asyncio.sleep(.1)
@@ -218,6 +225,7 @@ def request_budget(on_timeout, *, timeout=None, work_timeout=None):
                 on_timeout(error)
                 return err_response(str(error))
             finally:
+                watcher_stopped = True
                 if not shared_call:
                     cancel_event.set()
                 if watcher is not None:

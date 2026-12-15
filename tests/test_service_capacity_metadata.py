@@ -13,13 +13,16 @@ ROOT=Path(__file__).resolve().parents[1]
 tree=ast.parse((ROOT/'shared/common.py').read_text(encoding='utf-8'))
 names={'auto_model_compute_limit','write_service_capacity','remove_service_capacity'}
 ns=dict(os=os,json=json)
+IDENTITY=dict(schema_version=2,pid_start_ticks='123',boot_id='fixture',generation='a'*64)
+ns['service_capacity_identity']=lambda *args:dict(IDENTITY)
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names],type_ignores=[]),'actual-common-capacity','exec'),ns)
 
 
 class CapacityMetadataTests(unittest.TestCase):
     def test_http_budget_published_only_after_validation(self):
-        opened=mock_open()
-        with patch.dict(ns,open=opened),patch.object(os,'fsync'),patch.object(os,'replace'),patch.object(os,'chmod'):
+        expected=dict(service_id=80,port=8942,pid=os.getpid(),framework_version='legacy',model_compute_concurrency=2,http_inflight_limit=10,model_queue_limit=8,values_request_timeout=900,readiness='ready',**IDENTITY)
+        opened=mock_open(read_data=json.dumps(expected))
+        with patch.dict(ns,open=opened),patch.object(os,'fsync'),patch.object(os,'replace'),patch.object(os,'fchmod',create=True):
             ns['write_service_capacity'](80,8942,2,http_inflight_limit=10,model_queue_limit=8,values_request_timeout=900)
         payload=json.loads(''.join(c.args[0] for c in opened().write.call_args_list))
         self.assertEqual(payload['values_request_timeout'],900)
@@ -40,14 +43,15 @@ class CapacityMetadataTests(unittest.TestCase):
                 self.assertEqual(scope['_resolve_model_compute_limit'](SimpleNamespace(),0),(7,'env'))
 
     def test_atomic_payload_matches_php_abi_and_override(self):
-        opened=mock_open();replace=Mock();mode=Mock()
-        with patch.dict(ns,open=opened),patch.object(os,'getpid',return_value=1234),patch.object(os,'fsync') as sync,patch.object(os,'replace',replace),patch.object(os,'chmod',mode):
+        expected=dict(service_id=31,port=8894,pid=1234,framework_version='legacy',model_compute_concurrency=28,http_inflight_limit=8,model_queue_limit=2,readiness='ready',**IDENTITY)
+        opened=mock_open(read_data=json.dumps(expected));replace=Mock();mode=Mock()
+        with patch.dict(ns,open=opened),patch.object(os,'getpid',return_value=1234),patch.object(os,'fsync') as sync,patch.object(os,'replace',replace),patch.object(os,'fchmod',mode,create=True):
             path=ns['write_service_capacity'](31,8894,28,http_inflight_limit=8,model_queue_limit=2)
         payload=json.loads(''.join(c.args[0] for c in opened().write.call_args_list))
-        self.assertEqual(payload,dict(service_id=31,port=8894,pid=1234,framework_version='legacy',model_compute_concurrency=28,http_inflight_limit=8,model_queue_limit=2))
+        self.assertEqual(payload,expected)
         self.assertEqual(path,'/tmp/brain_python_service_31.json')
         replace.assert_called_once_with(path+'.1234.tmp',path)
-        mode.assert_called_once_with(path,0o644);sync.assert_called_once()
+        mode.assert_called_once_with(opened().fileno(),0o644);sync.assert_called_once()
 
     def test_old_worker_cannot_remove_replacement_file(self):
         for owner,removed in ((1234,True),(5678,False)):

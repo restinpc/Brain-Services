@@ -306,8 +306,10 @@ print(json.dumps(result))
                 def publish(service_id, port, model_limit, **kwargs):
                     events.append(('published', service_id, port, model_limit, kwargs))
                     return 'owned-fixture-path'
-                ns.update(preload_all_data=preload, background_reload_data=background,
-                          write_service_capacity=publish,
+                async def stop_capacity(task, service_id):
+                    events.append(('removed', task))
+                ns.update(stop_service_capacity=stop_capacity, preload_all_data=preload, background_reload_data=background,
+                          schedule_service_capacity=publish,
                           remove_service_capacity=lambda p: events.append(('removed', p)),
                           SERVICE_ID=model, PORT=8000+model, NODE_NAME='fixture',
                           log=lambda *a, **k: None,
@@ -318,7 +320,7 @@ print(json.dumps(result))
                         self.assertEqual(events[:2], ['preloaded', ('published', model, 8000+model, 3,
                                           {'model_queue_limit': ns['_RUNTIME'].model_queue_limit,
                                            'framework_version': 'legacy+shared-coordinator'})])
-                    self.assertLess(events.index('background_stopped'), events.index(('removed', 'owned-fixture-path')))
+                    self.assertLess(events.index(('removed', 'owned-fixture-path')), events.index('background_stopped'))
                     self.assertEqual(events.count('disposed'), 3)
                 finally:
                     ns['_RUNTIME'].shutdown()

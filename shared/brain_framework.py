@@ -1021,6 +1021,7 @@ from common import (
     ok_response, err_response,
     resolve_workers, build_engines, build_cache_engine,
     auto_model_compute_limit, write_service_capacity, remove_service_capacity,
+    schedule_service_capacity, stop_service_capacity, service_capacity_ready,
 )
 from cache_helper import ensure_cache_table, load_service_url, cached_values, singleflight_status, drain_singleflight
 import reverse_learning as rl
@@ -2545,6 +2546,7 @@ class _State:
         self.runtime_coordinator: _RuntimeCoordinator | None = None
         self.state_gate: _AsyncRWGate = _AsyncRWGate()
         self.capacity_file: str = ""
+        self.capacity_task = None
 
         self.weight_codes:  list       = []
         self.ctx_index:     dict       = {}
@@ -6791,16 +6793,18 @@ def build_app(model_module) -> FastAPI:
     def _write_capacity_file() -> None:
         try:
             data = _capacity_file_payload()
-            s.capacity_file = write_service_capacity(data['service_id'], data['port'],
+            s.capacity_file = f"/tmp/brain_python_service_{int(s.SERVICE_ID)}.json"
+            s.capacity_task = schedule_service_capacity(data['service_id'], data['port'],
                 data['model_compute_concurrency'], http_inflight_limit=data['http_inflight_limit'],
                 model_queue_limit=data['model_queue_limit'], framework_version=data['framework_version'],
                 values_request_timeout=data['values_request_timeout'])
         except Exception as exc:
             log(f" capacity file write failed: {exc}", s.NODE_NAME, level="warning")
+            raise  # Never advertise a listening service without PHP admission metadata.
 
-    def _remove_capacity_file() -> None:
-        path = s.capacity_file or f"/tmp/brain_python_service_{int(s.SERVICE_ID)}.json"
-        remove_service_capacity(path)
+    async def _remove_capacity_file() -> None:
+        await stop_service_capacity(s.capacity_task, s.SERVICE_ID)
+        s.capacity_task = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -6808,6 +6812,7 @@ def build_app(model_module) -> FastAPI:
             await _preload()
         except Exception as e:
             log(f" initial load: {e}", s.NODE_NAME, level="error", force=True)
+            raise  # A failed preload must never publish readiness/capacity.
         _write_capacity_file()
         _explanations.start()
         task = None if s.init_cache_client else asyncio.create_task(_bg_reload())
@@ -6818,6 +6823,7 @@ def build_app(model_module) -> FastAPI:
         aux_task = (asyncio.create_task(_bg_dynamic_aux())
                     if not s.init_cache_client and s.DYNAMIC_SYNC_ENABLED else None)
         yield
+        await _remove_capacity_file()
         s.fill_cancel.set()
         if task is not None:
             task.cancel()
@@ -6850,7 +6856,6 @@ def build_app(model_module) -> FastAPI:
         if s.runtime_coordinator is not None:
             await s.runtime_coordinator.drain()
         await _explanations.close()
-        _remove_capacity_file()
         if s.runtime_coordinator is not None:
             s.runtime_coordinator.shutdown()
         for eng in (s.engine_vlad, s.engine_brain, s.engine_super, s.engine_cache):
@@ -6893,6 +6898,7 @@ def build_app(model_module) -> FastAPI:
                 "state_gate":         s.state_gate.snapshot(),
                 "http_inflight_limit": _capacity_file_payload()["http_inflight_limit"],
                 "capacity_file":      s.capacity_file or None,
+                "capacity_ready":     service_capacity_ready(s.capacity_task),
                 "weight_codes":       len(s.weight_codes),
                 "ctx_index":          len(s.ctx_index),
                 "url_map":            len(s.url_map),

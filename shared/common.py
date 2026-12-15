@@ -10,6 +10,23 @@ import threading
 import traceback
 import requests
 import json
+import hashlib
+from pathlib import Path
+import asyncio
+import logging
+
+
+def service_capacity_identity(service_id, port, pid=None):
+    """Linux process incarnation, shared by publisher and maintenance verifier."""
+    pid = os.getpid() if pid is None else int(pid)
+    raw = (Path('/proc') / str(pid) / 'stat').read_text(encoding='ascii')
+    fields = raw.rsplit(') ', 1)[1].split()
+    if fields[0] == 'Z':
+        raise ValueError('Capacity owner is a zombie')
+    birth = fields[19]
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+    generation = hashlib.sha256(f'{boot}:{int(service_id)}:{pid}:{birth}:{int(port)}'.encode('ascii')).hexdigest()
+    return dict(schema_version=2, pid_start_ticks=birth, boot_id=boot, generation=generation)
 
 
 def auto_model_compute_limit() -> int:
@@ -42,23 +59,84 @@ def write_service_capacity(service_id, port, model_limit, *, http_inflight_limit
     payload = dict(service_id=service_id, port=port, pid=os.getpid(),
                    framework_version=str(framework_version), model_compute_concurrency=model_limit,
                    http_inflight_limit=http_limit, model_queue_limit=queue_limit)
+    payload.update(service_capacity_identity(service_id, port))
+    payload['readiness'] = 'ready'
     if values_request_timeout is not None:
         from request_runtime import positive_budget
         payload['values_request_timeout'] = positive_budget(values_request_timeout, 'HTTP budget', 3600)
+    created = False
     try:
-        with open(tmp, 'w', encoding='utf-8') as fh:
+        # Exclusive temporary inode: never follow or truncate an existing path.
+        with open(tmp, 'x', encoding='utf-8') as fh:
+            created = True
             json.dump(payload, fh, separators=(',', ':'))
             fh.flush()
+            os.fchmod(fh.fileno(), 0o644)
             os.fsync(fh.fileno())
+        # Verify the complete file before making it visible to PHP.
+        with open(tmp, 'r', encoding='utf-8') as fh:
+            if json.load(fh) != payload:
+                raise ValueError('Capacity metadata readback mismatch')
         os.replace(tmp, path)
-        os.chmod(path, 0o644)
     except Exception:
         try:
-            os.unlink(tmp)
+            if created:
+                os.unlink(tmp)
         except OSError:
             pass
         raise
     return path
+
+
+def service_port_listening(port, pid=None):
+    """The current process, not an earlier worker, must own the TCP listener."""
+    process = Path('/proc') / ('self' if pid is None else str(int(pid)))
+    sockets = set()
+    for fd in (process / 'fd').iterdir():
+        try:
+            link = os.readlink(fd)
+            if link.startswith('socket:['):
+                sockets.add(link[8:-1])
+        except OSError:
+            pass
+    for name in ('tcp', 'tcp6'):
+        for line in (process / 'net' / name).read_text(encoding='ascii').splitlines()[1:]:
+            fields = line.split()
+            if len(fields)>9 and fields[3]=='0A' and int(fields[1].rsplit(':',1)[1],16)==int(port) and fields[9] in sockets:
+                return True
+    return False
+
+
+def schedule_service_capacity(service_id, port, model_limit, **kwargs):
+    """Lifespan runs before Uvicorn binds: publish only after our listener exists."""
+    async def publish():
+        while not service_port_listening(port):
+            await asyncio.sleep(.05)
+        return write_service_capacity(service_id, port, model_limit, **kwargs)
+    task = asyncio.create_task(publish(), name=f'capacity-ready-{int(service_id)}')
+    def report_error(result):
+        if not result.cancelled() and result.exception() is not None:
+            exc = result.exception()
+            logging.error('CAPACITY_PUBLISH_FAILED service=%s', service_id,
+                          exc_info=(type(exc), exc, exc.__traceback__))
+    task.add_done_callback(report_error)
+    return task
+
+
+def service_capacity_ready(task):
+    return bool(task and task.done() and not task.cancelled() and task.exception() is None)
+
+
+async def stop_service_capacity(task, service_id):
+    try:
+        if task is not None:
+            task.cancel()
+            # Publication failures are reported by report_error and exposed by
+            # capacity_ready=False. They must not skip the remaining DB/worker
+            # cleanup during shutdown.
+            await asyncio.gather(task, return_exceptions=True)
+    finally:
+        remove_service_capacity(f'/tmp/brain_python_service_{int(service_id)}.json')
 
 
 def remove_service_capacity(path) -> None:
