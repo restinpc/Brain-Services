@@ -114,7 +114,7 @@ def _assert_pool_loop(engine):
             pass
 
 
-async def _finish_cleanup(awaitable, driver=None, timeout=5.0):
+async def _finish_cleanup(awaitable, driver=None, timeout=5.0, *, connection=None):
     """Repeated cancellation cannot abandon a checked-out connection cleanup."""
     task = asyncio.create_task(awaitable)
     cancelled = None
@@ -126,6 +126,12 @@ async def _finish_cleanup(awaitable, driver=None, timeout=5.0):
             # Cleanup may have completed while its observer was delayed by the
             # event loop. The driver can already belong to a new pool borrower.
             if task.done():
+                return
+            # AsyncConnection.__aexit__ shields an inner close task. That task
+            # can return the driver to the pool before this outer cleanup task
+            # receives its completion notification. Never close a new borrower's
+            # socket just because the old owner's observer is still pending.
+            if connection is not None and (connection.closed or connection.invalidated):
                 return
             expired = True
             # Public aiomysql close() terminates this socket synchronously;
@@ -204,6 +210,7 @@ async def connection_scope(engine, *, transaction: bool = False, attempts: int =
     deadline = time.monotonic() + remaining(positive_seconds("MYSQL_ACQUIRE_TIMEOUT", 15.0))
     stack = AsyncExitStack()
     driver = None
+    conn = None
     try:
         for attempt in range(attempts):
             try:
@@ -234,7 +241,7 @@ async def connection_scope(engine, *, transaction: bool = False, attempts: int =
         except BaseException as exc:
             if is_connection_error(exc) or isinstance(exc, (asyncio.CancelledError, TimeoutError)):
                 try:
-                    await _finish_cleanup(conn.invalidate(), driver, cleanup_timeout)
+                    await _finish_cleanup(conn.invalidate(), driver, cleanup_timeout, connection=conn)
                 except Exception:
                     # Preserve the original query error, not a cleanup error.
                     pass
@@ -242,7 +249,7 @@ async def connection_scope(engine, *, transaction: bool = False, attempts: int =
                 raise _scope_error(engine,'DB_TRANSACTION_TIMEOUT','transaction_body') from exc
             raise
     finally:
-        await _finish_cleanup(stack.__aexit__(*sys.exc_info()), driver, cleanup_timeout)
+        await _finish_cleanup(stack.__aexit__(*sys.exc_info()), driver, cleanup_timeout, connection=conn)
 
 
 async def execute_query(conn, statement, parameters=None, *, timeout=None):
@@ -264,5 +271,5 @@ async def execute_query(conn, statement, parameters=None, *, timeout=None):
     except TimeoutError as error:
         if not budget.expired():
             raise
-        await _finish_cleanup(conn.invalidate(), driver)
+        await _finish_cleanup(conn.invalidate(), driver, connection=conn)
         raise _scope_error(getattr(conn,'engine',conn),'DB_QUERY_TIMEOUT','query') from error
