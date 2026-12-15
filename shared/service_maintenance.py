@@ -14,7 +14,7 @@ import re
 import stat
 import time
 
-from common import service_capacity_identity, service_port_listening
+from common import service_capacity_identity, service_port_listening, service_admission_inodes, publish_service_capacity_payload
 
 
 class ModelMaintenance:
@@ -59,7 +59,11 @@ class ModelMaintenance:
         # callers defer through their normal busy/rollback path as slots drain.
         for index in range(self.http_limit):
             path=directory/f'brain_py_admission_{self.model}_{index}.lock'
-            fd=os.open(path,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o644)
+            try:
+                fd=os.open(path,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o644)
+                os.fchmod(fd,0o644)  # Only an inode created by this controller.
+            except FileExistsError:
+                fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
             handle=os.fdopen(fd,'rb')
             try:
                 if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
@@ -119,7 +123,7 @@ class ModelMaintenance:
         self.handle.flush()
         os.fsync(self.handle.fileno())
 
-    def verified_open(self, capacity_path, *, pid, birth, port, readiness, legacy_rollback=False):
+    def verified_open(self, capacity_path, *, pid, birth, port, readiness, legacy_rollback=False, namespace_rollback=False):
         """Keep EX until file/OS incarnation and the caller's API smoke agree.
 
         readiness proves the expected Git/runtime version and data readiness,
@@ -133,6 +137,10 @@ class ModelMaintenance:
             raise ValueError('Capacity file must be a regular inode')
         data = json.loads(path.read_text(encoding='utf-8'))
         identity = service_capacity_identity(self.model, port, pid)
+        if type(namespace_rollback) is not bool:
+            raise ValueError('Explicit namespace rollback policy must be boolean')
+        if not namespace_rollback and data.get('admission_contract')!='shared-inode-v1':
+            raise ValueError('Old namespace requires explicit verified rollback bridge')
         if type(legacy_rollback) is not bool:
             raise ValueError('Explicit rollback policy must be boolean')
         if legacy_rollback:
@@ -149,6 +157,8 @@ class ModelMaintenance:
         integer_fields=('service_id','pid','port') if legacy_rollback else ('schema_version','service_id','pid','port')
         if any(type(data.get(k)) is not int for k in integer_fields):
             raise ValueError('Capacity integer schema mismatch')
+        if data.get('admission_contract')=='shared-inode-v1':
+            service_admission_inodes(self.model,data['http_inflight_limit'],directory=self.directory)
         if not service_port_listening(port, pid):
             raise ValueError('Capacity process does not own its listener')
         if readiness() is not True:
@@ -158,6 +168,20 @@ class ModelMaintenance:
         if (service_capacity_identity(self.model, port, pid) != identity or not service_port_listening(port, pid)
                 or json.loads(path.read_text(encoding='utf-8')) != data):
             raise ValueError('Capacity changed during readiness')
+        if data.get('admission_contract')=='shared-inode-v1':
+            service_admission_inodes(self.model,data['http_inflight_limit'],directory=self.directory)
+        if namespace_rollback:
+            destination=self.directory/f'brain_python_service_{self.model}.json'
+            bridged=dict(data,admission_contract='shared-inode-v1')
+            if destination.is_symlink():raise ValueError('Foreign canonical capacity path')
+            if destination!=path and destination.exists() and json.loads(destination.read_text())!=bridged:
+                raise ValueError('Existing canonical capacity requires reconciliation')
+            service_admission_inodes(self.model,data['http_inflight_limit'],directory=self.directory,
+                                     legacy_directory=self.admission_directory,create=True)
+            publish_service_capacity_payload(destination,bridged)
+            if (service_capacity_identity(self.model,port,pid)!=identity or not service_port_listening(port,pid)
+                    or json.loads(destination.read_text())!=bridged):
+                raise ValueError('Rollback capacity incarnation changed')
         self._write('open', generation=identity['generation'],capacity_schema=0 if legacy_rollback else 2)
 
     def __exit__(self, *exc):

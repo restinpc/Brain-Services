@@ -166,7 +166,7 @@ class InitCacheClientTests(unittest.IsolatedAsyncioTestCase):
                      asyncio=SimpleNamespace(create_task=forbidden),
                      _bg_reload=forbidden, _bg_dynamic_dataset=forbidden,
                      _bg_dynamic_rates=forbidden, _bg_dynamic_aux=forbidden,
-                     _write_capacity_file=Mock(), _remove_capacity_file=Mock(),drain_singleflight=AsyncMock(),
+                     _write_capacity_file=Mock(), _remove_capacity_file=AsyncMock(),drain_singleflight=AsyncMock(),
                      _BATCH_MODEL_EXECUTOR=SimpleNamespace(shutdown=Mock()))
         scope = actual(['lifespan'], **scope)
         async with asynccontextmanager(scope['lifespan'])(object()):

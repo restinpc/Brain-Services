@@ -29,15 +29,27 @@ ROOT = Path(__file__).resolve().parents[1]
 MODELS = (28,31,33,34,35,42,44,46,47,49,50,53,56,58,60,62,63,66,68,69,70,72,73,74,75,76,77,78,79,80,81,82,83,85,86,87,89,91,92,93,94,95,96,97,98,99,100,101,102,103)
 
 
+class FixtureOS:
+    def __getattr__(self,name):
+        return (lambda key,default=None: 'prod' if key=='MODE' else os.getenv(key,default)) if name=='getenv' else getattr(os,name)
+
+
 def common(directory):
     source = (ROOT/'shared/common.py').read_text(encoding='utf-8')
-    source = source.replace("'/tmp/brain_python_service_", repr(str(directory))[:-1]+"/brain_python_service_")
+    source = source.replace("'/var/lib/brain-model-lifecycle'", repr(str(directory))).replace("'/tmp'",repr(str(directory)))
     tree = ast.parse(source)
     module = types.ModuleType('capacity_actual_common')
-    module.__dict__.update(os=os, json=json, hashlib=hashlib, Path=Path, asyncio=asyncio, logging=logging)
-    names = {'service_capacity_identity','write_service_capacity','remove_service_capacity',
+    module.__dict__.update(os=FixtureOS(), json=json, hashlib=hashlib, Path=Path, asyncio=asyncio, logging=logging)
+    names = {'service_capacity_legacy_path','publish_service_capacity_alias','publish_service_capacity_payload','service_admission_inodes','service_capacity_path','service_capacity_identity','write_service_capacity','remove_service_capacity',
              'service_port_listening','schedule_service_capacity','stop_service_capacity','service_capacity_ready'}
     exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name in names],type_ignores=[]),str(ROOT/'shared/common.py'),'exec'),module.__dict__)
+    # Remap both admission pathname prefixes into this isolated fixture.
+    # Distinct-inode and mount-namespace tests retain the unwrapped function.
+    module._actual_service_admission_inodes=module.service_admission_inodes
+    def aliases(model,limit,*,directory=None,legacy_directory=None,create=False):
+        root=str(directory) if directory is not None else str(Path(module.service_capacity_path(model)).parent)
+        return module._actual_service_admission_inodes(model,limit,directory=root,legacy_directory=root,create=create)
+    module.service_admission_inodes=aliases
     return module
 
 
@@ -92,7 +104,7 @@ class CapacityLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix='brain-capacity-lab-')
         self.addCleanup(self.tmp.cleanup);self.lab=Path(self.tmp.name)
-        self.locks=self.lab/'lifecycle';self.locks.mkdir()
+        self.locks=self.lab
         self.socket=socket.socket();self.socket.bind(('127.0.0.1',0));self.socket.listen()
         self.addCleanup(self.socket.close);self.port=self.socket.getsockname()[1]
         self.c=common(self.lab);self.M=maintenance(self.c).ModelMaintenance
@@ -101,6 +113,7 @@ class CapacityLifecycleTests(unittest.TestCase):
         source=(core/'neuronet_python.php').read_text(encoding='utf-8')
         source=source[source.index('public static function service_capacity('):source.index('//------------------------------------------------------------------------------',source.index('public function service_json_request('))]
         source=source.replace("'/tmp/brain_",repr(str(self.lab))[:-1]+"/brain_")
+        source=source.replace("'/var/lib/brain-model-lifecycle/brain_",repr(str(self.lab))[:-1]+"/brain_")
         source=source.replace('__DIR__',repr(str(core)))
         self.probe=self.lab/'probe.php'
         self.probe.write_text('''<?php
@@ -144,6 +157,40 @@ fflush(STDOUT);if(($argv[3]??'')!=='loop')break;
         finally:
             if p.poll() is None:p.communicate('\n',timeout=5)
             self.assertEqual(p.returncode,0)
+
+    def test_alias_preserves_existing_mode_inode_and_flock_and_refuses_drift(self):
+        legacy=self.lab/'legacy';shared=self.lab/'shared';legacy.mkdir();shared.mkdir()
+        path=legacy/'brain_py_admission_80_0.lock';path.write_text('original');path.chmod(0o600)
+        fd=os.open(path,os.O_RDONLY);fcntl.flock(fd,fcntl.LOCK_EX)
+        try:
+            original=os.fstat(fd)
+            actual=self.c._actual_service_admission_inodes
+            actual(80,1,directory=shared,legacy_directory=legacy,create=True)
+            alias=shared/path.name
+            self.assertEqual((alias.stat().st_dev,alias.stat().st_ino),(original.st_dev,original.st_ino))
+            self.assertEqual(alias.stat().st_mode&0o777,0o600)
+            other=os.open(alias,os.O_RDONLY)
+            try:
+                with self.assertRaises(BlockingIOError):fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            finally:os.close(other)
+            alias.unlink();alias.write_text('unrelated')
+            with self.assertRaises(ValueError):actual(80,1,directory=shared,legacy_directory=legacy,create=True)
+            self.assertEqual(alias.read_text(),'unrelated');self.assertEqual(path.read_text(),'original')
+            self.assertEqual(os.fstat(fd).st_ino,original.st_ino)
+        finally:os.close(fd)
+
+    def test_alias_failure_never_publishes_ready_or_repairs_foreign_paths(self):
+        with patch.object(self.c,'service_admission_inodes',side_effect=ValueError('drift')):
+            with self.assertRaises(ValueError):self.c.write_service_capacity(80,self.port,2)
+        self.assertFalse((self.lab/'brain_python_service_80.json').exists())
+        legacy=self.lab/'legacy';shared=self.lab/'shared';legacy.mkdir();shared.mkdir()
+        path=legacy/'brain_py_admission_80_0.lock';path.touch();alias=shared/path.name
+        actual=self.c._actual_service_admission_inodes
+        with self.assertRaises(FileNotFoundError):actual(80,1,directory=shared,legacy_directory=legacy)
+        self.assertFalse(alias.exists())
+        alias.symlink_to(path)
+        with self.assertRaises(ValueError):actual(80,1,directory=shared,legacy_directory=legacy,create=True)
+        self.assertTrue(alias.is_symlink())
 
     def test_missing_file_is_controlled_wait_without_fail_open(self):
         self.assertEqual(self.php(),'waiting')
@@ -207,7 +254,9 @@ finally {BrainModelLifecycleLock::release($outer);}
 
     def test_admission_barrier_rejects_symlink_and_invalid_drain_policy(self):
         self.publish();target=self.lab/'foreign';target.write_text('unchanged')
-        (self.lab/'brain_py_admission_80_0.lock').symlink_to(target)
+        slot=self.lab/'brain_py_admission_80_0.lock'
+        self.assertTrue(slot.is_file() and not slot.is_symlink());slot.unlink()
+        slot.symlink_to(target)
         with self.assertRaises(OSError):
             with self.M(80,'bad-slot',str(self.locks),http_inflight_limit=2,
                         admission_directory=str(self.lab),drain_timeout=.1):pass
@@ -243,7 +292,7 @@ finally {BrainModelLifecycleLock::release($outer);}
 from test_capacity_lifecycle import common,maintenance
 import sys
 directory=Path(sys.argv[1]);M=maintenance(common(directory)).ModelMaintenance
-with M(80,'crash-before-model-ex',str(directory/'lifecycle'),http_inflight_limit=2,admission_directory=str(directory),drain_timeout=5):pass
+with M(80,'crash-before-model-ex',str(directory),http_inflight_limit=2,admission_directory=str(directory),drain_timeout=5):pass
 '''
         child=subprocess.Popen([sys.executable,'-c',script,str(self.lab)],env=self.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
@@ -536,7 +585,7 @@ c.write_service_capacity(80,int(sys.argv[3]),2)
         # workers serve real loopback HTTP; actual model fitting is out of scope.
         def node(node_id):
             records=[]
-            lab=self.lab/f'node{node_id}';lab.mkdir();locks=lab/'lifecycle';locks.mkdir()
+            lab=self.lab/f'node{node_id}';lab.mkdir();locks=lab
             probe=lab/'probe.php';probe.write_text(self.probe.read_text().replace(str(self.lab)+'/brain_',str(lab)+'/brain_'))
             env={**self.env,'BRAIN_FIXTURE_LOCKS':str(locks)}
             def php(model,port,request=False):

@@ -82,7 +82,7 @@ class ProxyCapacityTests(unittest.IsolatedAsyncioTestCase):
         state=SimpleNamespace(runtime_coordinator=rc,compute_worker=False,SERVICE_ID=102,PORT=8965)
         writer=Mock(return_value='/tmp/brain_python_service_102.json')
         scope=actual(['_capacity_file_payload','_write_capacity_file'],s=state,os=os,
-            FRAMEWORK_VERSION='fixture',schedule_service_capacity=writer,log=Mock())
+            FRAMEWORK_VERSION='fixture',schedule_service_capacity=writer,service_capacity_path=lambda m:f'/tmp/brain_python_service_{m}.json',log=Mock())
         root=next(n for n in ast.walk(TREE) if isinstance(n,ast.AsyncFunctionDef) and n.name=='ep_root')
         fields=[v for n in ast.walk(root) if isinstance(n,ast.Dict) for k,v in zip(n.keys,n.values)
                 if isinstance(k,ast.Constant) and k.value=='http_inflight_limit']

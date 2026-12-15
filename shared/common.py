@@ -46,24 +46,56 @@ def auto_model_compute_limit() -> int:
     return max(1, min(maximum, base))
 
 
-def write_service_capacity(service_id, port, model_limit, *, http_inflight_limit=None,
-                           model_queue_limit=0, framework_version='legacy', values_request_timeout=None) -> str:
-    """Publish the existing PHP admission ABI atomically; no service bootstrap."""
-    service_id, port, model_limit = int(service_id), int(port), int(model_limit)
-    http_limit = model_limit if http_inflight_limit is None else int(http_inflight_limit)
-    queue_limit = int(model_queue_limit)
-    if service_id < 1 or not 1 <= port <= 65535 or model_limit < 1 or http_limit < 1 or queue_limit < 0:
-        raise ValueError('Invalid service capacity metadata')
-    path = f'/tmp/brain_python_service_{service_id}.json'
-    tmp = f'{path}.{os.getpid()}.tmp'
-    payload = dict(service_id=service_id, port=port, pid=os.getpid(),
-                   framework_version=str(framework_version), model_compute_concurrency=model_limit,
-                   http_inflight_limit=http_limit, model_queue_limit=queue_limit)
-    payload.update(service_capacity_identity(service_id, port))
-    payload['readiness'] = 'ready'
-    if values_request_timeout is not None:
-        from request_runtime import positive_budget
-        payload['values_request_timeout'] = positive_budget(values_request_timeout, 'HTTP budget', 3600)
+def service_capacity_path(service_id):
+    """Production consumers may use systemd PrivateTmp; use the existing shared lifecycle directory."""
+    directory = '/var/lib/brain-model-lifecycle' if os.getenv('MODE', 'dev').lower()=='prod' else '/tmp'
+    return f'{directory}/brain_python_service_{int(service_id)}.json'
+
+
+def service_admission_inodes(service_id, limit, *, directory=None, legacy_directory=None, create=False):
+    """Share the existing HTTP slot inodes across PrivateTmp, never replace locks."""
+    import stat
+    if int(service_id)<1 or type(limit) is not int or not 1<=limit<=4096:
+        raise ValueError('Invalid admission inode target')
+    directory = '/var/lib/brain-model-lifecycle' if directory is None else str(directory)
+    legacy_directory = '/tmp' if legacy_directory is None else str(legacy_directory)
+    for parent in (directory,legacy_directory):
+        if os.path.islink(parent) or not os.path.isdir(parent) or os.path.realpath(parent)!=parent:
+            raise ValueError('Admission directory must already be canonical')
+    for slot in range(limit):
+        name=f'brain_py_admission_{int(service_id)}_{slot}.lock'
+        legacy=os.path.join(legacy_directory,name);alias=os.path.join(directory,name)
+        if create and os.path.lexists(alias) and not os.path.lexists(legacy):
+            raise ValueError('Existing admission alias requires reconciliation')
+        fd=None
+        try:
+            if create:
+                try:
+                    fd=os.open(legacy,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o644)
+                    os.fchmod(fd,0o644)  # Only this newly created inode, never an old slot.
+                except FileExistsError:pass
+            if fd is None:fd=os.open(legacy,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+            original=os.fstat(fd)
+            if not stat.S_ISREG(original.st_mode):raise ValueError('Admission slot must be regular')
+            if create:
+                try:os.link(legacy,alias,follow_symlinks=False)
+                except FileExistsError:pass
+            linked=os.stat(alias,follow_symlinks=False);current=os.stat(legacy,follow_symlinks=False)
+            if not all(stat.S_ISREG(x.st_mode) and (x.st_dev,x.st_ino)==(original.st_dev,original.st_ino) for x in (linked,current)):
+                raise ValueError('Admission inode drift; no replacement permitted')
+        finally:
+            if fd is not None:os.close(fd)
+    if create:
+        for parent in set((directory,legacy_directory)):
+            fd=os.open(parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+
+
+def publish_service_capacity_payload(path,payload):
+    """Atomic capacity metadata publication; callers supply already verified identity."""
+    path=str(path)
+    tmp=f'{path}.{os.getpid()}.tmp'
     created = False
     try:
         # Exclusive temporary inode: never follow or truncate an existing path.
@@ -85,6 +117,76 @@ def write_service_capacity(service_id, port, model_limit, *, http_inflight_limit
         except OSError:
             pass
         raise
+    return path
+
+
+def service_capacity_legacy_path(service_id):
+    return os.path.join('/tmp',f'brain_python_service_{int(service_id)}.json')
+
+
+def publish_service_capacity_alias(path,legacy,payload):
+    """Keep old CLI receivers on the very same complete metadata inode."""
+    import stat
+    path,legacy=str(path),str(legacy)
+    if path==legacy:return
+    previous=None
+    if os.path.lexists(legacy):
+        previous=os.stat(legacy,follow_symlinks=False)
+        if not stat.S_ISREG(previous.st_mode) or previous.st_uid!=os.geteuid():
+            raise ValueError('Foreign legacy capacity path')
+        with open(legacy,encoding='utf-8')as f:old=json.load(f)
+        if old.get('service_id')!=payload['service_id'] or old.get('port')!=payload['port']:
+            raise ValueError('Legacy capacity target drift')
+        if type(old.get('pid')) is not int or old['pid']<2:
+            raise ValueError('Legacy capacity owner schema drift')
+        oldpid=old['pid']
+        if oldpid!=os.getpid() and os.path.exists(f'/proc/{oldpid}'):
+            state=Path(f'/proc/{oldpid}/stat').read_text().rsplit(') ',1)[1].split()[0]
+            if state!='Z':raise ValueError('Foreign live legacy capacity owner')
+    tmp=f'{legacy}.{os.getpid()}.compat.tmp';created=False
+    try:
+        os.link(path,tmp,follow_symlinks=False);created=True
+        with open(tmp,encoding='utf-8')as f:
+            if json.load(f)!=payload:raise ValueError('Compatibility capacity readback drift')
+        current=os.stat(legacy,follow_symlinks=False)if os.path.lexists(legacy)else None
+        if (previous is None)!=(current is None) or (previous is not None and (previous.st_dev,previous.st_ino)!=(current.st_dev,current.st_ino)):
+            raise ValueError('Legacy capacity changed during publication')
+        os.replace(tmp,legacy);created=False
+        a=os.stat(path,follow_symlinks=False);b=os.stat(legacy,follow_symlinks=False)
+        if (a.st_dev,a.st_ino)!=(b.st_dev,b.st_ino):raise ValueError('Capacity alias inode drift')
+    finally:
+        if created:os.unlink(tmp)
+
+
+def write_service_capacity(service_id, port, model_limit, *, http_inflight_limit=None,
+                           model_queue_limit=0, framework_version='legacy', values_request_timeout=None) -> str:
+    """Publish the existing PHP admission ABI atomically; no service bootstrap."""
+    service_id, port, model_limit = int(service_id), int(port), int(model_limit)
+    http_limit = model_limit if http_inflight_limit is None else int(http_inflight_limit)
+    queue_limit = int(model_queue_limit)
+    if service_id < 1 or not 1 <= port <= 65535 or model_limit < 1 or http_limit < 1 or queue_limit < 0:
+        raise ValueError('Invalid service capacity metadata')
+    path = service_capacity_path(service_id)
+    payload = dict(service_id=service_id, port=port, pid=os.getpid(),
+                   framework_version=str(framework_version), model_compute_concurrency=model_limit,
+                   http_inflight_limit=http_limit, model_queue_limit=queue_limit)
+    payload.update(service_capacity_identity(service_id, port))
+    payload['readiness'] = 'ready'
+    if values_request_timeout is not None:
+        from request_runtime import positive_budget
+        payload['values_request_timeout'] = positive_budget(values_request_timeout, 'HTTP budget', 3600)
+    if os.getenv('MODE','dev').lower()=='prod':
+        service_admission_inodes(service_id,http_limit,create=True)
+        payload['admission_contract']='shared-inode-v1'
+    publish_service_capacity_payload(path,payload)
+    if os.getenv('MODE','dev').lower()=='prod':
+        try:publish_service_capacity_alias(path,service_capacity_legacy_path(service_id),payload)
+        except BaseException:
+            try:
+                with open(path,encoding='utf-8')as f:owned=json.load(f)==payload
+                if owned:os.unlink(path)
+            except FileNotFoundError:pass
+            raise
     return path
 
 
@@ -136,7 +238,10 @@ async def stop_service_capacity(task, service_id):
             # cleanup during shutdown.
             await asyncio.gather(task, return_exceptions=True)
     finally:
-        remove_service_capacity(f'/tmp/brain_python_service_{int(service_id)}.json')
+        primary=service_capacity_path(service_id)
+        remove_service_capacity(primary)
+        legacy=service_capacity_legacy_path(service_id)
+        if legacy!=primary:remove_service_capacity(legacy)
 
 
 def remove_service_capacity(path) -> None:

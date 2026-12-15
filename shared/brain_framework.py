@@ -1021,7 +1021,7 @@ from common import (
     ok_response, err_response,
     resolve_workers, build_engines, build_cache_engine,
     auto_model_compute_limit, write_service_capacity, remove_service_capacity,
-    schedule_service_capacity, stop_service_capacity, service_capacity_ready,
+    schedule_service_capacity, stop_service_capacity, service_capacity_ready, service_capacity_path,
 )
 from cache_helper import ensure_cache_table, load_service_url, cached_values, singleflight_status, drain_singleflight
 import reverse_learning as rl
@@ -6797,7 +6797,7 @@ def build_app(model_module) -> FastAPI:
     def _write_capacity_file() -> None:
         try:
             data = _capacity_file_payload()
-            s.capacity_file = f"/tmp/brain_python_service_{int(s.SERVICE_ID)}.json"
+            s.capacity_file = service_capacity_path(s.SERVICE_ID)
             s.capacity_task = schedule_service_capacity(data['service_id'], data['port'],
                 data['model_compute_concurrency'], http_inflight_limit=data['http_inflight_limit'],
                 model_queue_limit=data['model_queue_limit'], framework_version=data['framework_version'],

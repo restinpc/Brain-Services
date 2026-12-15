@@ -11,7 +11,7 @@ from test_init_cache_client import actual
 
 ROOT=Path(__file__).resolve().parents[1]
 tree=ast.parse((ROOT/'shared/common.py').read_text(encoding='utf-8'))
-names={'auto_model_compute_limit','write_service_capacity','remove_service_capacity'}
+names={'service_capacity_legacy_path','publish_service_capacity_alias','publish_service_capacity_payload','service_admission_inodes','auto_model_compute_limit','service_capacity_path','write_service_capacity','remove_service_capacity'}
 ns=dict(os=os,json=json)
 IDENTITY=dict(schema_version=2,pid_start_ticks='123',boot_id='fixture',generation='a'*64)
 ns['service_capacity_identity']=lambda *args:dict(IDENTITY)
@@ -19,6 +19,12 @@ exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionD
 
 
 class CapacityMetadataTests(unittest.TestCase):
+    def test_production_path_is_shared_while_dev_retains_tmp(self):
+        with patch.dict(os.environ,{'MODE':'prod'},clear=True):
+            self.assertEqual(ns['service_capacity_path'](80),'/var/lib/brain-model-lifecycle/brain_python_service_80.json')
+        with patch.dict(os.environ,{'MODE':'dev'},clear=True):
+            self.assertEqual(ns['service_capacity_path'](80),'/tmp/brain_python_service_80.json')
+
     def test_http_budget_published_only_after_validation(self):
         expected=dict(service_id=80,port=8942,pid=os.getpid(),framework_version='legacy',model_compute_concurrency=2,http_inflight_limit=10,model_queue_limit=8,values_request_timeout=900,readiness='ready',**IDENTITY)
         opened=mock_open(read_data=json.dumps(expected))
