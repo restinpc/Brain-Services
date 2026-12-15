@@ -13,31 +13,14 @@ model.FRAMEWORK_OPTIONS=model.tomllib.loads(Path(__file__).with_name('eml_init.t
 from brain_framework import build_app
 app=build_app(model)
 
-# Framework's generic standard-model narrative uses different type semantics.
-# Keep wire contract exactly the same, replace only human-readable details.
+# Preserve Model102's wire formatting without BaseHTTPMiddleware's receive
+# task groups. Request.is_disconnected can observe the real ASGI socket again.
+from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette.datastructures import Headers
 import json
-@app.middleware('http')
-async def eml_details(request, call_next):
-    path=request.url.path
-    if path in ('/values','/compute_batch'):
-        q=request.query_params
-        try:
-            if int(q.get('pair','1')) not in (1,3,4) or int(q.get('day','1')) not in (0,1):
-                raise ValueError('EML pair must be 1/3/4 and day 0/1')
-            mode,direction,p=model.parse_params(q.get('type','0'),q.get('var','0'),q.get('param','0'))
-            if mode not in model.CFG['cache']['types_range']: raise ValueError('EML type not enabled in config')
-        except (ValueError,TypeError) as e:
-            return JSONResponse({'status':'error','error':str(e),'payLoad':{}})
-    response=await call_next(request)
-    if path not in ('/','/values') or 'application/json' not in response.headers.get('content-type',''):
-        return response
-    body=b''.join([part async for part in response.body_iterator])
-    headers={k:v for k,v in response.headers.items() if k.lower() not in ('content-length','content-type')}
-    try: data=json.loads(body)
-    except (TypeError,ValueError):
-        from starlette.responses import Response
-        return Response(body,status_code=response.status_code,headers=headers,media_type=response.headers.get('content-type'))
+
+def eml_details(data,path,q):
     if path=='/' and isinstance(data,dict) and data.get('status')=='ok':
         data.setdefault('metadata',{})['eml_mode']={
             'enabled':model.USE_EML_VALUES,'legacy_ml_enabled':False,
@@ -49,10 +32,10 @@ async def eml_details(request, call_next):
             'var':'0=forward; 1=reverse','param':'0=positive K/M; 1=positive M; 2=all signed',
         }
     if path=='/values' and isinstance(data,dict) and data.get('status')=='ok' and isinstance(data.get('payLoad'),dict):
-        values=data['payLoad']; q=request.query_params
+        values=data['payLoad']
         if not model.USE_EML_VALUES:
             data['details']=['EML: выключен. Исходные факторы MQL без обучения EML; var/param не влияют на результат.']
-            return JSONResponse(data,status_code=response.status_code,headers=headers)
+            return data
         direction='прямое' if q.get('var','0')=='0' else 'обратное'
         details=[f'EML: {direction} обучение; type={q.get("type","0")}; param={q.get("param") or "0"}.',
                  'Выходы отдельных нейронов M_i × (K_i x_i + Σ L_ij x_j); это входы Brain, не итоговый прогноз.']
@@ -62,7 +45,56 @@ async def eml_details(request, call_next):
             details.append(f'Сумма выходов EML: {sum(map(float,values.values())):+.8g}; NeuralNet обучается отдельно.')
         else: details.append('Нет ненулевых преобразованных факторов для данной даты.')
         data['details']=details
-    return JSONResponse(data,status_code=response.status_code,headers=headers)
+    return data
+
+
+class _EMLDetailsMiddleware:
+    def __init__(self,app):
+        self.app=app
+
+    async def __call__(self,scope,receive,send):
+        if scope['type']!='http':
+            return await self.app(scope,receive,send)
+        request=Request(scope)
+        path=request.url.path
+        if path in ('/values','/compute_batch'):
+            q=request.query_params
+            try:
+                if int(q.get('pair','1')) not in (1,3,4) or int(q.get('day','1')) not in (0,1):
+                    raise ValueError('EML pair must be 1/3/4 and day 0/1')
+                mode,direction,p=model.parse_params(q.get('type','0'),q.get('var','0'),q.get('param','0'))
+                if mode not in model.CFG['cache']['types_range']:raise ValueError('EML type not enabled in config')
+            except (ValueError,TypeError) as error:
+                return await JSONResponse({'status':'error','error':str(error),'payLoad':{}})(scope,receive,send)
+        if path not in ('/','/values'):
+            return await self.app(scope,receive,send)
+        pending=None
+        parts=[]
+        async def send_details(message):
+            nonlocal pending
+            if message['type']=='http.response.start':
+                if 'application/json' in Headers(raw=message.get('headers',[])).get('content-type',''):
+                    pending=message
+                    return
+            elif message['type']=='http.response.body' and pending is not None:
+                parts.append(message.get('body',b''))
+                if message.get('more_body',False):return
+                body=b''.join(parts)
+                try:data=json.loads(body)
+                except (TypeError,ValueError):
+                    await send(pending)
+                    pending=None
+                    return await send({'type':'http.response.body','body':body})
+                headers={k:v for k,v in Headers(raw=pending.get('headers',[])).items()
+                         if k.lower() not in ('content-length','content-type')}
+                response=JSONResponse(eml_details(data,path,request.query_params),
+                    status_code=pending['status'],headers=headers)
+                pending=None
+                return await response(scope,receive,send)
+            await send(message)
+        await self.app(scope,receive,send_details)
+
+app.add_middleware(_EMLDetailsMiddleware)
 
 if __name__=='__main__':
     import uvicorn

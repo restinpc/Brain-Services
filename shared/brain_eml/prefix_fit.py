@@ -47,9 +47,34 @@ def _state(prepared,stop,ptr,idx,val,M,ids,attempts,accepted,growth,param,max_me
     w=SparseWeights(ptr,idx,val,{k:i for i,k in enumerate(keys)},int(max_memory_mib*1024**2))
     state=State(keys,w,M,{'rows':stop,'universe':d,'active':n,'attempts':int(attempts),'accepted':int(accepted),'growth':int(growth),'precision':None})
     rows=prepared.rows[:stop]; y=prepared.y[:stop]
-    pred=np.array([sum(transform(state,row,mode=0).values()) for row in rows])
+    import sys,platform
+    if sys.version_info[:2]==(3,12) and platform.python_implementation()=='CPython':
+        from .prepared_prediction import predictions
+        pred=predictions(state,prepared,stop)
+    else:
+        pred=_prepared_predictions(state,rows)
     state.stats['precision']=precision(pred,y)
     return state
+
+def _prepared_predictions(state,rows):
+    """The established output formula on factory-validated immutable rows.
+
+    prepare() has already performed normalize/finite validation. Keep column
+    order, the same NumPy BLAS expression, float conversion and Python sum;
+    avoid validating/copying each row and constructing throwaway output dicts.
+    This only computes reporting precision, never updates training weights.
+    """
+    out=np.empty(len(rows),np.float64)
+    positions=state.W.positions
+    for r,row in enumerate(rows):
+        pos=sorted(positions[k] for k in row if k in positions)
+        if not pos:
+            out[r]=0.;continue
+        vec=np.asarray([row[state.keys[i]] for i in pos],np.float64)
+        values=(state.W.columns(pos) @ vec)*state.M
+        if not np.isfinite(values).all():raise ArithmeticError('nonfinite EML output')
+        out[r]=sum(float(values[i]) for i in np.flatnonzero(values))
+    return out
 
 def _fallback(prepared,stops,reverse,settings):
     return {i:train(prepared.rows[:i],prepared.y[:i],mode=0,reverse=reverse,**settings) for i in stops}

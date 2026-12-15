@@ -8,6 +8,10 @@ init_per_worker_mib = 10240
 init_pool_memory_mib = 327680
 init_host_reserve_mib = 32768
 
+[values]
+# A separate operational section is ignored by the previous strict Init reader.
+prepared = true
+
 [framework.dataset]
 snapshot_identity = "causal_prefix"
 snapshot_asof = "request_date"

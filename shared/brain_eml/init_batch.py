@@ -27,7 +27,7 @@ class Snapshot:
     asof: datetime | None = None
 
 
-RUNTIME_KEYS=frozenset(('init_optimized','init_workers','init_snapshot_mib','init_per_worker_mib','init_pool_memory_mib','init_host_reserve_mib'))
+RUNTIME_KEYS=frozenset(('init_optimized','values_prepared','init_workers','init_snapshot_mib','init_per_worker_mib','init_pool_memory_mib','init_host_reserve_mib'))
 
 def runtime_settings(model):
     # Separate operational TOML preserves the old MODEL_CACHE_VERSION, which
@@ -36,11 +36,17 @@ def runtime_settings(model):
     if not getattr(model,'USE_EML_VALUES',False):return {}
     path=Path(model.__file__).with_name('eml_init.toml')
     if not path.is_file():return {}
-    cfg=tomllib.loads(path.read_text(encoding='utf-8')).get('eml',{})
-    if not isinstance(cfg,dict) or set(cfg)-RUNTIME_KEYS or type(cfg.get('init_optimized',False)) is not bool:
+    document=tomllib.loads(path.read_text(encoding='utf-8'))
+    cfg=document.get('eml',{})
+    # Do not add a new key to [eml]: the previous live Init reader rejects it.
+    if not isinstance(cfg,dict) or set(cfg)-(RUNTIME_KEYS-{'values_prepared'}) or type(cfg.get('init_optimized',False)) is not bool:
         raise ValueError('invalid EML Init runtime configuration')
     for key,value in cfg.items():
         if key!='init_optimized' and (type(value) is not int or value<1):raise ValueError('invalid EML Init option '+key)
+    values=document.get('values',{})
+    if not isinstance(values,dict) or set(values)-{'prepared'} or type(values.get('prepared',False)) is not bool:
+        raise ValueError('invalid EML values runtime configuration')
+    if values:cfg={**cfg,'values_prepared':values.get('prepared',False)}
     return cfg
 
 def capture(model, state, tasks, rates_table, runtime=None):

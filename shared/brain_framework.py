@@ -3635,6 +3635,10 @@ def build_app(model_module) -> FastAPI:
     ))
     _SERVICE_CONFIG = _load_service_config(_model_dir)
     _c = _SERVICE_CONFIG  # алиас
+    _eml_values_runtime = None
+    if getattr(model_module,'USE_EML_VALUES',False):
+        from brain_eml.prepared_runtime import install as install_prepared_values
+        _eml_values_runtime = install_prepared_values(model_module)
 
     # Хелпер: config.toml[section][key] → model.py attr → .env → default
     def _get(section: str, key: str, attr: str, env_key: str = "", default=None):
@@ -6888,6 +6892,7 @@ def build_app(model_module) -> FastAPI:
                 "framework_version":  FRAMEWORK_VERSION,
                 "framework_sha":      _FRAMEWORK_SHA256,
                 "framework_loaded_at": _FRAMEWORK_LOADED_AT,
+                "eml_values_runtime": _eml_values_runtime() if _eml_values_runtime else None,
                 "pid":                os.getpid(),
                 "model_active":       (s.runtime_coordinator.model_active if s.runtime_coordinator else 0),
                 "model_waiting":      (s.runtime_coordinator.model_waiting if s.runtime_coordinator else 0),
