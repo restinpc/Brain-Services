@@ -17,7 +17,7 @@ class DurabilityTests(unittest.IsolatedAsyncioTestCase):
     def setup_probe(self,cached=True):
         dt=datetime.datetime(2025,1,21,2)
         trainer=AsyncMock(return_value=({'x':1.23456789012345},.97,2,50,cached))
-        ns={'datetime':datetime.datetime,'train_at_date':trainer,'train_prebuilt_records':trainer,
+        ns={'asyncio':asyncio,'is_connection_error':lambda error:getattr(error,'transport_failure',False),'datetime':datetime.datetime,'train_at_date':trainer,'train_prebuilt_records':trainer,
             'collect_extremums_back':lambda *a,**k:[(dt,1)],'collect_extremums_forward':lambda *a,**k:[(dt,1)],
             '_seq_codes_cache':{},'_SEQ_CODES_CACHE_MAX':512,'_train_at_date_cache':{},
             '_build_records_from_seq_codes':lambda **k:[object()],'total_precision':lambda *a,**k:.1}
@@ -67,5 +67,76 @@ class DurabilityTests(unittest.IsolatedAsyncioTestCase):
             obj,trainer,args=self.setup_probe();obj.reserve_slot.return_value=False
             with self.assertRaisesRegex(RuntimeError,'ML_TRAINING_PENDING'):await getattr(obj,method)(**args)
             trainer.assert_not_awaited();obj.save_universe.assert_not_awaited();obj.finish_slot.assert_not_awaited()
+
+
+    async def test_uncertain_universe_commit_does_not_write_failed_or_repeat_training(self):
+        for method in ('train_and_save','maybe_retrain'):
+            with self.subTest(method=method):
+                obj,trainer,args=self.setup_probe()
+                durable=({'x':1.23456789012345},.97)
+                async def committed(**kwargs):
+                    obj.load_universe.return_value=durable
+                    raise RuntimeError('DB_CLEANUP_TIMEOUT: transaction outcome must be read back; do not replay writes')
+                obj.save_universe.side_effect=committed
+                with self.assertRaisesRegex(RuntimeError,'DB_CLEANUP_TIMEOUT'):
+                    await getattr(obj,method)(**args)
+                obj.finish_slot.assert_not_awaited()
+                obj.reserve_slot.return_value=False
+                result=await getattr(obj,method)(**args)
+                self.assertEqual(result,durable)
+                self.assertEqual(trainer.await_count,1)
+                self.assertEqual(obj.save_universe.await_count,1)
+
+    async def test_finish_commit_failure_never_overwrites_job_with_failed(self):
+        for method in ('train_and_save','maybe_retrain'):
+            for error in (RuntimeError('DB_CLEANUP_TIMEOUT: uncertain COMMIT'),RuntimeError('status SQL failed')):
+                with self.subTest(method=method,error=str(error)):
+                    obj,trainer,args=self.setup_probe()
+                    states=[]
+                    async def finish(**kwargs):
+                        states.append(kwargs['state'])
+                        raise error
+                    obj.finish_slot.side_effect=finish
+                    with self.assertRaises(RuntimeError):await getattr(obj,method)(**args)
+                    self.assertEqual(states,['done'])
+                    self.assertEqual(obj.save_universe.await_count,1)
+
+    async def test_cancelled_publication_does_not_issue_another_status_write(self):
+        for method in ('train_and_save','maybe_retrain'):
+            with self.subTest(method=method):
+                obj,trainer,args=self.setup_probe()
+                obj.save_universe.side_effect=asyncio.CancelledError()
+                with self.assertRaises(asyncio.CancelledError):await getattr(obj,method)(**args)
+                obj.finish_slot.assert_not_awaited()
+
+    async def test_lost_transport_during_publication_requires_readback(self):
+        for method in ('train_and_save','maybe_retrain'):
+            with self.subTest(method=method):
+                obj,trainer,args=self.setup_probe()
+                error=ConnectionError('acknowledgement lost');error.transport_failure=True
+                obj.save_universe.side_effect=error
+                with self.assertRaises(ConnectionError):await getattr(obj,method)(**args)
+                obj.finish_slot.assert_not_awaited()
+
+    async def test_training_failure_still_releases_owned_reservation(self):
+        for method in ('train_and_save','maybe_retrain'):
+            for error in (ValueError('bad input'),asyncio.CancelledError()):
+                with self.subTest(method=method,error=type(error).__name__):
+                    obj,trainer,args=self.setup_probe();trainer.side_effect=error
+                    with self.assertRaises(type(error)):await getattr(obj,method)(**args)
+                    obj.save_universe.assert_not_awaited()
+                    self.assertEqual(obj.finish_slot.await_count,1)
+                    self.assertEqual(obj.finish_slot.await_args.kwargs['state'],'failed')
+
+    async def test_reporting_failure_does_not_reverse_committed_completion(self):
+        for method in ('train_and_save','maybe_retrain'):
+            with self.subTest(method=method):
+                obj,trainer,args=self.setup_probe()
+                def report(message):
+                    if 'ml-train' in message:raise ValueError('reporter failed')
+                with self.assertRaisesRegex(ValueError,'reporter failed'):
+                    await getattr(obj,method)(**args,log_fn=report)
+                self.assertEqual(obj.finish_slot.await_count,1)
+                self.assertEqual(obj.finish_slot.await_args.kwargs['state'],'done')
 
 if __name__=='__main__':unittest.main()

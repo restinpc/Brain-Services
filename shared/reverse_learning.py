@@ -1742,6 +1742,7 @@ class ReverseStore:
                     return loaded
                 raise RuntimeError("ML_TRAINING_PENDING: reserved job has no durable universe")
 
+        publication_phase = 'training'
         try:
             universe, pr, iters, ext_cnt, _from_train_cache = await train_at_date(
                 np_simple_rates=np_simple_rates,
@@ -1764,6 +1765,7 @@ class ReverseStore:
                 return universe, pr
 
             if universe:
+                publication_phase = 'universe'
                 await self.save_universe(
                     pair=pair,
                     day_flag=day_flag,
@@ -1781,6 +1783,7 @@ class ReverseStore:
                     target_precision=target_precision,
                 )
 
+            publication_phase = 'completion'
             await self.finish_slot(
                 pair=pair,
                 day_flag=day_flag,
@@ -1812,7 +1815,14 @@ class ReverseStore:
             return universe, pr
 
         except BaseException as e:
-            if not skip_db_writes:
+            # A missing COMMIT acknowledgement is not proof of failure. Once
+            # completion starts, never overwrite a possibly committed done job.
+            # Preserve the original error for durable readback; do not replay SQL.
+            uncertain = (isinstance(e, (asyncio.CancelledError, TimeoutError))
+                         or is_connection_error(e)
+                         or str(e).startswith(('DB_CLEANUP_TIMEOUT:', 'DB_QUERY_TIMEOUT:', 'DB_TRANSACTION_TIMEOUT:')))
+            can_fail = publication_phase == 'training' or (publication_phase == 'universe' and not uncertain)
+            if not skip_db_writes and can_fail:
                 try:
                     await self.finish_slot(
                         pair=pair,
@@ -1983,6 +1993,7 @@ class ReverseStore:
                         return loaded_after_wait
                     raise RuntimeError("ML_TRAINING_PENDING: reserved job has no durable universe")
 
+            publication_phase = 'training'
             try:
                 universe, pr, iters, ext_cnt, from_train_cache = await train_prebuilt_records(
                     records=records,
@@ -2008,6 +2019,7 @@ class ReverseStore:
                     return universe, pr
 
                 if universe:
+                    publication_phase = 'universe'
                     await self.save_universe(
                         pair=pair,
                         day_flag=day_flag,
@@ -2025,6 +2037,7 @@ class ReverseStore:
                         target_precision=target_precision,
                     )
 
+                publication_phase = 'completion'
                 await self.finish_slot(
                     pair=pair,
                     day_flag=day_flag,
@@ -2056,7 +2069,14 @@ class ReverseStore:
                 return universe, pr
 
             except BaseException as e:
-                if not skip_db_writes:
+                # A missing COMMIT acknowledgement is not proof of failure. Once
+                # completion starts, never overwrite a possibly committed done job.
+                # Preserve the original error for durable readback; do not replay SQL.
+                uncertain = (isinstance(e, (asyncio.CancelledError, TimeoutError))
+                             or is_connection_error(e)
+                             or str(e).startswith(('DB_CLEANUP_TIMEOUT:', 'DB_QUERY_TIMEOUT:', 'DB_TRANSACTION_TIMEOUT:')))
+                can_fail = publication_phase == 'training' or (publication_phase == 'universe' and not uncertain)
+                if not skip_db_writes and can_fail:
                     try:
                         await self.finish_slot(
                             pair=pair,
