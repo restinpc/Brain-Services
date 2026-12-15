@@ -231,6 +231,36 @@ class CompositeCapacityTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'COMPOSITE_SERVICE_SINGLE_PROCESS_REQUIRED'):
                     boot(ROOT)
 
+    def test_second_live_publisher_is_rejected_by_real_legacy_alias_guard(self):
+        import multiprocessing
+        _, c, _, _, _ = actual(self.lab, 2, self.port)
+        path = Path(c.write_service_capacity(104, self.port, 10))
+        original = json.loads(path.read_text())
+        ctx = multiprocessing.get_context('fork')
+        read, write = ctx.Pipe(duplex=False)
+        def publish_again():
+            try:
+                c.write_service_capacity(104, self.port, 10)
+                write.send('unexpected publication')
+            except ValueError as error:
+                write.send(str(error))
+            finally:
+                write.close()
+        child = ctx.Process(target=publish_again)
+        child.start()
+        try:
+            self.assertTrue(read.poll(5))
+            self.assertEqual(read.recv(), 'Foreign live legacy capacity owner')
+            child.join(5)
+            self.assertEqual(child.exitcode, 0)
+            self.assertEqual(json.loads((self.lab / 'legacy' / path.name).read_text()), original)
+            self.assertFalse(path.exists(), 'failed competing publication cannot leave ready metadata')
+            self.assertEqual(self.php(model=104), 'waiting')
+        finally:
+            read.close()
+            write.close()
+            child.join(5)
+
 
 if __name__ == '__main__':
     unittest.main()
