@@ -19,6 +19,7 @@ if _HERE not in sys.path:
 
 from brain_framework import get_service_config, run_standard_model
 from patterns import FIGURE_CATALOG, scan_ohlc
+from request_runtime import run_worker
 
 
 RATES_SOURCES = {
@@ -42,6 +43,21 @@ def _as_datetime(value) -> datetime:
     if isinstance(value, datetime):
         return value.replace(microsecond=0)
     return datetime.combine(value, datetime.min.time())
+
+
+def _detect_source_rows(source: list, source_name: str) -> tuple[list[dict], dict[str, int]]:
+    # Pure preparation/detection only: SQL engines and connections stay on the loop.
+    dates = [_as_datetime(row[0]) for row in source]
+    opens = [float(row[1]) for row in source]
+    closes = [float(row[2]) for row in source]
+    highs = [float(row[3]) for row in source]
+    lows = [float(row[4]) for row in source]
+    detected = scan_ohlc(dates, opens, highs, lows, closes)
+    figure_counts: dict[str, int] = {}
+    for row in detected:
+        row["source_name"] = source_name
+        figure_counts[row["event_type"]] = figure_counts.get(row["event_type"], 0) + 1
+    return detected, figure_counts
 
 
 async def _load_ohlc(engine_brain, engine_vlad, table_name: str) -> list:
@@ -90,19 +106,15 @@ async def enrich_dataset(engine_vlad, engine_brain) -> dict:
             counts[source_name] = 0
             continue
 
-        dates = [_as_datetime(row[0]) for row in source]
-        opens = [float(row[1]) for row in source]
-        closes = [float(row[2]) for row in source]
-        highs = [float(row[3]) for row in source]
-        lows = [float(row[4]) for row in source]
-        detected = scan_ohlc(dates, opens, highs, lows, closes)
-        for row in detected:
-            row["source_name"] = source_name
-            figure_counts[row["event_type"]] = figure_counts.get(row["event_type"], 0) + 1
+        # Existing worker ownership keeps the pipeline/lifecycle leases until
+        # detection actually ends, including cancellation during native work.
+        detected, source_counts = await run_worker(None, _detect_source_rows, source, source_name)
+        for name, count in source_counts.items():
+            figure_counts[name] = figure_counts.get(name, 0) + count
         rows.extend(detected)
         counts[source_name] = len(detected)
 
-    rows.sort(key=lambda row: (row["date_dt"], row["source_name"], row["event_type"]))
+    await run_worker(None, rows.sort, key=lambda row: (row["date_dt"], row["source_name"], row["event_type"]))
 
     async with engine_vlad.begin() as conn:
         await conn.execute(text(f"""
