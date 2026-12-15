@@ -21,6 +21,8 @@ from common import (
     resolve_workers,
     build_engines,
     build_cache_engine,
+    schedule_service_capacity, stop_service_capacity, service_capacity_ready,
+    service_capacity_identity,
 )
 from cache_helper import ensure_cache_table, cached_values
 
@@ -578,13 +580,22 @@ async def lifespan(app: FastAPI):
         await ensure_cache_table(engine_cache)
     log(f"SERVICE_URL (self): {app.state.service_url}", NODE_NAME, force=True)
 
-    yield
-
-    await app.state.http_client.aclose()
-    await engine_vlad.dispose()
-    await engine_brain.dispose()
-    await engine_super.dispose()
-    await engine_cache.dispose()
+    # Match the existing per-service worker policy; publish only after startup
+    # data is ready and this process owns the listener (shared publisher).
+    app.state.model_limit = await resolve_workers(engine_super, SERVICE_ID, default=1)
+    app.state.capacity_task = schedule_service_capacity(
+        SERVICE_ID, PORT, app.state.model_limit,
+        framework_version="composite+shared-capacity",
+    )
+    try:
+        yield
+    finally:
+        await stop_service_capacity(app.state.capacity_task, SERVICE_ID)
+        await app.state.http_client.aclose()
+        await engine_vlad.dispose()
+        await engine_brain.dispose()
+        await engine_super.dispose()
+        await engine_cache.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -611,7 +622,11 @@ async def get_metadata():
         "weights_cached": {str(mid): app.state.child_weights[mid] is not None for mid in CHILD_MODEL_IDS},
         "metadata": {"child_models": CHILD_MODEL_IDS, "monolith_php_sh": MONOLITH_PHP_SH, "monolith_cache_script": MONOLITH_CACHE_SCRIPT,
                      "init_contract": getattr(app.state, 'init_contract', None),
-                     "init_cache_client": app.state.init_cache_client, "cache_writer": app.state.cache_writer, "cache_storage": "SUPER_*"},
+                     "init_cache_client": app.state.init_cache_client, "cache_writer": app.state.cache_writer, "cache_storage": "SUPER_*",
+                     "service_id": SERVICE_ID, "pid": os.getpid(),
+                     "capacity_ready": service_capacity_ready(app.state.capacity_task),
+                     "model_compute_concurrency": app.state.model_limit,
+                     **service_capacity_identity(SERVICE_ID, PORT)},
     }
 
 
@@ -762,10 +777,13 @@ from service_init import install_complex
 install_complex(app, globals())
 
 if __name__ == "__main__":
-    import asyncio as _asyncio
-    async def _get_workers():
-        return await resolve_workers(engine_super, SERVICE_ID, default=1)
-    _workers = _asyncio.run(_get_workers())
+    # Same PID-bound capacity contract as the existing legacy services.
+    # The resolved model limit above bounds PHP admission, not OS processes.
+    for _setting in ("WORKERS", "WEB_CONCURRENCY"):
+        _value = int(os.getenv(_setting, "0"))
+        if _value > 1:
+            raise RuntimeError(f"COMPOSITE_SERVICE_SINGLE_PROCESS_REQUIRED: {_setting}>1")
+    _workers = 1
     log(f"Starting with {_workers} worker(s) in {MODE} mode", NODE_NAME, force=True)
     try:
         uvicorn.run("server:app", host="0.0.0.0", port=PORT, reload=False, workers=_workers)
