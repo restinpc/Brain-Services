@@ -171,18 +171,31 @@ class Model89Enrichment(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ns['_RESULT_CACHE'],{'keep':'old'})
 
     async def test_nine_http_clients_remain_responsive_during_real_detection(self):
+        # IsolatedAsyncioTestCase forces debug=True. Measure the unchanged 1s
+        # production latency contract without debug traceback/logging overhead;
+        # all other ownership/cancellation tests retain the default debug mode.
+        loop=asyncio.get_running_loop();original_debug=loop.get_debug();loop.set_debug(False)
         entered=threading.Event()
         def scan(*args):entered.set();return patterns.scan_ohlc(*args)
         ns=model(rows=corpus(1300),scan=scan);e=Engine()
+        handlers=set();server_writers=set();client_writers=set();clients=[]
         async def handler(reader,writer):
-            await reader.readuntil(b'\r\n\r\n');writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK')
-            await writer.drain();writer.close();await writer.wait_closed()
+            owner=asyncio.current_task();handlers.add(owner);server_writers.add(writer)
+            try:
+                await reader.readuntil(b'\r\n\r\n');writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK')
+                await writer.drain()
+            finally:
+                writer.close();await writer.wait_closed();handlers.discard(owner)
         server=await asyncio.start_server(handler,'127.0.0.1',0);port=server.sockets[0].getsockname()[1]
         async def request():
-            start=time.perf_counter();reader,writer=await asyncio.open_connection('127.0.0.1',port)
-            writer.write(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n');await writer.drain()
-            data=await reader.read();writer.close();await writer.wait_closed()
-            self.assertIn(b'200 OK',data);return time.perf_counter()-start
+            writer=None;start=time.perf_counter()
+            try:
+                reader,writer=await asyncio.open_connection('127.0.0.1',port);client_writers.add(writer)
+                writer.write(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n');await writer.drain()
+                data=await reader.read();self.assertIn(b'200 OK',data)
+                return time.perf_counter()-start
+            finally:
+                if writer is not None:writer.close();await writer.wait_closed()
         with ns['_sql_patch']:
             task=asyncio.create_task(rebuild(ns,e)())
             try:
@@ -190,11 +203,22 @@ class Model89Enrichment(unittest.IsolatedAsyncioTestCase):
                     if entered.is_set():break
                     await asyncio.sleep(.005)
                 self.assertTrue(entered.is_set());self.assertFalse(task.done())
-                latencies=await asyncio.wait_for(asyncio.gather(*(request()for _ in range(9))),1)
+                clients=[asyncio.create_task(request())for _ in range(9)]
+                latencies=await asyncio.wait_for(asyncio.gather(*clients),1)
                 self.assertLess(max(latencies),1)
-                print({'model89_http_clients':9,'max_seconds':max(latencies),'real_detector':True})
+                print({'model89_http_clients':9,'max_seconds':max(latencies),'real_detector':True,'loop_debug':loop.get_debug()})
             finally:
-                await task;server.close();await server.wait_closed()
+                try:
+                    for client in clients:
+                        if not client.done():client.cancel()
+                    await asyncio.gather(*clients,return_exceptions=True)
+                    server.close();await server.wait_closed()
+                    for writer in server_writers:writer.close()
+                    if handlers:await asyncio.gather(*handlers,return_exceptions=True)
+                    await task
+                    self.assertTrue(all(client.done()for client in clients))
+                    self.assertTrue(all(writer.is_closing()for writer in server_writers|client_writers))
+                finally:loop.set_debug(original_debug)
 
 
 if __name__=='__main__':unittest.main(verbosity=2)
