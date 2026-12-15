@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 import time
 import unittest
+from types import SimpleNamespace
 
 SOURCE = Path(__file__).resolve().parents[1] / 'shared/db_runtime.py'
 TREE = ast.parse(SOURCE.read_text(encoding='utf-8-sig'))
@@ -28,6 +29,44 @@ class Driver:
 
 
 class CleanupCompletionRace(unittest.IsolatedAsyncioTestCase):
+    async def test_nested_closed_owner_cannot_close_a_reborrowed_driver(self):
+        driver = Driver()
+        owner = SimpleNamespace(closed=False, invalidated=False)
+
+        async def cleanup():
+            owner.closed = True
+            driver.borrowed_again = True
+            # The inner close finished; its outer async manager is pending.
+            await asyncio.sleep(.02)
+            return 'released'
+
+        result = await finish_cleanup(cleanup(), driver, timeout=.005, connection=owner)
+        self.assertEqual(result, 'released')
+        self.assertEqual(driver.closes, 0)
+        self.assertFalse(driver.closed_reused_connection)
+
+    async def test_invalidated_owner_does_not_close_a_released_driver(self):
+        driver = Driver()
+        owner = SimpleNamespace(closed=False, invalidated=True)
+
+        async def cleanup():
+            await asyncio.sleep(.02)
+
+        await finish_cleanup(cleanup(), driver, timeout=.005, connection=owner)
+        self.assertEqual(driver.closes, 0)
+
+    async def test_pending_owned_cleanup_still_expires(self):
+        driver = Driver()
+        owner = SimpleNamespace(closed=False, invalidated=False)
+
+        async def cleanup():
+            await driver.closed.wait()
+            raise ConnectionError('unacknowledged commit')
+
+        with self.assertRaisesRegex(RuntimeError, '^DB_CLEANUP_TIMEOUT:'):
+            await finish_cleanup(cleanup(), driver, timeout=.005, connection=owner)
+        self.assertEqual(driver.closes, 1)
+
     async def test_completed_success_is_not_reclassified_after_loop_delay(self):
         driver = Driver()
         sentinel = object()
