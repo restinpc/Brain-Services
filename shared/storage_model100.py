@@ -8,7 +8,7 @@ import re
 from .model100_h1_features import clock,digest,canonical
 from .model100_feature_store import SETS,parsed,decode_row
 from .model100_rich_context import VERSION,GROUPS
-from .model100_rich_store import encode_context,decode_context_record,FIXED_COLUMNS
+from .model100_rich_store import encode_context,FIXED_COLUMNS
 from .storage_payloads import PayloadStore,StorageConflict
 from .storage_rich_context import RichContextStore
 from .storage_async import with_payload_store
@@ -163,6 +163,7 @@ async def get_context_range(engine,start,end,mode,version,groups,numeric,storage
 
 async def get_context_range_on_connection(conn,start,end,mode,version,groups,numeric,storage_schema,storage_table):
     from sqlalchemy import text
+    from .model100_rich_store import decode_context_record
     table=table_name(storage_schema,storage_table)
     if set(groups)-set(GROUPS):raise ValueError('UNKNOWN_RICH_GROUP')
     args=dict(v=version,m=mode,a=clock(start).replace(tzinfo=None),b=clock(end).replace(tzinfo=None))
