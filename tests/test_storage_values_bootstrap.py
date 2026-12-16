@@ -38,7 +38,7 @@ class DB:
   if sql.startswith('CREATE TABLE'):
    name=sql.split()[2].strip('`').split('.')[-1].strip('`');self.kinds[name]='BASE TABLE';return Result([])
   if 'SELECT logical_table' in sql:return Result([(args[0],)] if args[0] in self.registry else [])
-  if 'DEFAULT_COLLATION_NAME' in sql:return Result([('utf8mb4_0900_ai_ci',)])
+  if 'SELECT COLLATION_NAME' in sql:return Result([('utf8mb4_0900_ai_ci',)])
   if sql.startswith('CREATE ALGORITHM'):
    name=sql.split(' VIEW `')[1].split('`')[0];self.kinds[name]='VIEW';self.views[name]=sql.split(' AS ',1)[1];return Result([])
   if 'SELECT VIEW_DEFINITION' in sql:return Result([(self.views[args[0]],)])
@@ -73,6 +73,20 @@ class FreshValuesTests(unittest.TestCase):
   db=DB();db.fail='CREATE ALGORITHM'
   with self.assertRaisesRegex(RuntimeError,'CREATION_INCOMPLETE_NO_REPLAY'):self.create(db,'new')
   self.assertEqual(sum(q.startswith('CREATE ALGORITHM') for q in db.sql),1);self.assertEqual(db.commits,0);self.assertEqual(db.locks,0)
+ def test_startup_fresh_contract_errors_propagate_inline_errors_keep_old_behavior(self):
+  import asyncio
+  for path in ('shared/brain_framework.py','33/server.py','34/server.py'):
+   tree=ast.parse((ROOT/path).read_text(encoding='utf-8-sig'))
+   block=next(n for n in ast.walk(tree) if isinstance(n,ast.Try) and any(isinstance(c,ast.Call) and isinstance(c.func,ast.Name) and c.func.id=='ensure_cache_table' for x in n.body for c in ast.walk(x)))
+   fn=ast.AsyncFunctionDef(name='exercise',args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],kw_defaults=[],defaults=[]),body=[block],decorator_list=[])
+   mod=ast.fix_missing_locations(ast.Module(body=[fn],type_ignores=[]))
+   for error,raises in [(RuntimeError('VALUES_FRESH_CREATION_INCOMPLETE_NO_REPLAY'),True),(OSError('old inline connection failure'),False)]:
+    async def ensure(*args):raise error
+    ctx=dict(ensure_cache_table=ensure,engine_vlad=None,s=SimpleNamespace(engine_cache=None,cache_table='new',NODE_NAME='test'),NODE_NAME='test',log=lambda *a,**k:None)
+    exec(compile(mod,'<actual startup guard>','exec'),ctx)
+    if raises:
+     with self.assertRaisesRegex(RuntimeError,'VALUES_FRESH_'):asyncio.run(ctx['exercise']())
+    else:asyncio.run(ctx['exercise']())
  def test_template_calls_common_factory_no_model_id_enablement(self):
   source=(ROOT/'shared/cache_helper.py').read_text(encoding='utf-8-sig');start=source.index('async def ensure_cache_table(');end=source.index('async def load_service_url',start)
   self.assertIn('ensure_fresh_cache(engine_vlad, table_name, _ddl_for_table(table_name))',source[start:end])

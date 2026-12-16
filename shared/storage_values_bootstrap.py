@@ -46,8 +46,10 @@ def _validate_shared(db):
      or (pool[2][1]=='longtext' and pool[2][5]!='utf8mb4') or any(r[3]!='NO' for r in pool)):
   raise RuntimeError('VALUES_FRESH_POOL_SCHEMA_MISMATCH')
  indexes=_rows(db,'SHOW INDEX FROM brain_storage_payload')
- unique={(r[2],r[4]) for r in indexes if r[1]==0 and r[3]==1 and r[7] is None}
- if ('PRIMARY','id') not in unique or not any(c=='sha' for _,c in unique):
+ unique={}
+ for r in indexes:
+  if r[1]==0:unique.setdefault(r[2],[]).append((r[4],r[7]))
+ if unique.get('PRIMARY')!=[('id',None)] or [('sha',None)] not in unique.values():
   raise RuntimeError('VALUES_FRESH_POOL_INDEX_MISMATCH')
  registry=_columns(db,REGISTRY)
  expected=('varchar(64)','varchar(64)','varchar(32)','binary(32)','bigint','varchar(48)','binary(32)')
@@ -79,11 +81,13 @@ def bootstrap(db,table,logical_ddl):
  try:
   kind=_kind(db,table)
   if kind=='BASE TABLE':return dict(created=False,layout='inline')
-  if kind=='VIEW':return dict(created=False,layout=FORMAT,ref_table=_validate_view(db,table))
-  if kind is not None:raise RuntimeError('VALUES_FRESH_TABLE_TYPE')
-  fresh=True
+  if kind not in (None,'VIEW'):raise RuntimeError('VALUES_FRESH_TABLE_TYPE')
+  fresh=kind is None
   acquired=_rows(db,'SELECT GET_LOCK(%s,5)',(lock,))[0][0]==1
   if not acquired:raise RuntimeError('VALUES_FRESH_CREATION_LEASE_BUSY')
+  # The initial dictionary read may own an RR snapshot from before the winner
+  # committed. Named leases survive rollback; refresh before checking again.
+  db.rollback()
   kind=_kind(db,table)
   if kind=='BASE TABLE':return dict(created=False,layout='inline')
   if kind=='VIEW':return dict(created=False,layout=FORMAT,ref_table=_validate_view(db,table))
@@ -109,7 +113,7 @@ def bootstrap(db,table,logical_ddl):
   ddl=re.sub(r'result_json\s+MEDIUMTEXT\s+NOT NULL','payload_id BIGINT UNSIGNED NOT NULL',ddl)
   ddl=ddl.replace(') ENGINE=',', FOREIGN KEY (payload_id) REFERENCES brain_storage_payload(id)) ENGINE=',1)
   _execute(db,ddl)
-  collation=_rows(db,'SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=DATABASE()')[0][0];ident(collation)
+  collation=_rows(db,'SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=\'params_json\'',(refs,))[0][0];ident(collation)
   if not collation.startswith('utf8mb4_'):raise RuntimeError('VALUES_FRESH_UTF8MB4_SCHEMA_REQUIRED')
   expressions=['CONVERT(p.body USING utf8mb4) COLLATE '+ident(collation)+' AS result_json' if c=='result_json' else 'r.'+ident(c) for c in COLUMNS]
   _execute(db,f'CREATE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW {ident(table)} AS SELECT '+','.join(expressions)+f' FROM {ident(refs)} r STRAIGHT_JOIN brain_storage_payload p ON p.id=r.payload_id')
