@@ -17,6 +17,7 @@ import weakref
 import random
 import time
 from collections import OrderedDict
+from pathlib import Path
 import zlib as _zlib
 from datetime import datetime
 
@@ -24,8 +25,17 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy import text
 from sqlalchemy.exc import InternalError, OperationalError
 from db_runtime import execute_query, connection_scope, is_connection_error
-from storage_values_native import insert_rows as insert_values_rows
+from storage_values_native import (insert_rows as insert_values_rows,
+                                   FORMAT as VALUES_STORAGE_FORMAT,
+                                   WRITER_SHA256 as VALUES_STORAGE_WRITER_SHA256)
 from request_runtime import BoundedSingleFlight, invoke_callback
+
+# Capture the helper artifact at import, not from disk on later health requests.
+# Like the existing native writer constant, an unreadable artifact is unproven.
+try:
+    _CACHE_HELPER_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+except OSError:
+    _CACHE_HELPER_SHA256 = "unavailable"
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +57,14 @@ _EMPTY_CHECKED_MAX = 4096
 
 def singleflight_status():
     return _BOUNDED_MISS_FLIGHTS.snapshot()
+
+
+def cache_storage_status():
+    """Identity of the loaded cache path; no DB query or values computation."""
+    return dict(cache_table=_DEFAULT_CACHE_TABLE,
+                helper_sha256=_CACHE_HELPER_SHA256,
+                formats=["inline", VALUES_STORAGE_FORMAT],
+                writer_sha256=VALUES_STORAGE_WRITER_SHA256)
 
 
 async def drain_singleflight():

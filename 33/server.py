@@ -27,7 +27,8 @@ from common import (
     ok_response, err_response,
     build_engines,
 )
-from cache_helper import ensure_cache_table, load_service_url, cached_values
+from cache_helper import (ensure_cache_table, load_service_url, cached_values,
+                          cache_storage_status, singleflight_status)
 from brain_framework import (
     _AsyncRWGate, _RuntimeCoordinator, _resolve_model_compute_limit,
     _retry_service_admission,
@@ -821,6 +822,10 @@ async def _get_metadata_unlocked():
         "metadata": {
             "pid": os.getpid(),
             "capacity_ready": service_capacity_ready(_CAPACITY_TASK),
+            "cache_storage": cache_storage_status(),
+            "runtime": _RUNTIME.snapshot(),
+            "state_gate": _STATE_GATE.snapshot(),
+            "cache_singleflight": singleflight_status(),
             "ctx_index_rows":    len(GLOBAL_CAL_CTX_INDEX),
             "weight_codes":      len(GLOBAL_WEIGHT_CODES),
             "calendar_contexts": len(GLOBAL_CAL_CTX_HIST),

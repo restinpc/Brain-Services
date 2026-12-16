@@ -3,6 +3,7 @@ import ast
 import asyncio
 from pathlib import Path
 import unittest
+from types import SimpleNamespace
 from test_legacy_runtime_admission import framework
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,9 @@ class Model34HistoryTests(unittest.TestCase):
         db=Connection(missing)
         scope=dict(engine_vlad=db,engine_brain=db,text=lambda x:x,SERVICE_ID=34,MODE='test',NODE_NAME='fixture',GLOBAL_CTX_INDEX={},GLOBAL_WEIGHT_CODES=[],GLOBAL_MKT_BY_INSTR={},LAST_RELOAD_TIME=None)
         scope['_STATE_GATE']=framework()['_AsyncRWGate']()
+        scope.update(os=SimpleNamespace(getpid=lambda:123), _CAPACITY_TASK=None,
+                     service_capacity_ready=lambda task:True, cache_storage_status=lambda:{},
+                     singleflight_status=lambda:{}, _RUNTIME=SimpleNamespace(snapshot=lambda:{}))
         exec(compile(ast.Module(body=functions,type_ignores=[]),'<actual Model34 metadata>','exec'),scope)
         return asyncio.run(scope['get_metadata']()),db.queries
 
@@ -73,6 +77,9 @@ class Model34ContextSchemaTests(unittest.TestCase):
                      'GLOBAL_RATES','GLOBAL_EXTREMUMS','GLOBAL_CANDLE_RANGES','GLOBAL_AVG_RANGE','GLOBAL_LAST_CANDLES','NP_RATES']:
             scope[name]={}
         scope['_STATE_GATE']=framework()['_AsyncRWGate']()
+        scope.update(os=SimpleNamespace(getpid=lambda:123), _CAPACITY_TASK=None,
+                     service_capacity_ready=lambda task:True, cache_storage_status=lambda:{},
+                     singleflight_status=lambda:{}, _RUNTIME=SimpleNamespace(snapshot=lambda:{}))
         exec(compile(ast.Module(body=functions,type_ignores=[]),'<actual Model34 preload>','exec'),scope)
         asyncio.run(scope['preload_all_data']())
         self.assertEqual(scope['GLOBAL_CTX_INDEX'],{('EURUSD','UP','ABOVE','UP','HIGH','MID'):{'occurrence_count':7}})
