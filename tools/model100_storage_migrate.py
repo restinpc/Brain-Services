@@ -56,11 +56,11 @@ def tables(db):
 
 def guard(db):
     with db.cursor() as c:
-        c.execute('SELECT @@hostname,@@datadir,@@log_bin,@@read_only,@@super_read_only,DATABASE()')
-        host,datadir,logbin,ro,sro,schema=c.fetchone()
+        c.execute('SELECT @@hostname,@@datadir,@@log_bin,@@read_only,@@super_read_only,DATABASE(),@@session.sql_log_bin')
+        host,datadir,logbin,ro,sro,schema,session_binlog=c.fetchone()
     if host!='techno-kur-brain01.local' or socket.gethostname()!=host or schema!=SCHEMA:
         raise RuntimeError('AUTHORITATIVE_NODE_MISMATCH')
-    if not logbin or ro or sro:raise RuntimeError('WRITABLE_BINLOGGING_REQUIRED')
+    if not logbin or not session_binlog or ro or sro:raise RuntimeError('WRITABLE_BINLOGGING_REQUIRED')
     if table_layout(db,TABLE) is not None:raise RuntimeError('SOURCE_ALREADY_SWITCHED')
     db.rollback()
     source=Path(datadir)/SCHEMA/(TABLE+'.ibd')

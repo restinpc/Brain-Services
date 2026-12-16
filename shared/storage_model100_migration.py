@@ -47,7 +47,7 @@ def create_shadow(db,schema,target):
         c.execute(f"ALTER TABLE {shadow} DROP COLUMN rich_context, ADD COLUMN storage_format VARCHAR(32) NOT NULL DEFAULT '{FORMAT}'")
 
 
-def copy_next(db,schema,source,target,*,after=None,reverse=False):
+def copy_next(db,schema,source,target,*,after=None,reverse=False,identities=None):
     """Copy and verify <=16 rows, returning a resumable PK and byte-free metrics.
 
     Caller commits this batch before persisting its returned cursor. Concurrent
@@ -59,8 +59,13 @@ def copy_next(db,schema,source,target,*,after=None,reverse=False):
     args=tuple(after) if after is not None else ()
     where=' WHERE (dataset_version,mode,cutoff_utc)>(%s,%s,%s)' if after is not None else ''
     with db.cursor() as c:
-        c.execute(f'SELECT dataset_version,mode,cutoff_utc FROM {src} FORCE INDEX(PRIMARY){where} ORDER BY dataset_version,mode,cutoff_utc LIMIT 16',args)
-        identities=c.fetchall()
+        if identities is None:
+            c.execute(f'SELECT dataset_version,mode,cutoff_utc FROM {src} FORCE INDEX(PRIMARY){where} ORDER BY dataset_version,mode,cutoff_utc LIMIT 16',args)
+            identities=c.fetchall()
+        else:
+            identities=list(identities)
+            if after is not None or not 1<=len(identities)<=16 or any(len(k)!=3 for k in identities) or len(set(identities))!=len(identities):
+                raise ValueError('EXPLICIT_KEY_BATCH_INVALID')
         if not identities:return dict(rows=0,after=after)
         if reverse:records=export_records(db,identities,schema,source)
         else:

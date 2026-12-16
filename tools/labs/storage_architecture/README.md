@@ -19,11 +19,13 @@ The initial 8.3x result was an invalid asymmetric harness timing: only the facto
 
 Before source rollout, coordinate the existing native parser writer lease and model lifecycle ownership. Prepare a new generation and validate the complete compatible lineage. Register it before switching writers; allow existing readers to refresh their generation cache before its first new row. Preserve all prior generations.
 
-Before table activation, verify a current recovery path and seven-day PITR, identify every loaded consumer (including offline tools with direct rich_context SQL), finish the production migration entry point, backfill in bounded transactions, catch up rows inserted behind the scan cursor, and verify keys and original hashes under the existing writer lease. The old table must be kept for format rollback until both reconstruction and recovery are proven. No space is considered freed while the old physical table remains.
+Owner's latest instruction on 2026-12-16 explicitly stops full backup restore verification. The existing full backup remains the emergency fallback. No new full restore or root-space prerequisite is part of this migration. All migration writes retain session and server binary logging; no log purges or retention reductions are performed.
+
+Before table activation, identify every loaded consumer (including offline tools with direct rich_context SQL), backfill in bounded transactions, catch up rows inserted behind the scan cursor, and verify keys and original hashes under the existing writer lease. The old table remains the local rollback copy through post-switch data, model-result and performance checks. After those checks pass, the explicitly authorized finalize action removes only the exact old table. No space is considered freed while its physical file remains.
 
 Rollback restores new factored rows into the retained inline table before atomic renaming. Keep the compatible reader/writer code and new immutable generation during a format rollback. Blindly reverting source to the previous writer generation can create overlapping historical identities and is not a safe rollback.
 
-The full restore attempt on 2026-12-16 stopped at STREAMING_ROOT_SPACE: Brain-1 root had 13.56 GiB free, below the existing 16 GiB guard. Neither the guard nor production databases were changed. Do not retry around this guard, delete model caches or remove another agent's files. The backup capture status was restored to its prior COMPLETE/PRESENCE_ONLY state, with the failed verification receipt preserved.
+The earlier restore attempt and its failure receipt are historical evidence; do not resume that work. The separate readback checksum was stopped on the owner's instruction. Neither model caches nor other agents' files are changed.
 
 ## Development cycle
 
