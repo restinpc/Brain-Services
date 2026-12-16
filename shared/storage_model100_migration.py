@@ -61,7 +61,21 @@ def create_shadow(db,schema,target):
             return 'CONSTRAINT `'+name+'`'
         ddl=re.sub(r'CONSTRAINT `[^`]+`',rename_constraint,ddl)
         c.execute(ddl)
-        c.execute(f"ALTER TABLE {shadow} DROP COLUMN rich_context, ADD COLUMN storage_format VARCHAR(32) NOT NULL DEFAULT '{FORMAT}'")
+        c.execute(f"ALTER TABLE {shadow} MODIFY COLUMN rich_context JSON NULL, ADD COLUMN storage_format VARCHAR(32) NOT NULL DEFAULT '{FORMAT}'")
+
+
+def upgrade_legacy_column(db,schema,target):
+    """Add only an instant nullable column to an unswitched, factored shadow."""
+    if target==TABLE or table_layout(db,TABLE) is not None or table_layout(db,target) is None:
+        raise StorageConflict('LEGACY_UPGRADE_REQUIRES_UNSWITCHED_SHADOW')
+    with db.cursor() as c:
+        c.execute(f'SHOW COLUMNS FROM {table_name(schema,target)} LIKE \'rich_context\'')
+        existing=c.fetchone()
+        if existing is not None:
+            if existing[1].lower()!='json' or existing[2]!='YES':raise StorageConflict('LEGACY_COLUMN_SCHEMA_CONFLICT')
+            return dict(added_legacy_envelope_column=False)
+        c.execute(f'ALTER TABLE {table_name(schema,target)} ADD COLUMN rich_context JSON NULL, ALGORITHM=INSTANT')
+    return dict(added_legacy_envelope_column=True)
 
 
 def copy_next(db,schema,source,target,*,after=None,reverse=False,identities=None):

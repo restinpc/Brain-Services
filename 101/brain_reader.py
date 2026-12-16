@@ -82,8 +82,12 @@ def _hydrate_contexts(conn,rows):
         if 'storage_format' not in row:
             if 'rich_context' not in row:raise ContractError('UNKNOWN_CONTEXT_STORAGE')
             result.append(row);continue
-        if row['storage_format']!=FORMAT or 'rich_context' in row:
+        if row['storage_format']!=FORMAT:
             raise ContractError('UNKNOWN_CONTEXT_STORAGE')
+        if row.get('rich_context') is not None:
+            envelope=json.loads(row['rich_context']) if isinstance(row['rich_context'],str) else row['rich_context']
+            if not isinstance(envelope,dict) or envelope.get('_brain_storage_codec')!='gzip-base64-v1':
+                raise ContractError('UNKNOWN_CONTEXT_STORAGE')
         cached=getattr(_tls,'rich_reader',None)
         if cached is None or cached.payloads.db is not conn:
             with conn.cursor() as cur:

@@ -66,8 +66,8 @@ def register(db):
     from shared.model100_rich_runtime import DATASET,code_hash
     from shared.model100_rich_context import contract
     from shared.storage_model100_generation import generation_record
-    previous='model100-h1-v2full-native-20261201e'
-    if DATASET!='model100-h1-v2full-native-20261216-storage-v1':raise RuntimeError('UNEXPECTED_NEW_WRITER')
+    previous='model100-h1-v2full-native-20261216-storage-v1'
+    if DATASET!='model100-h1-v2full-native-20261216-storage-v2':raise RuntimeError('UNEXPECTED_NEW_WRITER')
     with db.cursor(dictionary=True) as c:
         c.execute(f'SELECT * FROM `{SETS}`');registry=c.fetchall()
         prepared=[]
@@ -147,7 +147,7 @@ def reader_probe(db,inline,factored):
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['register','verify-before','cutover','verify-after','rollback','finalize'])
+    p.add_argument('action',choices=['register','upgrade-shadow','verify-before','cutover','verify-after','rollback','finalize'])
     p.add_argument('--defaults-file',required=True);p.add_argument('--execute',action='store_true')
     p.add_argument('--expected-head',required=True);p.add_argument('--fence-pid',required=True,type=int);p.add_argument('--fence-start',required=True)
     p.add_argument('--receipt',required=True)
@@ -172,6 +172,10 @@ def main(argv=None):
                 c.execute("SELECT GET_LOCK('brain-storage-model100-shadow-20261216',0)")
                 if c.fetchone()[0]!=1:raise RuntimeError('BACKFILL_STILL_RUNNING')
         if a.action=='register':result=register(db)
+        elif a.action=='upgrade-shadow':
+            from shared.storage_model100_migration import upgrade_legacy_column
+            result=upgrade_legacy_column(db,SCHEMA,SHADOW)
+            db.commit()
         elif a.action in ('verify-before','cutover'):
             consumer=consumer_ready()
             added=catch_up(db,SCHEMA,TABLE,SHADOW)
