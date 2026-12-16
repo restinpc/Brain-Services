@@ -57,6 +57,10 @@ def _validate_shared(db):
      or any(re.sub(r'bigint\(\d+\)','bigint',r[2])!=typ for r,typ in zip(registry,expected))
      or any(r[3]!=('YES' if r[0]=='trigger_tag' else 'NO') for r in registry)):
   raise RuntimeError('VALUES_FRESH_REGISTRY_SCHEMA_MISMATCH')
+ registry_indexes=_rows(db,'SHOW INDEX FROM '+ident(REGISTRY))
+ primary=[r for r in registry_indexes if r[2]=='PRIMARY']
+ if len(primary)!=1 or primary[0][1]!=0 or primary[0][4]!='logical_table' or primary[0][7] is not None:
+  raise RuntimeError('VALUES_FRESH_REGISTRY_INDEX_MISMATCH')
 
 
 def _validate_view(db,table):

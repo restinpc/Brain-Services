@@ -34,6 +34,7 @@ class DB:
   if 'SELECT COLUMN_NAME' in sql:
    if args[0]=='brain_storage_payload':return Result([('id','bigint','bigint unsigned','NO','auto_increment',None),('sha','binary','binary(32)','NO','',None),('body','longblob','longblob','NO','',None)])
    cols=scope['REGISTRY_COLUMNS'];types=['varchar(64)','varchar(64)','varchar(32)','binary(32)','bigint','varchar(48)','binary(32)'];return Result([(c,t.split('(')[0],t,'YES' if c=='trigger_tag' else 'NO','','ascii' if t.startswith('varchar') else None) for c,t in zip(cols,types)])
+  if sql.startswith('SHOW INDEX FROM `brain_storage_values_layout`'):return Result([('registry',0,'PRIMARY',1,'logical_table',None,None,None)])
   if sql.startswith('SHOW INDEX'):return Result([('pool',0,'PRIMARY',1,'id',None,None,None),('pool',0,'sha',1,'sha',None,None,None)])
   if sql.startswith('CREATE TABLE'):
    name=sql.split()[2].strip('`').split('.')[-1].strip('`');self.kinds[name]='BASE TABLE';return Result([])
@@ -73,6 +74,29 @@ class FreshValuesTests(unittest.TestCase):
   db=DB();db.fail='CREATE ALGORITHM'
   with self.assertRaisesRegex(RuntimeError,'CREATION_INCOMPLETE_NO_REPLAY'):self.create(db,'new')
   self.assertEqual(sum(q.startswith('CREATE ALGORITHM') for q in db.sql),1);self.assertEqual(db.commits,0);self.assertEqual(db.locks,0)
+ def test_explicit_generated_names_do_not_reuse_existing_global_base(self):
+  import asyncio,sys
+  from unittest.mock import patch
+  from types import ModuleType
+  fn=next(n for n in helper.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='ensure_cache_table')
+  fn.decorator_list=[];db=DB();db.kinds['vlad_values_cache']='BASE TABLE';seen=[]
+  module=ModuleType('storage_values_bootstrap')
+  async def transport(engine,table,ddl):seen.append(table);return scope['bootstrap'](db,table,ddl)
+  module.ensure_fresh_cache=transport
+  ctx=dict(AsyncEngine=object,_DEFAULT_CACHE_TABLE='vlad_values_cache',_ddl_for_table=scope['_ddl_for_table'])
+  exec(compile(ast.Module(body=[fn],type_ignores=[]),'<actual ensure_cache_table>','exec'),ctx)
+  with patch.dict(sys.modules,{'storage_values_bootstrap':module}):
+   for port in (31001,31002,31003):asyncio.run(ctx['ensure_cache_table'](None,'vlad_values_cache_svc'+str(port)))
+  self.assertEqual(len(seen),3);self.assertEqual(db.kinds['vlad_values_cache'],'BASE TABLE')
+  self.assertTrue(all(db.kinds[t]=='VIEW' for t in seen))
+ def test_bad_pool_capability_fails_no_inline_fallback(self):
+  class Bad(DB):
+   def exec_driver_sql(self,sql,args=()):
+    if sql=='SHOW INDEX FROM brain_storage_payload':return Result([('pool',0,'PRIMARY',1,'id',None,None,None),('pool',0,'sha_plus_body',1,'sha',None,None,None),('pool',0,'sha_plus_body',2,'body',None,None,None)])
+    return super().exec_driver_sql(sql,args)
+  db=Bad()
+  with self.assertRaisesRegex(RuntimeError,'POOL_INDEX_MISMATCH'):self.create(db,'new')
+  self.assertFalse(any(q.startswith('CREATE ALGORITHM') for q in db.sql))
  def test_startup_fresh_contract_errors_propagate_inline_errors_keep_old_behavior(self):
   import asyncio
   for path in ('shared/brain_framework.py','33/server.py','34/server.py'):
