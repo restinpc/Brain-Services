@@ -20,6 +20,16 @@ class StorageConflict(ValueError):
 EMPTY_VALUES_CODECS=(b'{}',b'[]',b'z:eJyrrgUAAXUA+Q==',b'z:eJyLjgUAARUAuQ==')
 
 
+def payload_bytes(value):
+    """Keep the byte contract for BLOB and explicitly UTF-8 TEXT pools.
+
+    MySQL drivers decode TEXT to str. Strict UTF-8 encoding recovers the exact
+    stored bytes; every caller still verifies SHA or full-byte equality. This
+    does not decode application codecs or normalize Unicode/JSON/numbers.
+    """
+    return value.encode('utf-8', errors='strict') if isinstance(value, str) else bytes(value)
+
+
 def pack(value):
     """Typed ordered metadata; distinguish NULL, absence, float bits and Decimal."""
     if value is None: return ['null']
@@ -118,7 +128,7 @@ class PayloadStore:
                       'ON DUPLICATE KEY UPDATE sha=sha', (sha, body))
             c.execute(f'SELECT id,body FROM {self.prefix}brain_storage_payload WHERE sha=%s', (sha,))
             identity, old = c.fetchone()
-        if bytes(old) != body: raise StorageConflict('PAYLOAD_SHA_COLLISION')
+        if payload_bytes(old) != body: raise StorageConflict('PAYLOAD_SHA_COLLISION')
         return identity
 
     def put(self, source, key, metadata, body, *, scope=None):
@@ -227,7 +237,7 @@ class PayloadStore:
             if replace_empty and old_id!=payload_id:
                 # Current locking read: an earlier RR snapshot may precede the winner.
                 c.execute(f'SELECT body,sha FROM {self.prefix}brain_storage_payload WHERE id=%s FOR SHARE',(old_id,))
-                old,old_sha=c.fetchone()
+                old,old_sha=c.fetchone(); old=payload_bytes(old)
                 if hashlib.sha256(old).digest()!=bytes(old_sha):raise StorageConflict('PAYLOAD_READ_SHA_MISMATCH')
                 if bytes(old) in EMPTY_VALUES_CODECS:
                     c.execute(f'UPDATE {self.prefix}brain_storage_ref SET payload_id=%s '
@@ -244,6 +254,7 @@ class PayloadStore:
                 c.execute(f'SELECT id,body,sha FROM {self.prefix}brain_storage_payload WHERE id IN ('+
                           ','.join(['%s']*len(part))+')',part)
                 for identity,body,sha in c.fetchall():
+                    body=payload_bytes(body)
                     if hashlib.sha256(body).digest()!=bytes(sha):raise StorageConflict('PAYLOAD_READ_SHA_MISMATCH')
                     out[identity]=bytes(body)
         if set(identities)!=set(out):raise StorageConflict('MISSING_STORAGE_PAYLOAD')
@@ -269,7 +280,7 @@ class PayloadStore:
                 c.execute(f'SELECT id,sha,body FROM {self.prefix}brain_storage_payload WHERE sha IN ('+
                           ','.join(['%s']*len(part))+')',part)
                 for identity,sha,body in c.fetchall():
-                    if bytes(body)!=unique[bytes(sha)]:raise StorageConflict('PAYLOAD_SHA_COLLISION')
+                    if payload_bytes(body)!=unique[bytes(sha)]:raise StorageConflict('PAYLOAD_SHA_COLLISION')
                     found[bytes(sha)]=identity
         if set(found)!=set(unique):raise StorageConflict('MISSING_STORAGE_PAYLOAD')
         return [found[hashlib.sha256(body).digest()] for body in bodies]
@@ -292,7 +303,7 @@ class PayloadStore:
         out=[]
         for raw,sha in zip(raw_keys,hashes):
             if sha not in found: out.append(None);continue
-            _,actual,metadata,body,body_sha=found[sha]
+            _,actual,metadata,body,body_sha=found[sha];body=payload_bytes(body)
             if bytes(actual)!=raw: raise StorageConflict('REFERENCE_SHA_COLLISION')
             if hashlib.sha256(body).digest()!=bytes(body_sha): raise StorageConflict('PAYLOAD_READ_SHA_MISMATCH')
             out.append((decode(bytes(metadata)),bytes(body)))
