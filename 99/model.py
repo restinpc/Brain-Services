@@ -19,6 +19,7 @@ import re
 
 from brain_framework import get_service_config
 from event_history import history_for, invalidate
+from request_runtime import run_worker
 
 HOUR = timedelta(hours=1)
 DEFAULTS = {
@@ -426,7 +427,8 @@ async def enrich_dataset(engine_vlad, engine_brain):
             FROM `{source_table}` ORDER BY event_time, id
         """))
         source = [dict(row) for row in result.mappings().all()]
-    rows, stats = build_enriched_rows(source, cfg=cfg.get("model"))
+    # Keep CPU preparation off the loop; SQL and publication retain their owner.
+    rows, stats = await run_worker(None, build_enriched_rows, source, cfg=cfg.get("model"))
     if not rows:
         raise ValueError("No usable USGS events; existing enriched data was preserved")
     async with engine_vlad.begin() as conn:
