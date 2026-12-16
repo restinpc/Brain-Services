@@ -7,6 +7,9 @@ Copying only creates/verifies the shadow; the working table remains intact.
 import hashlib
 import json
 import re
+import datetime
+import decimal
+import struct
 from .model100_feature_store import TABLE,SETS,parsed
 from .storage_model100 import FORMAT,table_name,table_layout,import_records,export_records
 from .storage_payloads import encode,StorageConflict
@@ -24,6 +27,20 @@ def _ordered(value):
 def fingerprint(record):
     values={k:parsed(v) if k in JSON_COLUMNS else v for k,v in record.items()}
     return hashlib.sha256(encode(_ordered(values))).hexdigest()
+
+
+def records_equal(left,right):
+    """Exact typed equality without allocating a second giant typed JSON tree."""
+    def equal(a,b):
+        if type(a) is not type(b):return False
+        if isinstance(a,dict):return a.keys()==b.keys() and all(equal(a[k],b[k]) for k in a)
+        if isinstance(a,(list,tuple)):return len(a)==len(b) and all(equal(x,y) for x,y in zip(a,b))
+        if isinstance(a,float):return struct.pack('>d',a)==struct.pack('>d',b)
+        if isinstance(a,decimal.Decimal):return str(a)==str(b)
+        if isinstance(a,datetime.datetime):return a.isoformat()==b.isoformat() and a.fold==b.fold
+        return a==b
+    if left.keys()!=right.keys():return False
+    return all(equal(parsed(left[k]),parsed(right[k])) if k in JSON_COLUMNS else equal(left[k],right[k]) for k in left)
 
 
 def create_shadow(db,schema,target):
@@ -81,14 +98,14 @@ def copy_next(db,schema,source,target,*,after=None,reverse=False,identities=None
                 row=c.fetchone()
                 if row is not None:
                     old=dict(zip([v[0] for v in c.description],row))
-                    if fingerprint(old)!=fingerprint(record):raise StorageConflict('ROLLBACK_ROW_CONFLICT')
+                    if not records_equal(old,record):raise StorageConflict('ROLLBACK_ROW_CONFLICT')
                     continue
                 columns=list(record)
                 c.execute(f'INSERT INTO {dst} ('+','.join('`'+k+'`' for k in columns)+') VALUES ('+','.join(['%s']*len(columns))+')',tuple(record[k] for k in columns))
     else:
         import_records(db,records,schema,target)
-        restored=export_records(db,identities,schema,target)
-        if any(fingerprint(a)!=fingerprint(b) for a,b in zip(records,restored)):
+        restored=export_records(db,identities,schema,target,rich_as_object=True)
+        if any(not records_equal(a,b) for a,b in zip(records,restored)):
             raise StorageConflict('SHADOW_COLUMN_PARITY_FAILED')
     return dict(rows=len(identities),after=identities[-1])
 

@@ -35,3 +35,25 @@ After two development increments: measure DB growth and technical debt, agree
 optimization/refactoring, implement and validate ingestion, training, numerical
 results and application behavior. Record actual allocated bytes separately
 from MySQL estimates and retained rollback copies. No automatic cleanup.
+
+
+## Approved completion procedure
+
+`tools/model100_storage_rollout.py` is an explicit operator invocation for this
+single Model100 migration, not a scheduler. It resumes bounded copying, waits
+for the original parser lease, verifies every PK and immutable proof, benchmarks
+the actual reader, checks all 960 Encoder cases on eight current contexts, and
+compares nonempty actual /values payload hashes across B1-B4. A measured physical
+saving and <=25% warm wall/CPU regression are required before atomic switching.
+After switching it repeats data, reader, model and HTTP checks, validates an
+idempotent native-writer replay, then removes only the named retained old table.
+A post-switch failure restores any new rows and atomically returns to inline
+storage. A finalized backup is never blindly renamed or reconstructed on error.
+
+The original full backup remains intact. No additional restore checks, binlog
+purges, logging changes, training stops or MySQL restarts are part of this tool.
+All writes stay binary-logged. Copy CPU runs at idle priority; the faster parity
+comparator preserves JSON object values, list order, scalar types, float bits,
+Decimal representation, datetimes and every non-JSON column. It does not change
+any model input or model computation. Copying is separately capped to six hours.
+The exact tested source HEAD must remain unchanged, otherwise the operation stops.

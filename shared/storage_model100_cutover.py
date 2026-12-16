@@ -32,7 +32,7 @@ def parity(db,schema,source,target,*,allow_target_extra=False):
         if not {'row_hash','payload_sha256','rich_sha256','context_sha256'}.issubset(scalar):
             raise StorageConflict('IMMUTABLE_PROOFS_REQUIRED')
         join=' AND '.join('s.`'+k+'`=t.`'+k+'`' for k in ('dataset_version','mode','cutoff_utc'))
-        difference=' OR '.join('NOT(s.`'+k+'`<=>t.`'+k+'`)' for k in scalar)
+        difference=' OR '.join('NOT(CAST(s.`'+k+'` AS BINARY)<=>CAST(t.`'+k+'` AS BINARY))' for k in scalar)
         c.execute(f'SELECT COUNT(*) FROM {src} s LEFT JOIN {dst} t ON {join} WHERE t.dataset_version IS NULL OR {difference}')
         if c.fetchone()[0]:raise StorageConflict('IMMUTABLE_SOURCE_TARGET_PARITY_FAILED')
         c.execute(f'SELECT COUNT(*) FROM {src}');before=c.fetchone()[0]

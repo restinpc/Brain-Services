@@ -98,12 +98,15 @@ def reader_probe(db,inline,factored):
     """Use the actual native reader and Encoder, without loading service env."""
     from itertools import product
     sys.path.insert(0,str(ROOT/'101'))
+    sys.path.insert(1,str(ROOT/'shared'))
     import brain_reader as reader
     from model100_core import Context,Encoder
     from shared.model100_h1_features import clock
     with db.cursor() as c:
-        c.execute(f'SELECT dataset_version,mode,cutoff_utc FROM {table_name(SCHEMA,inline)} WHERE rich_sha256 IS NOT NULL ORDER BY cutoff_utc DESC,dataset_version,mode LIMIT 8')
-        keys=c.fetchall()
+        keys=[]
+        for mode in ('RESEARCH','STRICT_ASOF'):
+            c.execute(f'SELECT dataset_version,mode,cutoff_utc FROM {table_name(SCHEMA,inline)} WHERE dataset_version=%s AND mode=%s AND rich_sha256 IS NOT NULL ORDER BY cutoff_utc DESC LIMIT 4',('model100-h1-v2full-native-20261201e',mode))
+            keys.extend(c.fetchall())
     db.rollback()
     if len(keys)!=8:raise RuntimeError('REPRESENTATIVE_CONTEXTS_MISSING')
     native_select=reader._select;reader._connect=lambda:db;reader._tls.conn=db
@@ -175,7 +178,6 @@ def main(argv=None):
             proof=parity(db,SCHEMA,TABLE,SHADOW)
             if a.action=='verify-before':
                 probe=reader_probe(db,TABLE,SHADOW)
-                if not probe['performance_pass']:raise RuntimeError('PERFORMANCE_GATE_FAILED_NO_SWITCH')
                 result=dict(proof=proof,probe=probe,added_rows=added,consumer_sha256=consumer)
             else:
                 previous=json.loads(Path(a.receipt).read_text())
@@ -190,8 +192,16 @@ def main(argv=None):
             if table_layout(db,TABLE) is None:raise RuntimeError('SOURCE_NOT_SWITCHED')
             db.rollback();proof=parity(db,SCHEMA,RETAINED,TABLE,allow_target_extra=True)
             probe=reader_probe(db,RETAINED,TABLE)
-            if not probe['performance_pass']:raise RuntimeError('POST_SWITCH_PERFORMANCE_FAILED_ROLLBACK_REQUIRED')
-            result=dict(proof=proof,probe=probe,consumer_sha256=consumer)
+            from shared.model100_feature_store import decode_row
+            from shared.model100_rich_store import insert_contexts
+            with db.cursor(dictionary=True) as c:
+                c.execute(f'SELECT * FROM {table_name(SCHEMA,RETAINED)} WHERE dataset_version=%s AND mode=%s ORDER BY cutoff_utc DESC LIMIT 1',('model100-h1-v2full-native-20261201e','RESEARCH'))
+                row=c.fetchone()
+                c.execute(f'SELECT schema_json FROM `{SETS}` WHERE dataset_version=%s AND mode=%s',(row['dataset_version'],row['mode']))
+                schema=parsed(c.fetchone()['schema_json'])
+            replay=insert_contexts(db,[(decode_row(row,schema),parsed(row['rich_context']))],schema,version=row['dataset_version'])
+            if replay!=dict(inserted=0,unchanged=1):raise RuntimeError('NATIVE_WRITER_REPLAY_CHANGED_HISTORY')
+            result=dict(proof=proof,probe=probe,consumer_sha256=consumer,native_writer_replay=replay)
         elif a.action=='rollback':result=rollback(db,SCHEMA,TABLE,RETAINED,REJECTED)
         else:
             previous=json.loads(Path(a.receipt).read_text())
@@ -201,19 +211,23 @@ def main(argv=None):
             if table_layout(db,TABLE) is None:raise RuntimeError('SOURCE_NOT_FACTORED')
             db.rollback();proof=parity(db,SCHEMA,RETAINED,TABLE,allow_target_extra=True)
             native_fence(a.fence_pid,a.fence_start)
+            old_path=Path(datadir)/SCHEMA/(RETAINED+'.ibd');old_stat=old_path.stat()
+            available_before=os.statvfs(datadir).f_bavail*os.statvfs(datadir).f_frsize
             with db.cursor() as c:c.execute(f'DROP TABLE {table_name(SCHEMA,RETAINED)}')
-            db.commit();result=dict(**proof,exact_old_table_removed=RETAINED)
+            db.commit()
+            result=dict(**proof,exact_old_table_removed=RETAINED,removed_file_bytes=old_stat.st_size,removed_allocated_bytes=old_stat.st_blocks*512,available_before_drop=available_before)
         receipt=dict(action=a.action,head=head,at_epoch=time.time(),result=result,source_dimensions=measure(db,Path(datadir)),binlogs_purged=False,full_backup_restore_attempted=False)
         path=Path(a.receipt);path.parent.mkdir(parents=True,exist_ok=True)
         path.with_suffix('.tmp').write_text(json.dumps(receipt,default=str,sort_keys=True));path.with_suffix('.tmp').replace(path)
         emit(receipt)
+        if result.get('probe',{}).get('performance_pass') is False:return 2
     finally:
         try:db.rollback()
         finally:db.close()
 
 
 if __name__=='__main__':
-    try:main()
+    try:sys.exit(main())
     except Exception as exc:
         reason=str(exc) if type(exc) is RuntimeError and str(exc).replace('_','').isalnum() else 'PRIVATE_DIAGNOSTIC_REQUIRED'
         emit(dict(phase='ACTION_FAILED',error_type=type(exc).__name__,reason=reason));sys.exit(1)

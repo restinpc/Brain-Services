@@ -99,12 +99,12 @@ def copy(db,max_batches,max_seconds,pause):
     with db.cursor() as c:
         c.execute(f'SELECT dataset_version,mode,cutoff_utc FROM `{SHADOW}` ORDER BY dataset_version DESC,mode DESC,cutoff_utc DESC LIMIT 1')
         after=c.fetchone()
-    db.rollback();started=time.monotonic();cpu=time.process_time();rows=0;batches=0
+    db.rollback();started=time.monotonic();cpu=time.process_time();rows=0;batches=0;complete=False
     while batches<max_batches and time.monotonic()-started<max_seconds:
         if os.getloadavg()[0]>(os.cpu_count() or 1)*1.25:raise RuntimeError('HOST_LOAD_GUARD')
         result=copy_next(db,SCHEMA,TABLE,SHADOW,after=after)
         db.commit()  # Persisted PK is read from the shadow on resume.
-        if not result['rows']:break
+        if not result['rows']:complete=True;break
         after=result['after'];rows+=result['rows'];batches+=1
         emit(dict(phase='COPY_BATCH_VERIFIED',rows=result['rows'],copied_this_run=rows,batches=batches,after=after,wall_seconds=time.monotonic()-started))
         if pause:time.sleep(pause)
@@ -113,7 +113,7 @@ def copy(db,max_batches,max_seconds,pause):
     with db.cursor() as c:
         c.execute(f'SELECT COUNT(*) FROM `{SHADOW}`');count=c.fetchone()[0]
     db.rollback()
-    return dict(copied_this_run=rows,shadow_rows_exact=count,batches=batches,wall_seconds=time.monotonic()-started,cpu_seconds=time.process_time()-cpu,max_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,cutover_ready=False)
+    return dict(copied_this_run=rows,shadow_rows_exact=count,batches=batches,wall_seconds=time.monotonic()-started,cpu_seconds=time.process_time()-cpu,max_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,scan_complete=complete,cutover_ready=False)
 
 
 def main(argv=None):

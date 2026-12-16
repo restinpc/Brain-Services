@@ -1,15 +1,22 @@
 """Exercise the exact operator switch, gap catchup and rollback on real rows."""
 import json
+import argparse
+import re
+import time
 from pathlib import Path
 from tests.storage_model100_cutover_mysql_lab import connect,SOURCE,TABLE,SETS
 from shared.storage_payloads import PayloadStore,StorageConflict
-from shared.storage_model100_migration import create_shadow,copy_next,fingerprint
+from shared.storage_model100_migration import create_shadow,copy_next,fingerprint,records_equal
 from shared.storage_model100_cutover import parity,catch_up,switch,rollback
 
 SCHEMA='storage_prod_lab_model100_operator_v1'
 
 
 def main():
+    global SCHEMA
+    p=argparse.ArgumentParser();p.add_argument('--schema',default=SCHEMA);a=p.parse_args()
+    if not re.fullmatch('storage_prod_lab_model100_operator_v[0-9]+',a.schema):raise ValueError('ISOLATED_OPERATOR_SCHEMA_REQUIRED')
+    SCHEMA=a.schema
     db=connect()
     with db.cursor() as c:c.execute(f'CREATE DATABASE `{SCHEMA}`')
     db.database=SCHEMA
@@ -42,9 +49,14 @@ def main():
         c.execute(f'SELECT * FROM `{SOURCE}`.`{TABLE}` ORDER BY dataset_version,mode,cutoff_utc');original=c.fetchall()
         c.execute(f'SELECT * FROM `{TABLE}` ORDER BY dataset_version,mode,cutoff_utc');restored=c.fetchall()
     assert [fingerprint(r) for r in original]==[fingerprint(r) for r in restored]
+    old_t=time.process_time()
+    for a,b in zip(original,restored):assert fingerprint(a)==fingerprint(b)
+    old_cpu=time.process_time()-old_t;new_t=time.process_time()
+    for a,b in zip(original,restored):assert records_equal(a,b)
+    new_cpu=time.process_time()-new_t
     db.rollback();db.close()
-    result=dict(real_rows=144,missing_key_rejected=True,late_key_catchup=1,atomic_switch=True,rollback_new_row_restored=1,all_original_values_exact=True)
-    Path('/home/brain-td08-lab/transfer/storage_prod_lab_model100_operator_v1.json').write_text(json.dumps(result))
+    result=dict(real_rows=144,missing_key_rejected=True,late_key_catchup=1,atomic_switch=True,rollback_new_row_restored=1,all_original_values_exact=True,old_parity_cpu_seconds=old_cpu,new_parity_cpu_seconds=new_cpu)
+    Path('/home/brain-td08-lab/transfer/'+SCHEMA+'.json').write_text(json.dumps(result))
     print(json.dumps(result))
 
 
