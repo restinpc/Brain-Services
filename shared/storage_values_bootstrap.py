@@ -61,6 +61,7 @@ def _validate_shared(db):
  primary=[r for r in registry_indexes if r[2]=='PRIMARY']
  if len(primary)!=1 or primary[0][1]!=0 or primary[0][4]!='logical_table' or primary[0][7] is not None:
   raise RuntimeError('VALUES_FRESH_REGISTRY_INDEX_MISMATCH')
+ return pool[2][1]
 
 
 def _validate_view(db,table):
@@ -106,7 +107,7 @@ def bootstrap(db,table,logical_ddl):
     view_sha256 BINARY(32) NOT NULL,copy_cursor BIGINT NOT NULL DEFAULT 0,
     trigger_tag VARCHAR(48) CHARACTER SET ascii COLLATE ascii_bin NULL,
     source_ddl_sha256 BINARY(32) NOT NULL) ENGINE=InnoDB''')
-  _validate_shared(db)
+  body_type=_validate_shared(db)
   if _rows(db,f'SELECT logical_table FROM {ident(REGISTRY)} WHERE logical_table=%s',(table,)):
    raise RuntimeError('VALUES_FRESH_PARTIAL_LAYOUT_REQUIRES_OPERATOR')
   # Reuse the canonical logical DDL; replace only the body with its exact ref.
@@ -119,7 +120,9 @@ def bootstrap(db,table,logical_ddl):
   _execute(db,ddl)
   collation=_rows(db,'SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=\'params_json\'',(refs,))[0][0];ident(collation)
   if not collation.startswith('utf8mb4_'):raise RuntimeError('VALUES_FRESH_UTF8MB4_SCHEMA_REQUIRED')
-  expressions=['CONVERT(p.body USING utf8mb4) COLLATE '+ident(collation)+' AS result_json' if c=='result_json' else 'r.'+ident(c) for c in COLUMNS]
+  # Reuse the proven direct-text read path; shared binary pools retain decoding.
+  body='p.body' if body_type=='longtext' else 'CONVERT(p.body USING utf8mb4)'
+  expressions=[body+' COLLATE '+ident(collation)+' AS result_json' if c=='result_json' else 'r.'+ident(c) for c in COLUMNS]
   _execute(db,f'CREATE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW {ident(table)} AS SELECT '+','.join(expressions)+f' FROM {ident(refs)} r STRAIGHT_JOIN brain_storage_payload p ON p.id=r.payload_id')
   definition=_rows(db,'SELECT VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s',(table,))[0][0]
   _execute(db,f'INSERT INTO {ident(REGISTRY)} (logical_table,ref_table,format_version,view_sha256,source_ddl_sha256) VALUES (%s,%s,%s,%s,%s)',(table,refs,FORMAT,hashlib.sha256(definition.encode()).digest(),hashlib.sha256(logical_ddl.encode()).digest()))

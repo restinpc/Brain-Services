@@ -51,6 +51,18 @@ class DB:
 
 class FreshValuesTests(unittest.TestCase):
  def create(self,db,name):return scope['bootstrap'](db,name,scope['_ddl_for_table'](name))
+ def test_existing_text_pool_reuses_direct_utf8_read_path(self):
+  class TextPool(DB):
+   def exec_driver_sql(self,sql,args=()):
+    result=super().exec_driver_sql(sql,args)
+    if 'SELECT COLUMN_NAME' in sql and args[0]=='brain_storage_payload':
+     result.rows[-1]=('body','longtext','longtext','NO','','utf8mb4')
+    return result
+  for db,expression in ((DB(),'CONVERT(p.body USING utf8mb4)'),(TextPool(),'p.body COLLATE')):
+   self.create(db,'new')
+   view=next(q for q in db.sql if q.startswith('CREATE ALGORITHM'))
+   self.assertIn(expression,view)
+   if isinstance(db,TextPool):self.assertNotIn('CONVERT(',view)
  def test_fresh_ordinary_n2_n3_all_schema_driven(self):
   db=DB()
   for name in ('vlad_values_cache_svc9991','arbitrary_complex_n2_cache','complex_n3_any_identifier'):
@@ -117,4 +129,3 @@ class FreshValuesTests(unittest.TestCase):
   self.assertNotIn('SERVICE_ID',source[start:end]);self.assertNotIn('model_id',source[start:end])
 
 if __name__=='__main__':unittest.main()
-
