@@ -264,6 +264,15 @@ async def execute_query(conn, statement, parameters=None, *, timeout=None):
     putting an arbitrary HTTP limit around cursor consumption. Result decoding
     for execute() is included by the driver; COMMIT/rollback use owned cleanup.
     """
+    return await _query_operation(conn, lambda: conn.execute(statement, parameters), timeout)
+
+
+async def run_sync_query(conn, operation, *, timeout=None):
+    """Bridge a bounded DB operation with the same cancellation/invalidation policy."""
+    return await _query_operation(conn, lambda: conn.run_sync(operation), timeout)
+
+
+async def _query_operation(conn, operation, timeout):
     limit = positive_seconds('MYSQL_QUERY_TIMEOUT', 30.0) if timeout is None else timeout
     budget = asyncio.timeout(remaining(limit))
     # Capture the owned driver before cancellation. SQLAlchemy may already mark
@@ -272,7 +281,7 @@ async def execute_query(conn, statement, parameters=None, *, timeout=None):
     driver = (await conn.get_raw_connection()).driver_connection if hasattr(conn,'get_raw_connection') else None
     try:
         async with budget:
-            return await conn.execute(statement, parameters)
+            return await operation()
     except TimeoutError as error:
         if not budget.expired():
             raise

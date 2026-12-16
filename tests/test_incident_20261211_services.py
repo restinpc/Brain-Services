@@ -38,6 +38,8 @@ class Result:
         return self
     def first(self):
         return self.row
+    def close(self):
+        pass
 
 
 class FakeEngine:
@@ -236,7 +238,7 @@ class CacheCapacityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cache_commit_error_remains_an_error(self):
         engine = FakeEngine(commit_error=RuntimeError("commit lost"))
-        with self.assertRaisesRegex(RuntimeError, "commit lost"):
+        with patch('storage_values_native.layout', AsyncMock(return_value=None)), self.assertRaisesRegex(RuntimeError, "commit lost"):
             await ch._cache_set(engine, "fixture", 1, 0, datetime(2026, 1, 1), {}, "h", {"x": 1})
 
     async def test_identical_key_different_databases_do_not_share_compute(self):
