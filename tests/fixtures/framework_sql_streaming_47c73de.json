@@ -1,0 +1,7 @@
+{
+  "baseline_commit": "47c73de0ac4c9a95f0270497f4d5063d979dff67",
+  "path": "shared/brain_framework.py",
+  "source_sha256": "4400aa27ea513d8f7c52e1fb73f2423f8a0409a13c6d9addca7fd5bd5cb61ae4",
+  "load_ctx_index": "async def _load_ctx_index(s: _State, *, strict: bool = False):\n    _invalidate_causal_aux_revision(s)\n    if not s.CTX_TABLE and not s.CTX_QUERY:\n        s.ctx_index = {}\n        return\n    query = s.CTX_QUERY or f\"SELECT * FROM `{s.CTX_TABLE}`\"\n    try:\n        async with s.engine_vlad.connect() as conn:\n            res = await conn.execute(text(query))\n            s.ctx_index = {}\n            for r in res.mappings().all():\n                key = tuple(r[col] for col in s.CTX_KEY_COLUMNS)\n                s.ctx_index[key] = dict(r)\n            s.ctx_row_count = len(s.ctx_index)\n        log(f\"  ctx_index: {s.ctx_row_count}\", s.NODE_NAME)\n    except Exception as e:\n        s.ctx_index = {}\n        log(f\"   ctx_index: {e}\", s.NODE_NAME, level=\"error\")\n        if strict:\n            raise",
+  "poller_stream": "async def _stream(self, conn, query, params=None):\n        result = await conn.stream(text(query), params or {},\n                                   execution_options={'yield_per': 4096})\n        keys = tuple(result.keys())\n        try:\n            async for part in result.partitions(4096):\n                for values in part:\n                    yield normalize_row(dict(zip(keys, values)))\n        finally:\n            await result.close()"
+}

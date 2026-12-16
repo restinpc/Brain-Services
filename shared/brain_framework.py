@@ -85,6 +85,7 @@ import numpy as np
 
 from fastapi import FastAPI, Query, Request
 from sqlalchemy import text
+from db_runtime import _finish_cleanup
 from dotenv import load_dotenv
 from dataclasses import dataclass
 from datetime import date
@@ -389,6 +390,14 @@ class NamespaceSnapshot:
 
 
 
+async def _cooperative_partitions(result, size=4096):
+    async for part in result.partitions(size):
+        yield part
+        # Buffered driver packets can make every await complete immediately.
+        # Let API, cancellation and connection cleanup run between batches.
+        await asyncio.sleep(0)
+
+
 class SnapshotDatasetPoller:
     """Read existing SQL, preserve unchanged RAM rows, publish a delta.
 
@@ -443,15 +452,16 @@ class SnapshotDatasetPoller:
         return groups
 
     async def _stream(self, conn, query, params=None):
+        driver = (await conn.get_raw_connection()).driver_connection
         result = await conn.stream(text(query), params or {},
                                    execution_options={'yield_per': 4096})
         keys = tuple(result.keys())
         try:
-            async for part in result.partitions(4096):
+            async for part in _cooperative_partitions(result):
                 for values in part:
                     yield normalize_row(dict(zip(keys, values)))
         finally:
-            await result.close()
+            await _finish_cleanup(result.close(), driver, connection=conn)
 
     async def _enable_blocks(self, conn):
         if not self.table:
@@ -3316,12 +3326,19 @@ async def _load_ctx_index(s: _State, *, strict: bool = False):
     query = s.CTX_QUERY or f"SELECT * FROM `{s.CTX_TABLE}`"
     try:
         async with s.engine_vlad.connect() as conn:
-            res = await conn.execute(text(query))
-            s.ctx_index = {}
-            for r in res.mappings().all():
-                key = tuple(r[col] for col in s.CTX_KEY_COLUMNS)
-                s.ctx_index[key] = dict(r)
-            s.ctx_row_count = len(s.ctx_index)
+            driver = (await conn.get_raw_connection()).driver_connection
+            res = await conn.stream(text(query), execution_options={'yield_per': 4096})
+            staged_index = {}
+            try:
+                async for part in _cooperative_partitions(res.mappings()):
+                    for r in part:
+                        key = tuple(r[col] for col in s.CTX_KEY_COLUMNS)
+                        staged_index[key] = dict(r)
+            finally:
+                await _finish_cleanup(res.close(), driver, connection=conn)
+        # Publish only a complete snapshot after its cursor/connection close.
+        s.ctx_index = staged_index
+        s.ctx_row_count = len(staged_index)
         log(f"  ctx_index: {s.ctx_row_count}", s.NODE_NAME)
     except Exception as e:
         s.ctx_index = {}
