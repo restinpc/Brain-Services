@@ -1,0 +1,99 @@
+"""Bounded, caller-owned migration primitives for Model100.
+
+No credentials, commits, scheduling, table deletion or automatic cutover. The
+operator retains the existing writer lease during final catch-up and rename.
+Copying only creates/verifies the shadow; the working table remains intact.
+"""
+import hashlib
+import json
+import re
+from .model100_feature_store import TABLE,SETS,parsed
+from .storage_model100 import FORMAT,table_name,table_layout,import_records,export_records
+from .storage_payloads import encode,StorageConflict
+
+KEY=('dataset_version','mode','cutoff_utc')
+JSON_COLUMNS=('rich_context','feature_values','missing_masks','provenance')
+
+
+def _ordered(value):
+    if isinstance(value,dict):return {k:_ordered(value[k]) for k in sorted(value)}
+    if isinstance(value,list):return [_ordered(v) for v in value]
+    return value
+
+
+def fingerprint(record):
+    values={k:parsed(v) if k in JSON_COLUMNS else v for k,v in record.items()}
+    return hashlib.sha256(encode(_ordered(values))).hexdigest()
+
+
+def create_shadow(db,schema,target):
+    """Create an empty factored table with all existing indexes and FKs."""
+    original=table_name(schema,TABLE);shadow=table_name(schema,target)
+    if target==TABLE:raise ValueError('SHADOW_MUST_BE_SEPARATE')
+    if table_layout(db,TABLE) is not None:raise StorageConflict('SOURCE_ALREADY_FACTORED')
+    with db.cursor() as c:
+        c.execute('SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE '
+                  'WHERE REFERENCED_TABLE_SCHEMA=%s AND REFERENCED_TABLE_NAME=%s',(schema,TABLE))
+        if c.fetchall():raise StorageConflict('INCOMING_FOREIGN_KEYS_REQUIRE_EXPLICIT_MIGRATION')
+        c.execute(f'SHOW CREATE TABLE {original}');ddl=c.fetchone()[1]
+        ddl=ddl.replace(f'CREATE TABLE `{TABLE}`',f'CREATE TABLE {shadow}',1)
+        count=[0]
+        def rename_constraint(match):
+            count[0]+=1
+            name='m100_'+hashlib.sha256((schema+'.'+target).encode()).hexdigest()[:16]+'_'+str(count[0])
+            return 'CONSTRAINT `'+name+'`'
+        ddl=re.sub(r'CONSTRAINT `[^`]+`',rename_constraint,ddl)
+        c.execute(ddl)
+        c.execute(f"ALTER TABLE {shadow} DROP COLUMN rich_context, ADD COLUMN storage_format VARCHAR(32) NOT NULL DEFAULT '{FORMAT}'")
+
+
+def copy_next(db,schema,source,target,*,after=None,reverse=False):
+    """Copy and verify <=16 rows, returning a resumable PK and byte-free metrics.
+
+    Caller commits this batch before persisting its returned cursor. Concurrent
+    inserts behind the cursor require the final missing-key pass under the
+    existing writer lease. Never interpret end-of-scan as a safe cutover.
+    """
+    if source==target:raise ValueError('COPY_TARGET_MUST_BE_SEPARATE')
+    src=table_name(schema,source);dst=table_name(schema,target)
+    args=tuple(after) if after is not None else ()
+    where=' WHERE (dataset_version,mode,cutoff_utc)>(%s,%s,%s)' if after is not None else ''
+    with db.cursor() as c:
+        c.execute(f'SELECT dataset_version,mode,cutoff_utc FROM {src} FORCE INDEX(PRIMARY){where} ORDER BY dataset_version,mode,cutoff_utc LIMIT 16',args)
+        identities=c.fetchall()
+        if not identities:return dict(rows=0,after=after)
+        if reverse:records=export_records(db,identities,schema,source)
+        else:
+            records=[]
+            for identity in identities:
+                c.execute(f'SELECT * FROM {src} WHERE dataset_version=%s AND mode=%s AND cutoff_utc=%s',identity)
+                records.append(dict(zip([v[0] for v in c.description],c.fetchone())))
+    if reverse:
+        with db.cursor() as c:
+            for record in records:
+                identity=tuple(record[k] for k in KEY)
+                c.execute(f'SELECT * FROM {dst} WHERE dataset_version=%s AND mode=%s AND cutoff_utc=%s FOR UPDATE',identity)
+                row=c.fetchone()
+                if row is not None:
+                    old=dict(zip([v[0] for v in c.description],row))
+                    if fingerprint(old)!=fingerprint(record):raise StorageConflict('ROLLBACK_ROW_CONFLICT')
+                    continue
+                columns=list(record)
+                c.execute(f'INSERT INTO {dst} ('+','.join('`'+k+'`' for k in columns)+') VALUES ('+','.join(['%s']*len(columns))+')',tuple(record[k] for k in columns))
+    else:
+        import_records(db,records,schema,target)
+        restored=export_records(db,identities,schema,target)
+        if any(fingerprint(a)!=fingerprint(b) for a,b in zip(records,restored)):
+            raise StorageConflict('SHADOW_COLUMN_PARITY_FAILED')
+    return dict(rows=len(identities),after=identities[-1])
+
+
+def missing_keys(db,schema,source,target,limit=16):
+    """Find backfilled-history/tail gaps without scanning JSON payloads."""
+    if not isinstance(limit,int) or not 1<=limit<=16:raise ValueError('KEY_BATCH_LIMIT')
+    src=table_name(schema,source);dst=table_name(schema,target)
+    with db.cursor() as c:
+        c.execute(f'SELECT s.dataset_version,s.mode,s.cutoff_utc FROM {src} s '
+                  f'LEFT JOIN {dst} t ON t.dataset_version=s.dataset_version AND t.mode=s.mode AND t.cutoff_utc=s.cutoff_utc '
+                  f'WHERE t.dataset_version IS NULL ORDER BY s.dataset_version,s.mode,s.cutoff_utc LIMIT {limit}')
+        return c.fetchall()
