@@ -261,17 +261,12 @@ async def _model99_insert_stage_batch(conn, table, rows, offset):
     from sqlalchemy import text
 
     columns = ("date_dt", "event_type", "value", "pct_change", "source_time", "event_count")
-    values = []
-    params = {}
-    for row_index, row in enumerate(rows):
-        names = []
-        for column in columns:
-            key = f"r{offset + row_index}_{column}"
-            names.append(":" + key)
-            params[key] = row[column]
-        values.append("(" + ",".join(names) + ")")
+    # Keep one six-bind statement instead of compiling 3000 new binds per batch.
+    # The existing 500-row transaction and warning check still own publication.
+    params = [{column: row[column] for column in columns} for row in rows]
     cols = ",".join(f"`{column}`" for column in columns)
-    statement = text(f"INSERT INTO `{table}` ({cols}) VALUES " + ",".join(values))
+    values = ",".join(":" + column for column in columns)
+    statement = text(f"INSERT INTO `{table}` ({cols}) VALUES ({values})")
     return await _model99_checked_execute(conn, statement, params)
 
 
