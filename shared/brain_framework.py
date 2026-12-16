@@ -4674,6 +4674,8 @@ def build_app(model_module) -> FastAPI:
                 await ensure_cache_table(s.engine_cache, s.cache_table)
             except Exception as e:
                 log(f"   central cache table: {e}", s.NODE_NAME, level="error")
+                if isinstance(e, RuntimeError) and str(e).startswith('VALUES_FRESH_'):
+                    raise  # Fresh partial/mismatched storage cannot publish READY.
         if not s.cache_writer:
             log(
                 f" central cache client: SUPER_* / {s.cache_table}; compute_role={s.compute_role}",

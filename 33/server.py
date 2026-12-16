@@ -587,6 +587,8 @@ async def _preload_all_data_unlocked():
         await ensure_cache_table(engine_vlad)
     except Exception as e:
         log(f"❌ Failed to ensure cache table: {e}", NODE_NAME, level="error")
+        if isinstance(e, RuntimeError) and str(e).startswith('VALUES_FRESH_'):
+            raise
 
     LAST_RELOAD_TIME = datetime.now()
     log("✅ CALENDAR FULL DATA RELOAD COMPLETED", NODE_NAME, force=True)

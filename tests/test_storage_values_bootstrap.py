@@ -1,0 +1,82 @@
+"""Fresh schema factory guards with a stateful DDL/transaction test double."""
+import ast,hashlib
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+ROOT=Path(__file__).resolve().parents[1]
+tree=ast.parse((ROOT/'shared/storage_values_bootstrap.py').read_text(encoding='utf-8-sig'))
+body=[n for n in tree.body if not isinstance(n,(ast.Import,ast.ImportFrom,ast.If))]
+helper=ast.parse((ROOT/'shared/cache_helper.py').read_text(encoding='utf-8-sig'))
+fn=next(n for n in helper.body if isinstance(n,ast.FunctionDef) and n.name=='_ddl_for_table')
+scope=dict(hashlib=hashlib,re=__import__('re'),FORMAT='values-exact-v1',REGISTRY='brain_storage_values_layout',ident=lambda s:'`'+s+'`' if __import__('re').fullmatch('[A-Za-z0-9_]{1,64}',s) else (_ for _ in ()).throw(ValueError('identifier')),PayloadStore=lambda *a:SimpleNamespace(ddl=lambda:('CREATE TABLE brain_storage_payload (id fake)',)))
+exec(compile(ast.Module(body=body+[fn],type_ignores=[]),'<actual bootstrap>','exec'),scope)
+
+
+class Result:
+ def __init__(self,rows):self.rows=rows
+ def fetchall(self):return self.rows
+ def close(self):pass
+
+
+class DB:
+ def __init__(self):self.kinds={};self.registry={};self.sql=[];self.views={};self.commits=0;self.rolled=0;self.locks=0;self.fail=None;self.invalidated=False
+ def in_transaction(self):return False
+ def commit(self):self.commits+=1
+ def rollback(self):self.rolled+=1
+ def invalidate(self):self.invalidated=True
+ def exec_driver_sql(self,sql,args=()):
+  sql=sql.strip();self.sql.append(sql)
+  if self.fail and self.fail in sql:raise OSError('injected unknown outcome')
+  if sql=='SELECT DATABASE()':return Result([('fixture',)])
+  if 'SELECT TABLE_TYPE' in sql:return Result([(self.kinds[args[0]],)] if args[0] in self.kinds else [])
+  if 'GET_LOCK' in sql:self.locks+=1;return Result([(1,)])
+  if 'RELEASE_LOCK' in sql:self.locks-=1;return Result([(1,)])
+  if 'SELECT COLUMN_NAME' in sql:
+   if args[0]=='brain_storage_payload':return Result([('id','bigint','bigint unsigned','NO','auto_increment',None),('sha','binary','binary(32)','NO','',None),('body','longblob','longblob','NO','',None)])
+   cols=scope['REGISTRY_COLUMNS'];types=['varchar(64)','varchar(64)','varchar(32)','binary(32)','bigint','varchar(48)','binary(32)'];return Result([(c,t.split('(')[0],t,'YES' if c=='trigger_tag' else 'NO','','ascii' if t.startswith('varchar') else None) for c,t in zip(cols,types)])
+  if sql.startswith('SHOW INDEX'):return Result([('pool',0,'PRIMARY',1,'id',None,None,None),('pool',0,'sha',1,'sha',None,None,None)])
+  if sql.startswith('CREATE TABLE'):
+   name=sql.split()[2].strip('`').split('.')[-1].strip('`');self.kinds[name]='BASE TABLE';return Result([])
+  if 'SELECT logical_table' in sql:return Result([(args[0],)] if args[0] in self.registry else [])
+  if 'DEFAULT_COLLATION_NAME' in sql:return Result([('utf8mb4_0900_ai_ci',)])
+  if sql.startswith('CREATE ALGORITHM'):
+   name=sql.split(' VIEW `')[1].split('`')[0];self.kinds[name]='VIEW';self.views[name]=sql.split(' AS ',1)[1];return Result([])
+  if 'SELECT VIEW_DEFINITION' in sql:return Result([(self.views[args[0]],)])
+  if sql.startswith('INSERT INTO `brain_storage_values_layout`'):self.registry[args[0]]=args;return Result([])
+  if 'SELECT l.ref_table' in sql:
+   r=self.registry.get(args[0]);return Result([(r[1],r[2],r[3],self.views[args[0]])] if r else [])
+  raise AssertionError(sql)
+
+
+class FreshValuesTests(unittest.TestCase):
+ def create(self,db,name):return scope['bootstrap'](db,name,scope['_ddl_for_table'](name))
+ def test_fresh_ordinary_n2_n3_all_schema_driven(self):
+  db=DB()
+  for name in ('vlad_values_cache_svc9991','arbitrary_complex_n2_cache','complex_n3_any_identifier'):
+   result=self.create(db,name);self.assertEqual(result['layout'],'values-exact-v1');self.assertTrue(result['created']);self.assertEqual(db.kinds[name],'VIEW')
+   ddl=next(q for q in db.sql if q.startswith('CREATE TABLE `'+result['ref_table']+'`'))
+   self.assertIn('AUTO_INCREMENT',ddl);self.assertIn('UNIQUE KEY uq_cache',ddl);self.assertIn('FOREIGN KEY (payload_id)',ddl);self.assertNotIn('result_json MEDIUMTEXT',ddl)
+  self.assertEqual(sum('CREATE TABLE ' in q and 'brain_storage_payload' in q and not 'FOREIGN KEY' in q for q in db.sql),1)
+  self.assertEqual(db.locks,0);self.assertEqual(db.commits,3)
+ def test_existing_inline_is_not_changed(self):
+  db=DB();db.kinds['old']='BASE TABLE';self.assertEqual(self.create(db,'old')['layout'],'inline');self.assertFalse(any(q.startswith('CREATE') for q in db.sql))
+ def test_idempotent_registered_view(self):
+  db=DB();self.create(db,'new');commits=db.commits;self.assertFalse(self.create(db,'new')['created']);self.assertEqual(db.commits,commits)
+ def test_forged_view_fails_closed(self):
+  db=DB();db.kinds['new']='VIEW'
+  with self.assertRaisesRegex(RuntimeError,'EXISTING_VIEW_UNVERIFIED'):self.create(db,'new')
+ def test_partial_ref_does_not_get_deleted_or_reused(self):
+  db=DB();refs='fvalues_'+hashlib.sha256(b'fixture.new').hexdigest()[:16]+'_ref';db.kinds[refs]='BASE TABLE'
+  with self.assertRaisesRegex(RuntimeError,'PARTIAL_LAYOUT_REQUIRES_OPERATOR'):self.create(db,'new')
+  self.assertFalse(any('DROP ' in q for q in db.sql));self.assertEqual(db.locks,0)
+ def test_unknown_ddl_outcome_never_replayed(self):
+  db=DB();db.fail='CREATE ALGORITHM'
+  with self.assertRaisesRegex(RuntimeError,'CREATION_INCOMPLETE_NO_REPLAY'):self.create(db,'new')
+  self.assertEqual(sum(q.startswith('CREATE ALGORITHM') for q in db.sql),1);self.assertEqual(db.commits,0);self.assertEqual(db.locks,0)
+ def test_template_calls_common_factory_no_model_id_enablement(self):
+  source=(ROOT/'shared/cache_helper.py').read_text(encoding='utf-8-sig');start=source.index('async def ensure_cache_table(');end=source.index('async def load_service_url',start)
+  self.assertIn('ensure_fresh_cache(engine_vlad, table_name, _ddl_for_table(table_name))',source[start:end])
+  self.assertNotIn('SERVICE_ID',source[start:end]);self.assertNotIn('model_id',source[start:end])
+
+if __name__=='__main__':unittest.main()
+

@@ -216,19 +216,8 @@ async def ensure_cache_table(
     По умолчанию "vlad_values_cache" (обратная совместимость).
     brain_framework передаёт s.cache_table = "vlad_values_cache_svc{PORT}".
     """
-    async with connection_scope(engine_vlad) as conn:
-        result = await execute_query(conn, text("""
-            SELECT COUNT(*) FROM information_schema.tables
-            WHERE table_schema = DATABASE() AND table_name = :tbl
-        """), {"tbl": table_name})
-        exists = result.scalar() > 0
-
-    if not exists:
-        async with connection_scope(engine_vlad, transaction=True) as conn:
-            await execute_query(conn, text(_ddl_for_table(table_name)), timeout=120.0)
-        log.info(f" {table_name} создана")
-    else:
-        log.debug(f"{table_name} уже существует")
+    from storage_values_bootstrap import ensure_fresh_cache
+    await ensure_fresh_cache(engine_vlad, table_name, _ddl_for_table(table_name))
 
 
 async def load_service_url(engine_super: AsyncEngine, service_id: int) -> str:
