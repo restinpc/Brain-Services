@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy import text
 from sqlalchemy.exc import InternalError, OperationalError
 from db_runtime import execute_query, connection_scope, is_connection_error
+from storage_values_native import insert_rows as insert_values_rows
 from request_runtime import BoundedSingleFlight, invoke_callback
 
 log = logging.getLogger(__name__)
@@ -312,20 +313,6 @@ async def _cache_set(
     При OperationalError 1205/1213 (Lock wait timeout / Deadlock) —
       короткий jitter-sleep + retry.
     """
-    insert_sql = text(f"""
-        INSERT IGNORE INTO `{table_name}`
-            (service_url, pair, day_flag, date_val,
-             params_hash, params_json, result_json)
-        VALUES (:url, :pair, :day, :dv, :ph, :pj, :rj)
-    """)
-    if result:
-        # Repair only a recognized empty derived cache value atomically.
-        # A racing non-empty result is never replaced.
-        insert_sql = text(str(insert_sql) + """
-            ON DUPLICATE KEY UPDATE result_json =
-              IF(result_json IN ('{}', '[]', 'z:eJyrrgUAAXUA+Q==', 'z:eJyLjgUAARUAuQ=='),
-                 VALUES(result_json), result_json)
-        """)
     row_params = {
         "url":  service_url, "pair": pair, "day":  day,
         "dv":   date_val,    "ph":   p_hash,
@@ -335,7 +322,7 @@ async def _cache_set(
 
     async def _attempt() -> None:
         async with connection_scope(engine_vlad, transaction=True) as conn:
-            await execute_query(conn, insert_sql, row_params)
+            await insert_values_rows(conn, table_name, [row_params], repair_empty=bool(result))
 
     sem = await get_db_sem(engine_vlad)
     for attempt in range(1, 4):

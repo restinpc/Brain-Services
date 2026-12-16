@@ -11,7 +11,7 @@ from test_incident_20261211_services import FakeEngine, packet_error
 class CacheCallbackSafety(unittest.IsolatedAsyncioTestCase):
     async def test_packet_failure_during_cache_commit_never_replays_write(self):
         engine = FakeEngine(commit_error=packet_error())
-        with self.assertRaises(type(engine.commit_error)):
+        with patch('storage_values_native.layout', AsyncMock(return_value=None)), self.assertRaises(type(engine.commit_error)):
             await ch._cache_set(engine, 'fixture-commit', 4, 0,
                                 datetime(2026, 9, 2, 23), {}, 'h', {'x': 1.1583e39})
         self.assertEqual(engine.entries, 1)

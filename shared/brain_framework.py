@@ -1034,6 +1034,8 @@ from common import (
     schedule_service_capacity, stop_service_capacity, service_capacity_ready, service_capacity_path,
 )
 from cache_helper import ensure_cache_table, load_service_url, cached_values, singleflight_status, drain_singleflight
+from storage_values_native import insert_rows as insert_values_rows, delete_rows as delete_values_rows
+from storage_values_native import FORMAT as VALUES_STORAGE_FORMAT, WRITER_SHA256 as VALUES_STORAGE_WRITER_SHA256
 import reverse_learning as rl
 
 # Лимит _ml_active_cache: без него _prewarm_ml_active_cache кешировал всю
@@ -5599,12 +5601,7 @@ def build_app(model_module) -> FastAPI:
                 try:
                     async with s.engine_cache.begin() as conn:
                         for j in range(0, len(insert_rows), 5000):
-                            await conn.execute(text(f"""
-                                INSERT IGNORE INTO `{cache_table}`
-                                    (service_url, pair, day_flag, date_val,
-                                     params_hash, params_json, result_json)
-                                VALUES (:url, :pair, :day, :dv, :ph, :pj, :rj)
-                            """), insert_rows[j:j + 5000])
+                            await insert_values_rows(conn, cache_table, insert_rows[j:j + 5000])
                 except Exception as exc:
                     log(
                         f"   standard fast bulk insert: {exc}",
@@ -6361,14 +6358,8 @@ def build_app(model_module) -> FastAPI:
                                 async with s.engine_cache.begin() as conn:
                                     # Init uses strict INSERT: no ignored duplicates or
                                     # downgraded data errors. Existing fill behavior stays intact.
-                                    insert = 'INSERT' if init_mode else 'INSERT IGNORE'
-                                    inserted = await conn.execute(text(f"""
-                                        {insert} INTO `{_tbl_c}`
-                                            (service_url, pair, day_flag, date_val,
-                                             params_hash, params_json, result_json)
-                                        VALUES (:url, :pair, :day, :dv, :ph, :pj, :rj)
-                                    """), insert_rows)
-                                    if init_mode and inserted.rowcount != len(insert_rows):
+                                    inserted = await insert_values_rows(conn, _tbl_c, insert_rows, strict=init_mode)
+                                    if init_mode and inserted != len(insert_rows):
                                         raise RuntimeError('INIT_CACHE_INSERT_INCOMPLETE')
                             except Exception as e:
                                 log(f"   bulk insert: {e}", s.NODE_NAME, level="warning")
@@ -6937,6 +6928,8 @@ def build_app(model_module) -> FastAPI:
                 "compute_worker":     bool(s.compute_worker),
                 "init_cache_client":  s.init_cache_client,
                 "cache_storage":      "SUPER_*",
+                "cache_storage_formats": ["inline", VALUES_STORAGE_FORMAT],
+                "cache_storage_writer_sha256": VALUES_STORAGE_WRITER_SHA256,
                 "cache_table":        s.cache_table,
                 "cache_upstream":     s.cache_upstream_url if not s.compute_worker else None,
                 "values_request_timeout": s.VALUES_REQUEST_TIMEOUT,
@@ -7815,10 +7808,7 @@ def build_app(model_module) -> FastAPI:
         try:
             where, params = _build_where({})
             async with s.engine_cache.begin() as conn:
-                res = await conn.execute(
-                    text(f"DELETE FROM `{s.cache_table}` WHERE {where}"), params
-                )
-                deleted_cache = res.rowcount
+                deleted_cache = await delete_values_rows(conn, s.cache_table, where, params)
             if not (pair_list or day_list or dt_from or dt_to or
                     type_list or var_list or param_list):
                 s.dynamic_cache_stale = False
