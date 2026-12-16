@@ -27,7 +27,7 @@ def _connect():
         _tls.conn=c
     return c
 
-def _select(sql,args,limit):
+def _select(sql,args,limit,*,row_adapter=None):
     conn=_connect();cur=None
     try:
         conn.start_transaction(readonly=True)
@@ -36,11 +36,15 @@ def _select(sql,args,limit):
         for r in cur:
             if len(result)>=limit:raise ContractError('READ_BOUND_EXCEEDED')
             result.append(r)
+        # Drain and close the streaming cursor before opening payload cursors.
+        # Keep the transaction (and table metadata lock) until hydration ends.
+        cur.close();cur=None
+        if row_adapter is not None:result=row_adapter(conn,result)
         return result
     except Exception:
         # Avoid reusing a connection with an unread cursor or failed transaction.
         try:conn.close()
-        finally:_tls.conn=None
+        finally:_tls.conn=None;_tls.rich_reader=None
         raise
     finally:
         if _tls.conn is conn:
@@ -69,6 +73,27 @@ def generations(mode,version):
     return chain
 
 
+def _hydrate_contexts(conn,rows):
+    from shared.storage_model100 import hydrate_records,FORMAT
+    from shared.storage_payloads import PayloadStore
+    from shared.storage_rich_context import RichContextStore
+    result=[]
+    for row in rows:
+        if 'storage_format' not in row:
+            if 'rich_context' not in row:raise ContractError('UNKNOWN_CONTEXT_STORAGE')
+            result.append(row);continue
+        if row['storage_format']!=FORMAT or 'rich_context' in row:
+            raise ContractError('UNKNOWN_CONTEXT_STORAGE')
+        cached=getattr(_tls,'rich_reader',None)
+        if cached is None or cached.payloads.db is not conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT DATABASE()');storage_schema=cur.fetchone()[0]
+            cached=RichContextStore(PayloadStore(conn,storage_schema),cache_bytes=8*1024**2)
+            _tls.rich_reader=cached
+        result.extend(hydrate_records(conn,[row],cached.payloads.schema,rich_as_object=True,rich_reader=cached))
+    return result
+
+
 def get_context(at,mode,version):
     chain=generations(mode,version) if version=='AUTO_COMPATIBLE' else None
     versions=[r['dataset_version'] for r in chain] if chain else [version]
@@ -79,10 +104,9 @@ def get_context(at,mode,version):
     if len(present)>1:raise ContractError('AMBIGUOUS_IMMUTABLE_CONTEXT_GENERATIONS')
     actual=next((v for v in versions if v in present),None)
     if actual is None:return None
-    x=_select("""SELECT dataset_version,mode,cutoff_utc,schema_hash,feature_values,missing_masks,provenance,
-                 row_hash,payload_sha256,builder_version,value_encoding,formed_at_utc,rich_context,rich_sha256,context_sha256
+    x=_select("""SELECT *
                  FROM vlad_model100_h1_features WHERE dataset_version=%s AND mode=%s AND cutoff_utc=%s""",
-                 (actual,mode,utc(at).replace(tzinfo=None)),1)
+                 (actual,mode,utc(at).replace(tzinfo=None)),1,row_adapter=_hydrate_contexts)
     if len(x)!=1:raise ContractError('IMMUTABLE_CONTEXT_DISAPPEARED')
     s=schema(actual,mode)
     c=VerifiedContext.from_export(x[0],s)
@@ -150,6 +174,9 @@ def snapshot_contract():
     stats=_select(f"SELECT COUNT(*) AS source_rows,MIN(cutoff_utc) AS first_cutoff,MAX(cutoff_utc) AS last_cutoff FROM vlad_model100_h1_features WHERE mode=%s AND dataset_version IN ({marks})",(mode,*versions),1)[0]
     identity=_select('SELECT @@server_uuid AS source_uuid',(),1)[0]['source_uuid']
     files=['model.py','model100_core.py','model100_store.py','model100_analogs.py','event_layers.py','brain_reader.py','export_contract.py','config.toml','analogs/full_analogs_09b.jsonl.gz.manifest.json']
+    files+=['../shared/'+n+'.py' for n in ('storage_model100','storage_payloads','storage_rich_context',
+                                            'storage_async','model100_rich_store','model100_feature_store',
+                                            'model100_h1_features','model100_rich_context')]
     root=Path(__file__).parent
     proof=dict(schema_sha256=digest(semantic),mode=mode,source_uuid=identity,
                immutable_store='MODEL100_IMMUTABLE_HISTORY',
@@ -166,5 +193,7 @@ def snapshot_contract():
             _snapshot=None
         _reader_revision=revision
     return proof,dict(strategy='immutable-v2-canonical-reader',source_rows=stats['source_rows'],
+                      context_storage_formats=['inline','model100-object-v1'],
+                      context_storage_reader_sha256=proof['code']['brain_reader.py'],
                       source_first_cutoff=str(stats['first_cutoff']),source_last_cutoff=str(stats['last_cutoff']),
                       source_generations=versions)

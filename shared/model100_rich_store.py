@@ -23,7 +23,15 @@ def encode_context(row,rich,schema,version=DATASET):
     return p
 
 
-def insert_contexts(db,rows,schema,version=DATASET):
+def insert_contexts(db,rows,schema,version=DATASET,*,factored_schema=None,factored_table=None):
+    if (factored_schema is None)!=(factored_table is None):raise ValueError('INCOMPLETE_FACTORED_CONTEXT_LOCATION')
+    if factored_schema is None:
+        from .storage_model100 import table_layout
+        location=table_layout(db,TABLE)
+        if location is not None:factored_schema,factored_table=location
+    if factored_schema is not None:
+        from .storage_model100 import insert_contexts as insert_factored
+        return insert_factored(db,rows,schema,version,factored_schema,factored_table)
     new=seen=0;c=db.cursor(dictionary=True)
     try:
         for row,rich in rows:
@@ -45,7 +53,32 @@ def insert_contexts(db,rows,schema,version=DATASET):
     return dict(inserted=new,unchanged=seen)
 
 
-async def get_context_range(engine,start,end,mode,version=DATASET,groups=GROUPS,numeric=True):
+def decode_context_record(r,schema,version,groups,numeric,verified_rich=None):
+    """One numerical/API contract for inline and verified factored storage."""
+    has_rich=bool(schema.get('rich_contract'));full=set(groups)==set(GROUPS)
+    if has_rich and digest(dict(row_hash=r['row_hash'],payload_sha256=r['payload_sha256'],rich_sha256=r['rich_sha256']))!=r['context_sha256']:
+        raise ValueError('CONTEXT_SHA_MISMATCH')
+    out={'timestamp':clock(r['cutoff_utc']).isoformat(),'mode':r['mode'],'dataset_version':version}
+    if numeric:out['numeric']=decode_row(r,schema)
+    if not has_rich:
+        out['rich_context']=None;out['rich_missing_reason']='V1_HAS_NO_RICH_CONTEXT'
+    elif verified_rich is not None:
+        rich,sha=verified_rich
+        if sha!=r['rich_sha256']:raise ValueError('RICH_SHA_MISMATCH')
+        if full:out['rich_context']=unpack(rich)
+        elif groups:out['rich_context']={'groups':unpack(rich['groups'])}
+    elif full:
+        rich=parsed(r['rich_context'])
+        if digest(rich)!=r['rich_sha256']:raise ValueError('RICH_SHA_MISMATCH')
+        out['rich_context']=unpack(rich)
+    elif groups:
+        hashes=parsed(r['group_sha256']);selected={g:parsed(r['rich_'+g]) for g in groups}
+        if any(digest(v)!=hashes[g] for g,v in selected.items()):raise ValueError('GROUP_SHA_MISMATCH')
+        out['rich_context']={'groups':unpack(selected)}
+    return out
+
+
+async def get_context_range(engine,start,end,mode,version=DATASET,groups=GROUPS,numeric=True,*,factored_schema=None,factored_table=None):
     """Server-side read. Selected groups are independently hash checked.
 
     Full reads additionally validate the complete context SHA. Fixed-only
@@ -53,7 +86,25 @@ async def get_context_range(engine,start,end,mode,version=DATASET,groups=GROUPS,
     """
     from sqlalchemy import text
     if set(groups)-set(GROUPS):raise ValueError('UNKNOWN_RICH_GROUP')
+    if (factored_schema is None)!=(factored_table is None):raise ValueError('INCOMPLETE_FACTORED_CONTEXT_LOCATION')
+    if factored_schema is not None:
+        from .storage_model100 import get_context_range as factored_range
+        async for result in factored_range(engine,start,end,mode,version,groups,numeric,factored_schema,factored_table):
+            yield result
+        return
     async with engine.connect() as c:
+        # SQLAlchemy owns this connection and transaction throughout iteration.
+        # Resolve the format under its metadata lock; never acquire a second
+        # pool slot (including pool_size=1) or mask missing/corrupt payloads.
+        await c.execute(text('SELECT 1'))
+        from .storage_async import with_payload_store
+        from .storage_model100 import table_layout,get_context_range_on_connection
+        location=await with_payload_store(c,'brain',lambda p:table_layout(p.db,TABLE))
+        if location is not None:
+            from contextlib import aclosing
+            async with aclosing(get_context_range_on_connection(c,start,end,mode,version,groups,numeric,*location)) as rows:
+                async for result in rows:yield result
+            return
         schema=parsed((await c.execute(text(f'SELECT schema_json FROM {SETS} WHERE dataset_version=:v AND mode=:m'),
                                              dict(v=version,m=mode))).scalar_one())
         has_rich=bool(schema.get('rich_contract'))
@@ -71,26 +122,13 @@ async def get_context_range(engine,start,end,mode,version=DATASET,groups=GROUPS,
                               execution_options={'yield_per':16})
         try:
             async for r in result.mappings():
-                if has_rich and digest(dict(row_hash=r['row_hash'],payload_sha256=r['payload_sha256'],rich_sha256=r['rich_sha256']))!=r['context_sha256']:
-                    raise ValueError('CONTEXT_SHA_MISMATCH')
-                out={'timestamp':clock(r['cutoff_utc']).isoformat(),'mode':r['mode'],'dataset_version':version}
-                if numeric:out['numeric']=decode_row(r,schema)
-                if not has_rich:
-                    out['rich_context']=None;out['rich_missing_reason']='V1_HAS_NO_RICH_CONTEXT'
-                elif full:
-                    rich=parsed(r['rich_context'])
-                    if digest(rich)!=r['rich_sha256']:raise ValueError('RICH_SHA_MISMATCH')
-                    out['rich_context']=unpack(rich)
-                elif groups:
-                    hashes=parsed(r['group_sha256']);selected={g:parsed(r['rich_'+g]) for g in groups}
-                    if any(digest(v)!=hashes[g] for g,v in selected.items()):raise ValueError('GROUP_SHA_MISMATCH')
-                    out['rich_context']={'groups':unpack(selected)}
-                yield out
+                yield decode_context_record(r,schema,version,groups,numeric)
         finally:await result.close()
 
 
-async def get_context(engine,T,mode,version=DATASET,groups=GROUPS,numeric=True):
+async def get_context(engine,T,mode,version=DATASET,groups=GROUPS,numeric=True,*,factored_schema=None,factored_table=None):
     from contextlib import aclosing
-    async with aclosing(get_context_range(engine,T,T,mode,version,groups,numeric)) as rows:
+    async with aclosing(get_context_range(engine,T,T,mode,version,groups,numeric,
+                                        factored_schema=factored_schema,factored_table=factored_table)) as rows:
         async for r in rows:return r
     return None

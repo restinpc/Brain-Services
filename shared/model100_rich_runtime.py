@@ -17,12 +17,14 @@ RUNTIME=Path('/brain/model100-featurebuilder-20261109/v2-runtime')
 V1='model100-h1-v1hex-20261109'
 # New writer generation. Reader defaults in model100_rich_context/store remain
 # pinned to the existing dataset until a separately approved consumer switch.
-DATASET='model100-h1-v2full-native-20261201e'
+DATASET='model100-h1-v2full-native-20261216-storage-v1'
 
 
 def code_hash():
     names=['shared/model100_rich_context.py','shared/model100_rich_sources.py',
            'shared/model100_rich_store.py','shared/model100_rich_runtime.py',
+           'shared/storage_payloads.py','shared/storage_async.py',
+           'shared/storage_rich_context.py','shared/storage_model100.py',
            'shared/model100_h1_features.py','shared/model100_feature_sources.py',
            'shared/model100_feature_cli.py','shared/model100_feature_store.py',
            'parser/model100_feature_store_parser.py','shared/model100_context_versions.py','shared/model100_native_prices.py']
