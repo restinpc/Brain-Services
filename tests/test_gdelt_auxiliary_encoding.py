@@ -51,4 +51,16 @@ class AuxiliaryEncodingTests(unittest.TestCase):
         row["feature_parse_errors"]=[]
         with self.assertRaisesRegex(ValueError,"GDELT_INPUT_ENCODING_INVALID"):w.storage_inputs(row)
 
+    def test_all_unconsumed_auxiliary_columns_retain_exact_bytes(self):
+        for index,column in w.GKG_AUXILIARY_ENCODING_FIELDS.items():
+            with self.subTest(column=column):
+                original=base64.b64encode(b'bad \xed byte').decode()
+                raw={'_encoding_errors':{index:original}}
+                row=w.record('gdelt','article_metadata',raw)
+                self.assertEqual(row['record_key'],w.digest(['gdelt','article_metadata',raw]))
+                self.assertEqual(row['feature_parse_errors'],[{'column':column,'error':'INVALID_UTF8','source_base64':original}])
+                w.storage_inputs(row)
+                row['feature_parse_errors'][0]['source_base64']='wrong'
+                with self.assertRaisesRegex(ValueError,'GDELT_INPUT_ENCODING_INVALID'):w.storage_inputs(row)
+
 if __name__ == "__main__":unittest.main()

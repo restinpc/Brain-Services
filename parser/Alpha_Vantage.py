@@ -15,6 +15,7 @@ import mysql.connector
 from dotenv import load_dotenv
 from datetime import datetime
 import time
+import math
 
 load_dotenv()
 
@@ -192,7 +193,13 @@ def fetch_indicator(config: dict, indicator: str = None, time_period_override: i
             if sleep_for > 0:
                 time.sleep(sleep_for)
 
-            response = requests.get(base_url, params=params, timeout=30)
+            proxy_host = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
+            proxy_port = os.getenv("HTTP_PROXY_PORT", "3128").strip()
+            proxy = f"http://{proxy_host}:{proxy_port}"
+            response = requests.get(base_url, params=params,
+                                    proxies={"http": proxy, "https": proxy} if proxy_host else None,
+                                    timeout=30)
+            response.raise_for_status()
             _LAST_AV_CALL_TS = time.time()
             data = response.json()
 
@@ -215,7 +222,8 @@ def fetch_indicator(config: dict, indicator: str = None, time_period_override: i
         return {}
 
     except Exception as e:
-        print(f" Ошибка при запросе {indicator or 'base'}: {e}")
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        print(f" Ошибка при запросе {indicator or 'base'}: {type(e).__name__} HTTP={status}")
         return {}
 
 #  Основная обработка 
@@ -243,9 +251,9 @@ def process(table_name: str):
             if ind_data:
                 indicator_data[ind] = ind_data
 
-    if not indicator_data:
-        print(" Не удалось получить данные индикаторов")
-        return
+    required = {"SMA", "EMA12", "EMA26", "RSI", "BBANDS"}
+    if not required.issubset(indicator_data):
+        raise RuntimeError("ALPHA_PARTIAL_INDICATOR_FETCH")
 
     # Объединяем данные по датам
     rows = []
@@ -260,25 +268,18 @@ def process(table_name: str):
 
             row = [dt]
 
-            # SMA 20
-            row.append(float(indicator_data.get("SMA", {}).get(dt_str, {}).get("SMA", None) or 0))
-            # EMA 12 и EMA 26
-            ema12 = float(indicator_data.get("EMA12", {}).get(dt_str, {}).get("EMA", 0) or 0)
-            ema26 = float(indicator_data.get("EMA26", {}).get(dt_str, {}).get("EMA", 0) or 0)
-            row.append(ema12)
-            row.append(ema26)
-            # RSI
-            row.append(float(indicator_data.get("RSI", {}).get(dt_str, {}).get("RSI", 0) or 0))
-            # Bollinger Bands
-            bb = indicator_data.get("BBANDS", {}).get(dt_str, {})
-            row.append(float(bb.get("Real Middle Band", 0) or 0))
-            row.append(float(bb.get("Real Upper Band", 0) or 0))
-            row.append(float(bb.get("Real Lower Band", 0) or 0))
+            # Missing provider values must never become invented zeroes.
+            row.extend(float(indicator_data[name][dt_str][field]) for name, field in (
+                ("SMA", "SMA"), ("EMA12", "EMA"), ("EMA26", "EMA"), ("RSI", "RSI"),
+                ("BBANDS", "Real Middle Band"), ("BBANDS", "Real Upper Band"),
+                ("BBANDS", "Real Lower Band")))
+            if not all(math.isfinite(value) for value in row[1:]):
+                raise ValueError("ALPHA_NONFINITE_INDICATOR")
 
             rows.append(tuple(row))
 
-        except Exception:
-            continue
+        except (KeyError, ValueError, TypeError, OverflowError):
+            raise RuntimeError("ALPHA_INCOMPLETE_INDICATOR_ROW") from None
 
     print(f" Найдено новых дней: {len(rows)}")
 

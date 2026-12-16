@@ -297,12 +297,17 @@ def utc_day(timestamp) -> date:
 def fetch_public(http, dataset: Series, start: date, end: date):
     field = dataset.field
     if dataset.feed == "blockchain":
-        data = get_json(http, f"https://api.blockchain.info/charts/{field}", {
-            "start": start.isoformat(),
-            "timespan": f"{(end - start).days}days",
-            "sampled": "false",
-            "format": "json",
-        })
+        # The provider moved Charts to the public read-only POST API. Its
+        # timespan is relative to now, so retain older requested windows too;
+        # select_rows below continues to enforce the exact [start, end) UTC range.
+        days = max(1, (datetime.now(timezone.utc).date() - start).days)
+        response = http.post(f"https://api.blockchain.info/explorer-gateway-kt/charts/{field}",
+                             json={"timespan": f"{days}d", "sampled": False,
+                                   "metadata": True, "format": "json"}, timeout=(10, 30))
+        response.raise_for_status()
+        data = response.json()
+        if data.get("status") != "ok" or data.get("period") != "day":
+            raise ValueError(f"Blockchain.com {field}: invalid daily chart response")
         unit = "Transactions" if field == "n-transactions" else "BTC"
         if data.get("unit") != unit:
             raise ValueError(f"Blockchain.com {field} вернул единицу {data.get('unit')!r}, ожидалось {unit}")

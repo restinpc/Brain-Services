@@ -77,20 +77,27 @@ def feature_payload(kind, raw):
     return {key: raw[key] for key in FEATURE_PAYLOAD_FIELDS[kind] if key in raw}
 
 
+GKG_AUXILIARY_ENCODING_FIELDS = {18: "SharingImage", 19: "RelatedImages",
+                                 20: "SocialImageEmbeds", 21: "SocialVideoEmbeds",
+                                 22: "Quotations", 25: "TranslationInfo", 26: "Extras"}
+GKG_AUXILIARY_ENCODING_FIELDS = {str(k): v for k, v in GKG_AUXILIARY_ENCODING_FIELDS.items()}
+
+
 def storage_inputs(row):
     """One compact-input policy for database writes and explicit JSONL export."""
     raw = row.get("raw_payload")
     if isinstance(raw, dict) and raw.get("_encoding_errors"):
         errors = raw["_encoding_errors"]
-        # Extras is not consumed by any typed GKG input. Preserve its exact
+        # These auxiliary fields are not consumed by typed GKG inputs. Preserve exact
         # source bytes in the durable diagnostic before compacting the payload.
         retained = (row.get("provider") == "gdelt"
                     and row.get("record_type") == "article_metadata"
-                    and isinstance(errors, dict) and set(errors) == {"26"}
-                    and any(e.get("column") == "Extras"
+                    and isinstance(errors, dict) and set(errors) <= GKG_AUXILIARY_ENCODING_FIELDS.keys()
+                    and all(any(e.get("column") == GKG_AUXILIARY_ENCODING_FIELDS[index]
                             and e.get("error") == "INVALID_UTF8"
-                            and e.get("source_base64") == errors["26"]
-                            for e in row.get("feature_parse_errors") or []))
+                            and e.get("source_base64") == original
+                            for e in row.get("feature_parse_errors") or [])
+                            for index, original in errors.items()))
         if retained:
             return feature_payload(row["record_type"], raw)
         raise ValueError("GDELT_INPUT_ENCODING_INVALID record_key="
@@ -132,10 +139,12 @@ def record(provider, kind, raw, **fields):
     errors = row.get("feature_parse_errors") or []
     encoding_errors = raw.get("_encoding_errors") if isinstance(raw, dict) else None
     if (provider == "gdelt" and kind == "article_metadata"
-            and isinstance(encoding_errors, dict) and set(encoding_errors) == {"26"}):
+            and isinstance(encoding_errors, dict) and encoding_errors
+            and set(encoding_errors) <= GKG_AUXILIARY_ENCODING_FIELDS.keys()):
         # Do not reinterpret malformed bytes as a guessed character encoding.
-        errors = list(errors) + [{"column": "Extras", "error": "INVALID_UTF8",
-                                  "source_base64": encoding_errors["26"]}]
+        errors = list(errors) + [{"column": GKG_AUXILIARY_ENCODING_FIELDS[index],
+                                  "error": "INVALID_UTF8", "source_base64": original}
+                                 for index, original in encoding_errors.items()]
         row["feature_parse_errors"] = errors
     projected = feature_payload(kind, raw)
     # Incomplete auxiliary/encoding interpretation retains the original source,

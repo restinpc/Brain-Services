@@ -296,7 +296,15 @@ def dexuseu_rows(raw):
         if day in known and known[day] != value:
             raise ValueError('FRED_DEXUSEU_VALUE')
         known[day] = value
-    body, meta = download(H10_EUR_URL, timeout=30, cap=2_000_000)
+    for attempt in range(2):
+        try:
+            body, meta = download(H10_EUR_URL, timeout=30, cap=2_000_000)
+            break
+        except TimeoutError:
+            if attempt:
+                raise
+            # Never parse or preserve the partial HTTP 200 response.
+            print(" FRED H10: incomplete transport response, retry 1/1", flush=True)
     if meta['status'] != 200 or meta['url'] != H10_EUR_URL:
         raise ValueError('FRB_H10_HTTP_OR_ORIGIN')
     if meta['network_response_bytes'] != len(body) or (meta.get('content_length') is not None

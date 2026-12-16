@@ -240,5 +240,19 @@ class FredFrbTests(unittest.TestCase):
         self.primary.download.assert_not_called()
 
 
+    def test_incomplete_transport_retries_without_preserving_partial_body(self):
+        good = self.primary.download.side_effect()
+        self.primary.download.side_effect = [TimeoutError('partial HTTP 200'), good]
+        rows, receipt = self.ns['dexuseu_rows']([])
+        self.assertEqual(self.primary.download.call_count, 2)
+        self.assertEqual(self.events[0][2], self.body)
+        self.assertNotEqual(rows, [])
+
+    def test_repeated_transport_failure_preserves_nothing(self):
+        self.primary.download.side_effect = TimeoutError('partial HTTP 200')
+        with self.assertRaises(TimeoutError):self.ns['dexuseu_rows']([])
+        self.assertEqual(self.primary.download.call_count, 2)
+        self.primary.preserve.assert_not_called()
+
 if __name__ == '__main__':
     unittest.main()
