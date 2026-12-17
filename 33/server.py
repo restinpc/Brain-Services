@@ -28,7 +28,7 @@ from common import (
     build_engines,
 )
 from cache_helper import (ensure_cache_table, load_service_url, cached_values,
-                          cache_storage_status, singleflight_status)
+                          cache_storage_status, singleflight_status, drain_singleflight)
 from brain_framework import (
     _AsyncRWGate, _RuntimeCoordinator, _resolve_model_compute_limit,
     _retry_service_admission,
@@ -631,6 +631,8 @@ async def lifespan(app: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
+        await drain_singleflight()
+        await _RUNTIME.drain()
         _RUNTIME.shutdown()
 
         for name, engine in [
