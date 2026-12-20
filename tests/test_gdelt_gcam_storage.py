@@ -51,6 +51,17 @@ class GcamStorageTests(unittest.TestCase):
         self.assertTrue(encode_gcam(text).endswith(b' .'))
         self.assertEqual(decode_gcam(encode_gcam(text)),text)
 
+    def test_durable_migration_marker_refuses_writer_before_schema_changes(self):
+        class Cursor:
+            def execute(self,sql,params):
+                self.sql=sql
+                if 'information_schema.TABLES' not in sql:
+                    raise AssertionError('writer continued beyond durable fence')
+            def fetchone(self):return ('brain:gcam-migration:20261220',)
+        sink=object.__new__(gdelt.NewsSink);sink.table='sasha_gdelt_news'
+        with self.assertRaisesRegex(RuntimeError,'GDELT_STORAGE_MIGRATION_IN_PROGRESS'):
+            sink.ensure_extended_columns(Cursor())
+
 
 if __name__ == '__main__':
     unittest.main()

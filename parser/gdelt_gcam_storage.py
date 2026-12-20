@@ -6,6 +6,7 @@ import struct
 import zlib
 
 GCAM_STORAGE_COMMENT = "brain:gcam:zlib-v1"
+GCAM_MIGRATION_COMMENT_PREFIX = "brain:gcam-migration:"
 MAX_GCAM_BYTES = 64 * 1024 * 1024
 
 

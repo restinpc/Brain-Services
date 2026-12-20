@@ -57,6 +57,12 @@ class GcamMysqlTests(unittest.TestCase):
         writer=mysql.connector.connect(**options,database=schema,autocommit=False,time_zone='+00:00')
         sink=object.__new__(gd.NewsSink);sink.conn=writer;sink.out=None;sink.table='sasha_gdelt_news';sink.state='sasha_gdelt_news_state'
         sink.args=SimpleNamespace(recent_hours=1,batch_size=128)
+        q.execute("ALTER TABLE "+target+" COMMENT='brain:gcam-migration:lab'")
+        with self.assertRaisesRegex(RuntimeError,'GDELT_STORAGE_MIGRATION_IN_PROGRESS'):
+            sink.ensure_table()
+        writer.rollback()
+        q.execute('SELECT COUNT(*) FROM '+target);self.assertEqual(q.fetchone(),(95,))
+        q.execute("ALTER TABLE "+target+" COMMENT=''")
         sink.ensure_table();self.assertTrue(sink.gcam_compressed)
         row=gd.record('gdelt','article_metadata',{'GCAM':'c1.1:-0.0,c2.2:1.2345678901234567'},
             available_at=gd.timestamp('20261220120000'),gcam={'c1.1':-0.0,'c2.2':1.2345678901234567})

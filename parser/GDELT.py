@@ -29,9 +29,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
-    from parser.gdelt_gcam_storage import compressed_column, decode_gcam, encode_gcam
+    from parser.gdelt_gcam_storage import (GCAM_MIGRATION_COMMENT_PREFIX,
+                                         compressed_column, decode_gcam, encode_gcam)
 except ModuleNotFoundError:
-    from gdelt_gcam_storage import compressed_column, decode_gcam, encode_gcam
+    from gdelt_gcam_storage import (GCAM_MIGRATION_COMMENT_PREFIX,
+                                   compressed_column, decode_gcam, encode_gcam)
 
 
 def utc_now():
@@ -363,6 +365,15 @@ class NewsSink:
 
     def ensure_extended_columns(self, cur):
         """Additive migration for tables created by earlier parser versions."""
+        # A durable admission fence protects a partially switched cluster even
+        # if the operator's process/temporary writer lease disappears.
+        cur.execute("SELECT TABLE_COMMENT FROM information_schema.TABLES "
+                    "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (self.table,))
+        marker = cur.fetchone()
+        if marker is None:
+            raise RuntimeError("GDELT_TABLE_METADATA_UNAVAILABLE")
+        if str(marker[0] or "").startswith(GCAM_MIGRATION_COMMENT_PREFIX):
+            raise RuntimeError("GDELT_STORAGE_MIGRATION_IN_PROGRESS")
         cur.execute("SELECT COLUMN_NAME FROM information_schema.COLUMNS "
                     "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (self.table,))
         existing = {item[0] for item in cur.fetchall()}
