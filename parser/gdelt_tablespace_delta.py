@@ -109,7 +109,7 @@ def remove_owned_triggers(conn, source, journal, *, guard, current_table=None):
     guard()
 
 
-def sync_ids(conn, source, target, ids, *, guard, compact=True):
+def sync_ids(conn, source, target, ids, *, guard, compact=True, gcam_zlib=False):
     """Atomically copy CURRENT native rows and deletes for <=512 explicit IDs.
 
     Replaying a committed batch is safe. Unacknowledged IDs stay in the journal.
@@ -130,17 +130,34 @@ def sync_ids(conn, source, target, ids, *, guard, compact=True):
             return c.fetchall()
         a,b=columns(source),columns(target)
         normalize=lambda rows:[("payload" if r[0] in ("raw_payload","feature_inputs") else r[0],*r[1:]) for r in rows]
-        if len(a)!=33 or normalize(a)!=normalize(b) or any(r[3] for r in a+b):
+        compared_b=b
+        if gcam_zlib:
+            if compact:raise ValueError("GCAM_COPY_MUST_PRESERVE_PAYLOAD")
+            if ([r for r in a if r[0]=='gcam']!=[('gcam','json','YES','')]
+                    or [r for r in b if r[0]=='gcam']!=[('gcam','longblob','YES','')]):
+                raise RuntimeError("GCAM_JSON_TO_LONGBLOB_REQUIRED")
+            c.execute("SELECT COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s AND COLUMN_NAME='gcam'",tuple(target.split('.')))
+            if c.fetchone()!=('brain:gcam:zlib-v1',):raise RuntimeError("GCAM_FORMAT_MARKER_REQUIRED")
+            compared_b=[(r[0],'json',*r[2:]) if r[0]=='gcam' else r for r in b]
+        if len(a)!=33 or normalize(a)!=normalize(compared_b) or any(r[3] for r in a+b):
             raise RuntimeError("GDELT_33_COLUMN_CONTRACT_REQUIRED")
         source_payload=[r[0] for r in a if r[0] in ("raw_payload","feature_inputs")]
         if len(source_payload)!=1:raise RuntimeError("SINGLE_PAYLOAD_COLUMN_REQUIRED")
         fields=",".join("`"+r[0]+"`" for r in b)
         projected=projection_sql().replace("s.raw_payload","s.`"+source_payload[0]+"`")
         values=",".join("("+projected+")" if compact and r[0] in source_payload else "s.`"+r[0]+"`" for r in a)
+        if gcam_zlib:
+            values=",".join("COMPRESS(CAST(s.gcam AS CHAR CHARACTER SET utf8mb4))" if r[0]=='gcam' else 's.`'+r[0]+'`' for r in a)
         conn.begin()
         try:
             c.execute(f"DELETE FROM {new} WHERE id IN ({placeholders})",ids);deleted=c.rowcount
             c.execute(f"INSERT INTO {new} ({fields}) SELECT {values} FROM {old} s WHERE s.id IN ({placeholders}) ORDER BY s.id",ids);copied=c.rowcount
+            if gcam_zlib:
+                equal=" AND ".join('(CAST(s.`'+r[0]+'` AS BINARY)<=>'+('UNCOMPRESS(t.gcam)' if r[0]=='gcam' else 'CAST(t.`'+r[0]+'` AS BINARY)')+')' for r in a)
+                equal+=" AND (t.gcam IS NULL OR UNCOMPRESSED_LENGTH(t.gcam) BETWEEN 1 AND 67108864)"
+                c.execute(f"SELECT COUNT(*),COALESCE(SUM(NOT({equal})),0) FROM {old} s JOIN {new} t USING(id) WHERE s.id IN ({placeholders})",ids)
+                count,invalid=c.fetchone()
+                if count!=copied or invalid:raise RuntimeError("GCAM_COPY_EXACT_PARITY_FAILED")
             guard();conn.commit()
         except BaseException:
             conn.rollback();raise

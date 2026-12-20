@@ -28,6 +28,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+try:
+    from parser.gdelt_gcam_storage import compressed_column, decode_gcam, encode_gcam
+except ModuleNotFoundError:
+    from gdelt_gcam_storage import compressed_column, decode_gcam, encode_gcam
+
 
 def utc_now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -279,6 +284,7 @@ class NewsSink:
     В JSONL намеренно нет checkpoint: повторный запуск добавляет строки ещё раз.
     """
     payload_column = "raw_payload"  # Legacy callers without ensure_table.
+    gcam_compressed = False
 
     def __init__(self, args):
         self.args = args
@@ -364,6 +370,11 @@ class NewsSink:
         if len(payload_columns) != 1:
             raise RuntimeError("GDELT_FEATURE_INPUT_SCHEMA_AMBIGUOUS")
         self.payload_column = payload_columns.pop()
+        if "gcam" in existing:
+            cur.execute("SELECT DATA_TYPE,COLUMN_COMMENT FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME='gcam'",
+                        (self.table,))
+            self.gcam_compressed = compressed_column(*cur.fetchone())
         additions = [f"ADD COLUMN `{name}` {definition}" for name, definition in EXTENDED_COLUMNS.items()
                      if name not in existing]
         cur.execute("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
@@ -396,7 +407,11 @@ class NewsSink:
                 # Storage policy must not depend on that physical column name.
                 # Typed fields and feature_parse_errors stay unchanged.
                 value = storage_inputs(row)
-            values.append(json_text(value) if column in JSON_COLUMNS and value is not None else value)
+            if column in JSON_COLUMNS and value is not None:
+                value = json_text(value)
+                if column == "gcam" and self.gcam_compressed:
+                    value = encode_gcam(value)
+            values.append(value)
         return tuple(values)
 
     def save_rows(self, rows):
@@ -502,6 +517,8 @@ class NewsSink:
                         if column in {"record_key", "raw_payload"}:
                             continue
                         value = old[column]
+                        if column == "gcam" and self.gcam_compressed:
+                            value = decode_gcam(value)
                         if column in JSON_COLUMNS and isinstance(value, (str, bytes)):
                             value = json.loads(value)
                         if value != row.get(column):
