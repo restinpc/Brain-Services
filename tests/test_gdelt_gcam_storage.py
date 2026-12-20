@@ -44,7 +44,12 @@ class GcamStorageTests(unittest.TestCase):
         self.assertIsNone(sink.row_values(dict(record_type='article_metadata', raw_payload={}))[index])
 
     def test_mysql_space_suffix(self):
-        self.assertEqual(decode_gcam(encode_gcam('{} ') + b'.'), '{} ')
+        text=json.dumps({'v':'x'*24,'n':7})
+        self.assertTrue(text.endswith('}'))
+        raw=text.encode();native=struct.pack('<I',len(raw))+zlib.compress(raw)+b'.'
+        self.assertEqual(decode_gcam(native),text)
+        self.assertTrue(encode_gcam(text).endswith(b' .'))
+        self.assertEqual(decode_gcam(encode_gcam(text)),text)
 
 
 if __name__ == '__main__':

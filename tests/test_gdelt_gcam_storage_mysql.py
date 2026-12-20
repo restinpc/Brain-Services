@@ -23,6 +23,9 @@ class GcamMysqlTests(unittest.TestCase):
             q.execute('SELECT @@server_id,@@datadir,@@skip_networking,@@log_bin')
             self.assertEqual(q.fetchone(),(8808,'/home/brain-td08-lab/data-v2/',1,0))
         guard();schema='gcam_zlib_test_'+uuid.uuid4().hex[:12]
+        q.execute('SELECT CAST(gcam AS CHAR CHARACTER SET utf8mb4),COMPRESS(CAST(gcam AS CHAR CHARACTER SET utf8mb4)) FROM gdelt_cold_20261220_v1.baseline ORDER BY id')
+        native=q.fetchall();self.assertEqual(len(native),1056)
+        for text,packed in native:self.assertEqual(decode_gcam(packed),text)
         q.execute('CREATE DATABASE '+schema)
         source=schema+'.source';target=schema+'.sasha_gdelt_news';journal=schema+'.journal'
         q.execute('CREATE TABLE '+source+' LIKE gdelt_cold_20261220_v1.baseline')

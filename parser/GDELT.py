@@ -2,7 +2,7 @@
 
 python parser/GDELT.py sasha_gdelt_news --start 2019-01-01 --end 2019-01-02
 Даты отбора — время архивного 15-минутного пакета, а не публикации.
-Самостоятельный файл: служебный код и схема БД включены в этот скрипт.
+Схема БД включена; кодек GCAM находится рядом в gdelt_gcam_storage.py.
 Зависимости: pip install requests python-dotenv mysql-connector-python
 .env: рядом со скриптом, иначе на один каталог выше.
 """

@@ -23,7 +23,8 @@ def encode_gcam(text):
     raw = text.encode("utf-8")
     if not raw or len(raw) > MAX_GCAM_BYTES:
         raise ValueError("GDELT_GCAM_LENGTH_INVALID")
-    return struct.pack("<I", len(raw)) + zlib.compress(raw, 1)
+    packed = zlib.compress(raw, 1)
+    return struct.pack("<I", len(raw)) + packed + (b"." if packed.endswith(b" ") else b"")
 
 
 def decode_gcam(payload):
@@ -42,6 +43,8 @@ def decode_gcam(payload):
     if (len(raw) != size or not stream.eof or stream.unconsumed_tail
             or stream.unused_data not in (b"", b".")):
         raise ValueError("GDELT_GCAM_STREAM_INVALID")
-    if stream.unused_data == b"." and not raw.endswith(b" "):
+    # MySQL protects a trailing space in the COMPRESSED stream from trimming.
+    # The uncompressed JSON need not end in a space.
+    if stream.unused_data == b"." and payload[-2:-1] != b" ":
         raise ValueError("GDELT_GCAM_SUFFIX_INVALID")
     return raw.decode("utf-8")
