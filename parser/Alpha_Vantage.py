@@ -16,6 +16,9 @@ from dotenv import load_dotenv
 from datetime import datetime
 import time
 import math
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared.http_rate import wait_http_slot
 
 load_dotenv()
 
@@ -37,7 +40,6 @@ NODE_NAME  = os.getenv("NODE_NAME", "Alpha_Vantage")
 EMAIL      = os.getenv("ALERT_EMAIL", "samuray150305@gmail.com")
 
 # Free tier Alpha Vantage: до 5 запросов/мин.
-_LAST_AV_CALL_TS = 0.0
 _MIN_AV_INTERVAL_SEC = 12.2
 
 # Аргументы командной строки
@@ -148,7 +150,6 @@ def send_error_trace(exc: Exception):
 #  Запрос данных из Alpha Vantage 
 def fetch_indicator(config: dict, indicator: str = None, time_period_override: int = None):
     try:
-        global _LAST_AV_CALL_TS
         base_url = "https://www.alphavantage.co/query"
         params = {
             "apikey": ALPHA_API_KEY,
@@ -188,10 +189,8 @@ def fetch_indicator(config: dict, indicator: str = None, time_period_override: i
         # Соблюдаем лимит, ретраи при throttling.
         data = {}
         for attempt in range(1, 4):
-            now = time.time()
-            sleep_for = _MIN_AV_INTERVAL_SEC - (now - _LAST_AV_CALL_TS)
-            if sleep_for > 0:
-                time.sleep(sleep_for)
+            # All three registered table writers use the same provider key.
+            wait_http_slot("alphavantage", _MIN_AV_INTERVAL_SEC)
 
             proxy_host = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
             proxy_port = os.getenv("HTTP_PROXY_PORT", "3128").strip()
@@ -200,7 +199,6 @@ def fetch_indicator(config: dict, indicator: str = None, time_period_override: i
                                     proxies={"http": proxy, "https": proxy} if proxy_host else None,
                                     timeout=30)
             response.raise_for_status()
-            _LAST_AV_CALL_TS = time.time()
             data = response.json()
 
             if "Note" in data or "Information" in data:
@@ -241,15 +239,20 @@ def process(table_name: str):
         print(f" Загрузка индикатора {ind}...")
         if ind == "EMA":
             ema12 = fetch_indicator(config, "EMA", time_period_override=12)
+            if not ema12:
+                raise RuntimeError("ALPHA_PARTIAL_INDICATOR_FETCH")
             ema26 = fetch_indicator(config, "EMA", time_period_override=26)
+            if not ema26:
+                raise RuntimeError("ALPHA_PARTIAL_INDICATOR_FETCH")
             if ema12:
                 indicator_data["EMA12"] = ema12
             if ema26:
                 indicator_data["EMA26"] = ema26
         else:
             ind_data = fetch_indicator(config, ind)
-            if ind_data:
-                indicator_data[ind] = ind_data
+            if not ind_data:
+                raise RuntimeError("ALPHA_PARTIAL_INDICATOR_FETCH")
+            indicator_data[ind] = ind_data
 
     required = {"SMA", "EMA12", "EMA26", "RSI", "BBANDS"}
     if not required.issubset(indicator_data):

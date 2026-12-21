@@ -120,7 +120,7 @@ class ParserMonitorTests(unittest.TestCase):
     def test_blockchair_slots_survive_independent_invocations(self):
         clock = [100.0]
         fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory() as root, patch('shared.http_rate.time', fake_time), patch('shared.http_rate.tempfile.gettempdir', return_value=root):
             ns = dict(os=os, math=math, time=fake_time, tempfile=SimpleNamespace(gettempdir=lambda: root))
             definitions('onchain.py', {'wait_blockchair_slot'}, ns)
             ns['wait_blockchair_slot']()
@@ -135,6 +135,8 @@ class ParserMonitorTests(unittest.TestCase):
     def test_blockchair_separate_processes_share_request_limit(self):
         code = '''import ast,math,os,sys,tempfile,time
 from types import SimpleNamespace
+import shared.http_rate as rate
+rate.tempfile=SimpleNamespace(gettempdir=lambda:sys.argv[1])
 tree=ast.parse(open(sys.argv[2],encoding='utf-8').read())
 body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='wait_blockchair_slot']
 ns=dict(os=os,math=math,time=time,tempfile=SimpleNamespace(gettempdir=lambda:sys.argv[1]))

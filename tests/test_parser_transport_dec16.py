@@ -8,7 +8,7 @@ from test_parser_schema_bootstrap import definitions
 
 class TransportTests(unittest.TestCase):
     def test_btc_new_readonly_api_retains_values_units_and_requested_window(self):
-        start=date.today()-timedelta(days=20);end=start+timedelta(days=2)
+        start=datetime.now(timezone.utc).date()-timedelta(days=20);end=start+timedelta(days=2)
         stamp=int(datetime.combine(start,datetime.min.time(),timezone.utc).timestamp())
         for field,unit,value in [('n-transactions','Transactions',575522),('output-volume','BTC',1518825.28291231),('transaction-fees','BTC',3.14696911)]:
             http=Mock();http.post.return_value.json.return_value={'status':'ok','period':'day','unit':unit,'values':[{'x':stamp,'y':value}]}
@@ -23,7 +23,7 @@ class TransportTests(unittest.TestCase):
             with self.assertRaises(ValueError):list(ns['fetch_public'](http,SimpleNamespace(feed='blockchain',field=field),start,end))
 
     def alpha_ns(self):
-        ns=dict(os=os,time=time,math=math,datetime=datetime,requests=Mock(),ALPHA_API_KEY='fixture-only',_LAST_AV_CALL_TS=0,_MIN_AV_INTERVAL_SEC=12.2,
+        ns=dict(wait_http_slot=Mock(),os=os,time=time,math=math,datetime=datetime,requests=Mock(),ALPHA_API_KEY='fixture-only',_LAST_AV_CALL_TS=0,_MIN_AV_INTERVAL_SEC=12.2,
                 DATASETS={'fixture':{'indicators':['SMA','EMA','RSI','BBANDS']}},ensure_table=Mock(),get_latest_date=Mock(return_value=None),mysql=Mock(),DB_CONFIG={})
         definitions('Alpha_Vantage.py',{'fetch_indicator','process'},ns)
         return ns
@@ -37,6 +37,19 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(call['params']['apikey'],'fixture-only')
         self.assertNotIn('verify',call)
         self.assertEqual(result['2026-12-15']['SMA'],'1.234')
+
+    def test_alpha_every_retry_uses_shared_pacing_and_failed_fetch_stops(self):
+        ns=self.alpha_ns();ns['time']=Mock()
+        ns['requests'].get.return_value.json.return_value={'Information':'rate limit'}
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(ns['fetch_indicator']({'type':'crypto','symbol':'BTC','market':'USD'},'SMA'),{})
+        self.assertEqual(ns['wait_http_slot'].call_count,3)
+        ns['wait_http_slot'].assert_called_with('alphavantage',12.2)
+        ns['fetch_indicator']=Mock(return_value={})
+        with redirect_stdout(io.StringIO()),self.assertRaisesRegex(RuntimeError,'ALPHA_PARTIAL'):
+            ns['process']('fixture')
+        self.assertEqual(ns['fetch_indicator'].call_count,1)
+        ns['mysql'].connector.connect.assert_not_called()
 
     def test_alpha_missing_indicator_or_row_never_writes_zero(self):
         for missing in ('indicator','row'):

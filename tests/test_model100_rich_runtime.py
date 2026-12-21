@@ -37,7 +37,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(contract()['max_bytes'])
 
     def test_writer_uses_new_immutable_generation(self):
-        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-native-20261201e')
+        self.assertEqual(runtime.DATASET, 'model100-h1-v2full-native-20261222-storage-v3')
         self.assertEqual(runtime.VERSION if hasattr(runtime, 'VERSION') else contract()['version'], 'model100-rich-v2full-2')
 
     def test_verified_shard_reconstructs(self):
@@ -62,7 +62,7 @@ class RuntimeTests(unittest.TestCase):
         from unittest.mock import MagicMock
         at,schema,row,rich,record=self.fixture();rich['groups']['news']['total_24h']=100
         db=MagicMock()
-        with self.assertRaises(ValueError):insert_contexts(db,[(row,rich)],schema)
+        with patch('shared.storage_model100.table_layout', return_value=None),self.assertRaises(ValueError):insert_contexts(db,[(row,rich)],schema)
         db.commit.assert_not_called();db.rollback.assert_called_once()
 
     def test_recovery_starts_from_last_progress_not_current_day(self):

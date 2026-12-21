@@ -66,8 +66,8 @@ def register(db):
     from shared.model100_rich_runtime import DATASET,code_hash
     from shared.model100_rich_context import contract
     from shared.storage_model100_generation import generation_record
-    previous='model100-h1-v2full-native-20261216-storage-v1'
-    if DATASET!='model100-h1-v2full-native-20261216-storage-v2':raise RuntimeError('UNEXPECTED_NEW_WRITER')
+    previous='model100-h1-v2full-native-20261216-storage-v2'
+    if DATASET!='model100-h1-v2full-native-20261222-storage-v3':raise RuntimeError('UNEXPECTED_NEW_WRITER')
     with db.cursor(dictionary=True) as c:
         c.execute(f'SELECT * FROM `{SETS}`');registry=c.fetchall()
         prepared=[]

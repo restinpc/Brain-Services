@@ -24,8 +24,9 @@ from datetime import date, datetime, timedelta, timezone
 import math
 import os
 import sys
-import tempfile
-import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import mysql.connector
 from mysql.connector.errorcode import ER_NO_SUCH_TABLE
@@ -223,35 +224,8 @@ class BigQuerySource:
 
 
 def wait_blockchair_slot():
-    # Blockchair's shared free limit is 30 requests/minute and 1800/hour.
-    # Reserve starts across the independent table writers, including retries.
-    path = os.path.join(tempfile.gettempdir(), 'brain-blockchair-http-rate.lock')
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-    with os.fdopen(fd, 'r+b') as state:
-        if os.name == 'nt':
-            import msvcrt
-            msvcrt.locking(state.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(state, fcntl.LOCK_EX)
-        try:
-            raw = state.read(64).strip()
-            previous = float(raw) if raw else 0.0
-            now = time.monotonic()
-            if not math.isfinite(previous) or previous < 0:
-                raise RuntimeError('BLOCKCHAIR_RATE_STATE_INVALID')
-            if 0 < previous <= now:
-                time.sleep(max(0.0, 2.1 - (now - previous)))
-            state.seek(0)
-            state.write(str(time.monotonic()).encode('ascii'))
-            state.truncate()
-            state.flush()
-        finally:
-            state.seek(0)
-            if os.name == 'nt':
-                msvcrt.locking(state.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(state, fcntl.LOCK_UN)
+    from shared.http_rate import wait_http_slot
+    wait_http_slot('blockchair', 2.1)
 
 
 def read_json(http, url: str, params: dict | None = None, *, use_proxy=False):
@@ -392,20 +366,41 @@ def execution_burn_from_blocks(http, day: date, first: int, last: int) -> int:
     return total_wei
 
 
+def execution_burn_for_day(http, day: date) -> int:
+    bounds = []
+    for direction in ('asc', 'desc'):
+        data = get_json(http, BLOCKCHAIR_ETH_BLOCKS, {
+            'q': f'time({day} 00:00:00..{day} 23:59:59)',
+            's': f'id({direction})', 'limit': 1,
+        }, use_proxy=True)
+        rows = data['data']
+        if len(rows) != 1 or date.fromisoformat(rows[0]['time'][:10]) != day:
+            raise ValueError(f'Не подтверждены границы Ethereum за {day}')
+        bounds.append((int(rows[0]['id']), int(data['context']['total_rows']),
+                       int(data['context']['state'])))
+    (first, count, state), (last, other_count, other_state) = bounds
+    if first < 0 or count <= 0 or count != other_count or last - first + 1 != count or min(state, other_state) <= last:
+        raise ValueError(f'Неполный день Ethereum за {day}')
+    return execution_burn_from_blocks(http, day, first, last)
+
+
 def fetch_ethereum_burn(http, start: date, end: date):
     records = read_json(http, EITA_DAILY_FEES, {"limit": 10000})
     if not isinstance(records, list):
         raise ValueError("Eita вернул неожиданный дневной ряд Ethereum")
+    present = set()
     for row in records:
         day = date.fromisoformat(row["day"])
         if not start <= day < end:
             continue
         # До London базовой комиссии еще не было, в том числе в день запуска сети.
         if day < ETH_LONDON:
+            present.add(day)
             yield day, 0
             continue
         if row["status"] != "final" or not row["complete"]:
             continue
+        present.add(day)
         blob_fees = row["blob_fees"]
         if day >= ETH_DENCUN and blob_fees is None and row["blob_txs"]:
             first, last = int(row["first_block"]), int(row["last_block"])
@@ -415,6 +410,10 @@ def fetch_ethereum_burn(http, start: date, end: date):
             yield day, execution_burn_from_blocks(http, day, first, last) / WEI_PER_ETH
             continue
         yield day, (int(row["burned"]) - int(blob_fees or 0)) / WEI_PER_ETH
+
+    for day in missing_dates(present, start, end):
+        print(f" Eita ещё не опубликовал final за {day}, проверяем полный день по блокам", flush=True)
+        yield day, 0 if day < ETH_LONDON else execution_burn_for_day(http, day) / WEI_PER_ETH
 
 
 def bitcoin_block_totals(http, day: date) -> dict[str, float]:
