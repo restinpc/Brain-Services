@@ -471,10 +471,15 @@ async def _compute_composite(client: httpx.AsyncClient, pair, day, date, param_d
 
     combined: dict = {}
     for model_id, result in zip(task_model_ids, results):
+        if isinstance(result, asyncio.CancelledError):
+            raise result
         if isinstance(result, Exception):
-            log(f" Child model {model_id} error: {result}", NODE_NAME,
-                level="error", force=True)
-            return None
+            # Keep the child identity and original traceback; None would erase
+            # the transport failure and become a misleading data/params error.
+            raise RuntimeError(
+                f"COMPOSITE_CHILD_REQUEST_FAILED model={model_id} "
+                f"cause={type(result).__name__}"
+            ) from result
         combined.update(result)
 
     return combined
@@ -482,7 +487,11 @@ async def _compute_composite(client: httpx.AsyncClient, pair, day, date, param_d
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.http_client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+    # /values may train: never replay a request after an ambiguous response.
+    # Match Framework's request-owned sockets, without changing concurrency.
+    app.state.http_client = httpx.AsyncClient(
+        timeout=HTTP_TIMEOUT, limits=httpx.Limits(max_keepalive_connections=0),
+    )
     async with engine_vlad.connect() as conn:
         local_id = (await conn.execute(text('SELECT @@server_id'))).scalar_one()
     async with engine_cache.connect() as conn:
@@ -704,10 +713,18 @@ async def get_values(
     params: str = Query(...),
 ):
     if app.state.init_cache_client:
-        response = await app.state.http_client.get(f"http://{engine_super.url.host}:{PORT}/values",
-            params={'pair':pair,'day':day,'date':date,'params':params})
-        response.raise_for_status()
-        return response.json()
+        try:
+            response = await app.state.http_client.get(f"http://{engine_super.url.host}:{PORT}/values",
+                params={'pair':pair,'day':day,'date':date,'params':params})
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPError as exc:
+            failure = RuntimeError(
+                f"COMPOSITE_UPSTREAM_REQUEST_FAILED cause={type(exc).__name__}"
+            )
+            failure.__cause__ = exc
+            send_error_trace(failure, node=NODE_NAME, script="get_values")
+            return err_response(str(failure))
     try:
         param_dict = json.loads(params)
     except Exception:

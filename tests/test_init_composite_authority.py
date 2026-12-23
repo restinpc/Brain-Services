@@ -1,5 +1,6 @@
 """Composite loaded-role and central publication contracts, without importing service config."""
 import ast
+import httpx
 import asyncio
 import copy
 from contextlib import asynccontextmanager
@@ -77,7 +78,7 @@ def fixture(child=True, flag=True):
     scope = actual(['lifespan', 'get_values', 'get_weights', 'new_weights'],
         app=app, asyncio=asyncio, json=json, Query=lambda *a, **k: None,
         os=SimpleNamespace(getenv=lambda key: '1' if flag else None),
-        httpx=SimpleNamespace(AsyncClient=lambda **k: client), HTTP_TIMEOUT=30,
+        httpx=SimpleNamespace(AsyncClient=lambda **k: client, Limits=httpx.Limits), HTTP_TIMEOUT=30,
         engine_vlad=Engine(2 if child else 1), engine_cache=Engine(1),
         engine_super=Engine(1), engine_brain=Engine(master=True), text=lambda sql: sql,
         CHILD_MODEL_IDS=[17], CHILD_MODEL_BACKENDS={}, SERVICE_ID=9102, PORT=9102,
@@ -85,6 +86,8 @@ def fixture(child=True, flag=True):
         _fetch_weights_for_child=AsyncMock(return_value=['w1']),
         _fetch_all_weights=AsyncMock(side_effect=AssertionError('local weight calculation')),
         _compute_composite=AsyncMock(side_effect=AssertionError('local model calculation')),
+        resolve_workers=AsyncMock(return_value=1), schedule_service_capacity=Mock(return_value=object()),
+        stop_service_capacity=AsyncMock(),
         ensure_cache_table=AsyncMock(), cached_values=AsyncMock(return_value={'status': 'ok', 'payLoad': {}}),
         log=Mock(), NODE_NAME='test', send_error_trace=Mock(),
         err_response=lambda message: {'status': 'error', 'error': message})
