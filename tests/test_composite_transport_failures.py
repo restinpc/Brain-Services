@@ -233,6 +233,40 @@ class CompositeTransportFailures(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ns['_fetch_one_child_values'].await_count, 2)
             self.assertEqual(publish.await_count, 1)
 
+    async def test_disconnected_waiter_rejoins_shared_compute_without_replay(self):
+        import cache_helper
+        ns, client = scope('104')
+        await client.aclose()
+        state = ns['app'].state
+        state.init_cache_client = False
+        state.service_url = 'http://isolated/rejoin'
+        state.child_urls = {95: 'b'}
+        state.child_backends = {95: 'microservice'}
+        ns['engine_cache'] = object()
+        ns['cached_values'] = cache_helper.cached_values
+        gate, entered = asyncio.Event(), asyncio.Event()
+
+        async def child(*args):
+            entered.set()
+            await gate.wait()
+            return {'95_x': .125}
+
+        ns['_fetch_one_child_values'] = AsyncMock(side_effect=child)
+        with patch.object(cache_helper, '_cache_get', AsyncMock(return_value=None)), \
+             patch.object(cache_helper, '_cache_set', AsyncMock()) as publish:
+            first = asyncio.create_task(ns['get_values'](4, 0, '2025-01-01', '{"95":{"k":0.5}}'))
+            await asyncio.wait_for(entered.wait(), 2)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(ns['get_values'](4, 0, '2025-01-01', '{"95":{"k":0.5}}'))
+            await asyncio.sleep(.01)
+            gate.set()
+            result = await asyncio.wait_for(second, 2)
+            self.assertEqual(result['payLoad'], {'95_x': .125})
+            self.assertEqual(ns['_fetch_one_child_values'].await_count, 1)
+            self.assertEqual(publish.await_count, 1)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
