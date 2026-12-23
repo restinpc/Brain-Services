@@ -254,7 +254,20 @@ async def connection_scope(engine, *, transaction: bool = False, attempts: int =
                 raise _scope_error(engine,'DB_TRANSACTION_TIMEOUT','transaction_body') from exc
             raise
     finally:
-        await _finish_cleanup(stack.__aexit__(*sys.exc_info()), driver, cleanup_timeout, connection=conn)
+        try:
+            await _finish_cleanup(stack.__aexit__(*sys.exc_info()), driver, cleanup_timeout, connection=conn)
+        except BaseException:
+            # A failed rollback/COMMIT can leave AsyncConnection logically open
+            # even after the watchdog terminated its driver socket. Invalidate
+            # that owner's handle and close it so its checkout cannot leak.
+            # Never issue another transaction command or replay its SQL.
+            if conn is not None and not getattr(conn, 'closed', True):
+                try:
+                    await _finish_cleanup(conn.invalidate(), driver, cleanup_timeout, connection=conn)
+                    await _finish_cleanup(conn.close(), driver, cleanup_timeout, connection=conn)
+                except Exception:
+                    logging.getLogger(__name__).exception('DB_CLEANUP_RELEASE_FAILED')
+            raise
 
 
 async def execute_query(conn, statement, parameters=None, *, timeout=None):

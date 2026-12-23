@@ -286,20 +286,20 @@ async def _cache_get(
 
     sem = await get_db_sem(engine_vlad)
     async with sem:
-        try:
-            return await _attempt()
-        except InternalError as e:
-            if not is_connection_error(e):
-                raise
-            log.warning(f"cache_get InternalError attempt 1, retry: {e}")
+        for attempt in range(2):
             try:
                 return await _attempt()
-            except Exception as e2:
-                log.warning(f"cache_get outer error: {e2}")
-                raise
-        except Exception as e:
-            log.warning(f"cache_get outer error: {e}")
-            raise
+            except (InternalError, RuntimeError) as error:
+                # This scope contains only the SELECT above. Its implicit
+                # rollback cannot leave an unknown application write behind.
+                # Retry the read once; never extend this policy to cache_set,
+                # training, reservation or COMMIT publication.
+                retryable = (is_connection_error(error) if isinstance(error, InternalError)
+                             else str(error).startswith('DB_CLEANUP_TIMEOUT:'))
+                if attempt or not retryable:
+                    log.warning('cache_get error after attempt %s: %s', attempt + 1, error)
+                    raise
+                log.warning('cache_get read-only cleanup/transport failure; one fresh-scope retry: %s', error)
 
 
 async def _cache_set(
