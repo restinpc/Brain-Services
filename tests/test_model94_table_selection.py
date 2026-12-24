@@ -6,12 +6,14 @@ import types
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from test_model94_enrichment_eventloop import _cooperative_partitions
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "shared"))
 stub = types.ModuleType("brain_framework")
 stub.get_service_config = lambda: {}
 stub.run_standard_model = lambda *a, **k: None
+stub._cooperative_partitions = _cooperative_partitions
 with patch.dict(sys.modules, {"brain_framework": stub}):
     spec = importlib.util.spec_from_file_location("model94_table_selection", ROOT / "94" / "model.py")
     model94 = importlib.util.module_from_spec(spec)
@@ -23,8 +25,15 @@ class _Mappings:
     def all(self):
         return [{"condition_id": "c1", "price": 0.5, "family": "FX", "orientation": "NEUTRAL", "signature": "sig", "end_date": None}]
 
+    async def partitions(self, size):
+        yield self.all()
+
 
 class _Result:
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *args):
+        return None
     def mappings(self):
         return _Mappings()
 
@@ -38,6 +47,10 @@ class _Connection:
     async def __aexit__(self, *args):
         return None
     async def execute(self, sql, params=None):
+        self.sql = str(sql)
+        self.params = params
+        return _Result()
+    def stream(self, sql, params=None):
         self.sql = str(sql)
         self.params = params
         return _Result()

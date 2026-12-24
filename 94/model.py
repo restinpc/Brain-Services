@@ -26,7 +26,8 @@ import math
 import re
 from typing import Any, Iterable
 
-from brain_framework import get_service_config, run_standard_model
+from brain_framework import get_service_config, run_standard_model, _cooperative_partitions
+from request_runtime import run_worker
 import pressure_history
 
 
@@ -505,12 +506,16 @@ async def _load_market_meta(engine, markets_table: str, parser_table: str) -> li
         "WHERE `condition_id` IS NOT NULL AND `question` IS NOT NULL"
         + ("" if compact else " GROUP BY `condition_id`")
     )
+    rows = []
     async with engine.connect() as conn:
-        return [dict(r) for r in (await conn.execute(sql)).mappings().all()]
+        async with conn.stream(sql) as result:
+            async for part in _cooperative_partitions(result.mappings()):
+                rows.extend(dict(r) for r in part)
+    return rows
 
 
-async def _prepare_map_table(engine, map_table: str, markets: list[dict]) -> dict:
-    from sqlalchemy import text
+def _prepare_market_map(markets: list[dict]) -> tuple[list[dict], dict]:
+    """Prepare private rows only; no SQL or shared state is touched here."""
     selected = []
     rejected = 0
     for row in markets:
@@ -524,6 +529,16 @@ async def _prepare_map_table(engine, map_table: str, markets: list[dict]) -> dic
             "end_date": _coerce_date(row.get("end_date")),
             **cls,
         })
+
+    fam_counts = defaultdict(int)
+    for r in selected: fam_counts[r["family"]] += 1
+    return selected, {"markets_total": len(markets), "markets_selected": len(selected), "markets_rejected": rejected,
+                      "families": dict(sorted(fam_counts.items()))}
+
+
+async def _prepare_map_table(engine, map_table: str, markets: list[dict]) -> dict:
+    from sqlalchemy import text
+    selected, stats = await run_worker(None, _prepare_market_map, markets)
 
     async with engine.begin() as conn:
         await conn.execute(text(f"""
@@ -545,10 +560,7 @@ async def _prepare_map_table(engine, map_table: str, markets: list[dict]) -> dic
                 VALUES (:condition_id,:question,:family,:orientation,:signature,:end_date)""")
             for i in range(0, len(selected), 1000):
                 await conn.execute(sql, selected[i:i+1000])
-    fam_counts = defaultdict(int)
-    for r in selected: fam_counts[r["family"]] += 1
-    return {"markets_total": len(markets), "markets_selected": len(selected), "markets_rejected": rejected,
-            "families": dict(sorted(fam_counts.items()))}
+    return stats
 
 
 async def _source_max_ts(engine, prices_table: str, parser_table: str) -> datetime | None:
@@ -575,8 +587,12 @@ async def _load_price_chunk(engine, prices_table: str, parser_table: str, map_ta
           AND p.price IS NOT NULL
         ORDER BY p.condition_id, p.price_timestamp
     """)
+    rows = []
     async with engine.connect() as conn:
-        return [dict(r) for r in (await conn.execute(sql, {"start": start, "end": end})).mappings().all()]
+        async with conn.stream(sql, {"start": start, "end": end}) as result:
+            async for part in _cooperative_partitions(result.mappings()):
+                rows.extend(dict(r) for r in part)
+    return rows
 
 
 async def _ensure_enriched_tables(engine, enriched: str, state_table: str):
@@ -687,7 +703,11 @@ async def enrich_dataset(engine_vlad, engine_brain) -> dict:
         context_start = max(date_from, cur - timedelta(hours=context_h))
         raw = await _load_price_chunk(engine_vlad, prices_table, parser_table, map_table, context_start, write_end)
         total_source += len(raw)
-        ev, st = build_events(raw, cfg=mc, write_from=cur, write_to=write_end)
+        # Pure CPU work must not stall SQL ACKs or other API requests. The
+        # existing worker retains pipeline ownership until the thread exits.
+        ev, st = await run_worker(
+            None, build_events, raw, cfg=mc, write_from=cur, write_to=write_end,
+        )
         total_events += len(ev)
         total_agg += int(st.get("aggregate_events") or 0)
         if ev:
@@ -700,7 +720,9 @@ async def enrich_dataset(engine_vlad, engine_brain) -> dict:
         await conn.execute(text(f"""INSERT INTO `{state_table}` (id,source_max_ts,rebuilt_at)
             VALUES (1,:s,NOW()) ON DUPLICATE KEY UPDATE source_max_ts=VALUES(source_max_ts),rebuilt_at=NOW()"""), {"s": source_max})
 
-    pressure_history.invalidate()
+    # Prediction can hold this cache's thread lock while preparing history.
+    # Wait for it with the same owned worker, never on the API event loop.
+    await run_worker(None, pressure_history.invalidate)
     return {
         **map_stats,
         "mode": mode,
