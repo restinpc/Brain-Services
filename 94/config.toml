@@ -40,6 +40,11 @@ model_can_filter = true
 # Prices and outcomes are read from dataset_index.np_rates.
 model_uses_rates = false
 
+# Canonical replicated inputs behind the dataset's local compatibility views.
+# Readiness follows parser ownership; dataset/model calculations stay unchanged.
+[input_readiness]
+required_tables = ["vlad_polymarket_markets", "vlad_polymarket_prices"]
+
 [model]
 # Historical price itself is causal.  Other columns in the legacy price table
 # (volume/liquidity/spread/outcome_yes/outcome_no) are deliberately ignored:
