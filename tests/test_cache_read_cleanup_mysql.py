@@ -60,8 +60,9 @@ def main():
             calls = []
 
             async def stalled_rollback():
-                calls.append('ROLLBACK')
+                calls.append({'closed_before':bool(driver.closed), 'sent':False})
                 await driver._execute_command(COMMAND.COM_QUERY, 'ROLLBACK')
+                calls[-1]['sent'] = True
                 # The isolated server replies, but deliberately stall its ACK
                 # consumer. The actual cleanup watchdog must close this socket.
                 reader = driver._reader
@@ -72,7 +73,10 @@ def main():
                 result = await ch._cache_get(engine, 'fixture', 1, 0,
                     datetime(2025, 1, 1), 'hash', table_name='cache_row')
             assert result == {'x': 1.1583e39}, result
-            assert calls == ['ROLLBACK'], calls
+            # Pool cleanup can invoke rollback again after invalidation. It must
+            # not send a second command or reuse the failed socket.
+            assert sum(call['sent'] for call in calls) == 1, calls
+            assert all(call['sent'] or call['closed_before'] for call in calls), calls
             assert driver.closed, 'FAILED_SOCKET_RETURNED_TO_POOL'
             reads = [s for s in statements if 'FROM `cache_row`' in s]
             assert len(reads) == 2, reads

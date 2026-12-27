@@ -139,7 +139,10 @@ class CompositeCapacityTests(unittest.TestCase):
                     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                     # Transport/error boundaries changed deliberately; regression tests
                     # cover these two functions, including success FP64 parity.
-                    and n.name not in ('lifespan', 'get_metadata', '_compute_composite', 'get_values')}
+                    # The local monolith callback uses canonical URL + private auth;
+                    # its request/payload contract has dedicated tests.
+                    and n.name not in ('lifespan', 'get_metadata', '_compute_composite', 'get_values',
+                                       '_fetch_one_monolith_values')}
         self.assertGreaterEqual(len(functions(baseline)), 7)
         self.assertEqual(functions(baseline), functions(ROOT))
 

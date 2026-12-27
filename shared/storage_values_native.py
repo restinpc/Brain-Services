@@ -123,15 +123,26 @@ def _insert_shared(sync, schema, refs, collation, rows, strict, repair_empty):
                 incoming.append('SELECT ' + str(index) + ' AS ordinal,' + ','.join(
                     ':' + name + str(index) + ' AS ' + name for name in names))
                 parameters.update((name + str(index), row[name]) for name in names)
-            existing = sync.execute(text(f'''
-                SELECT i.ordinal,CONVERT(p.body USING utf8mb4) COLLATE {ident(collation)} IN {EMPTY_SQL}
-                FROM ({' UNION ALL '.join(incoming)}) i JOIN {ident(refs)} r
-                  ON r.service_url=i.url AND r.pair=i.pair AND r.day_flag=i.day
-                 AND r.date_val=i.dv AND r.params_hash=i.ph
-                JOIN brain_storage_payload p ON p.id=r.payload_id FOR UPDATE
+            # Discover existing primary keys without locking missing cache keys.
+            # RR gap locks on misses can invert the later payload -> reference
+            # insertion order. Recheck each discovered winner under row locks.
+            found = sync.execute(text(f'''
+                SELECT i.ordinal,r.id FROM ({' UNION ALL '.join(incoming)}) i
+                JOIN {ident(refs)} r ON r.service_url=i.url AND r.pair=i.pair
+                 AND r.day_flag=i.day AND r.date_val=i.dv AND r.params_hash=i.ph
             '''), parameters)
-            skip = {row[0] for row in existing if not repair_empty or not row[1]}
-            existing.close()
+            identities = list(found); found.close(); skip = set()
+            if identities:
+                keys = sorted({row[1] for row in identities})
+                existing = sync.execute(text(f'''
+                    SELECT r.id,CONVERT(p.body USING utf8mb4) COLLATE {ident(collation)} IN {EMPTY_SQL}
+                    FROM {ident(refs)} r JOIN brain_storage_payload p ON p.id=r.payload_id
+                    WHERE r.id IN ({','.join(':id'+str(i) for i in range(len(keys)))})
+                    ORDER BY r.id FOR UPDATE
+                '''), {'id'+str(i): key for i,key in enumerate(keys)})
+                winners = {row[0] for row in existing if not repair_empty or not row[1]}
+                existing.close()
+                skip = {ordinal for ordinal,key in identities if key in winners}
             part = [row for index, row in enumerate(part) if index not in skip]
             if not part:
                 continue

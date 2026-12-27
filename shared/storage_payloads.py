@@ -126,7 +126,7 @@ class PayloadStore:
             # Do not INSERT IGNORE: truncations/data errors must abort publication.
             c.execute(f'INSERT INTO {self.prefix}brain_storage_payload(sha,body) VALUES(%s,%s) '
                       'ON DUPLICATE KEY UPDATE sha=sha', (sha, body))
-            c.execute(f'SELECT id,body FROM {self.prefix}brain_storage_payload WHERE sha=%s', (sha,))
+            c.execute(f'SELECT id,body FROM {self.prefix}brain_storage_payload WHERE sha=%s FOR SHARE', (sha,))
             identity, old = c.fetchone()
         if payload_bytes(old) != body: raise StorageConflict('PAYLOAD_SHA_COLLISION')
         return identity
@@ -168,7 +168,7 @@ class PayloadStore:
                 hashes=[sha for s,sha in expected if s==source]
                 c.execute(f'''SELECT key_sha,key_body,metadata,payload_id,signal_id,rate_id,pair_id,day_flag,at_time
                     FROM {self.prefix}brain_storage_ref WHERE source=%s AND key_sha IN ('''+
-                    ','.join(['%s']*len(hashes))+')',[source]+hashes)
+                    ','.join(['%s']*len(hashes))+') FOR SHARE',[source]+hashes)
                 actual=c.fetchall()
                 if len(actual)!=len(hashes):raise StorageConflict('MISSING_STORAGE_REFERENCE')
                 for sha,key,meta,identity,*scope in actual:
@@ -195,7 +195,7 @@ class PayloadStore:
             if row is None:return False
             actual_key,actual_metadata,old_id=row
             if bytes(actual_key)!=key_raw:raise StorageConflict('REFERENCE_SHA_COLLISION')
-            if bytes(actual_metadata)!=encode(expected_metadata) or self.read_blob(old_id)!=expected_body:return False
+            if bytes(actual_metadata)!=encode(expected_metadata) or self.read_blob(old_id,current=True)!=expected_body:return False
             new_id=self.put_blob(new_body)
             c.execute(f'UPDATE {self.prefix}brain_storage_ref SET payload_id=%s,metadata=%s '
                       'WHERE source=%s AND key_sha=%s AND payload_id=%s',
@@ -236,23 +236,24 @@ class PayloadStore:
             if bytes(actual)!=key_raw:raise StorageConflict('REFERENCE_SHA_COLLISION')
             if replace_empty and old_id!=payload_id:
                 # Current locking read: an earlier RR snapshot may precede the winner.
-                c.execute(f'SELECT body,sha FROM {self.prefix}brain_storage_payload WHERE id=%s FOR SHARE',(old_id,))
-                old,old_sha=c.fetchone(); old=payload_bytes(old)
-                if hashlib.sha256(old).digest()!=bytes(old_sha):raise StorageConflict('PAYLOAD_READ_SHA_MISMATCH')
+                old=self.read_blob(old_id,current=True)
                 if bytes(old) in EMPTY_VALUES_CODECS:
                     c.execute(f'UPDATE {self.prefix}brain_storage_ref SET payload_id=%s '
                               'WHERE source=%s AND key_sha=%s',(payload_id,source,sha))
 
-    def read_blob(self, identity):
-        return self.read_blobs([identity])[identity]
+    def read_blob(self, identity, *, current=False):
+        return self.read_blobs([identity],current=current)[identity]
 
-    def read_blobs(self, identities):
+    def read_blobs(self, identities, *, current=False):
+        # Snapshot reads stay unchanged. A writer's locked current reference
+        # can point to a body committed after that writer's earlier RR read.
+        if current:self._transaction()
         identities=list(dict.fromkeys(identities));out={}
         with self.db.cursor() as c:
             for start in range(0,len(identities),512):
                 part=identities[start:start+512]
                 c.execute(f'SELECT id,body,sha FROM {self.prefix}brain_storage_payload WHERE id IN ('+
-                          ','.join(['%s']*len(part))+')',part)
+                          ','.join(['%s']*len(part))+(') FOR SHARE' if current else ')'),part)
                 for identity,body,sha in c.fetchall():
                     body=payload_bytes(body)
                     if hashlib.sha256(body).digest()!=bytes(sha):raise StorageConflict('PAYLOAD_READ_SHA_MISMATCH')
@@ -278,7 +279,7 @@ class PayloadStore:
                 c.executemany(f'INSERT INTO {self.prefix}brain_storage_payload(sha,body) VALUES(%s,%s) '
                               'ON DUPLICATE KEY UPDATE sha=sha',[(sha,unique[sha]) for sha in part])
                 c.execute(f'SELECT id,sha,body FROM {self.prefix}brain_storage_payload WHERE sha IN ('+
-                          ','.join(['%s']*len(part))+')',part)
+                          ','.join(['%s']*len(part))+') FOR SHARE',part)
                 for identity,sha,body in c.fetchall():
                     if payload_bytes(body)!=unique[bytes(sha)]:raise StorageConflict('PAYLOAD_SHA_COLLISION')
                     found[bytes(sha)]=identity

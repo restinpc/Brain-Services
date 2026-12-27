@@ -2,7 +2,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 import httpx
 import os
 
@@ -35,6 +35,16 @@ class CanonicalPhpTest(unittest.IsolatedAsyncioTestCase):
         client=SimpleNamespace(post=AsyncMock(return_value=response))
         with self.assertRaises(httpx.HTTPStatusError):
             await ns['_fetch_one_monolith_values'](client,11,1,0,'2025-03-03 00:00:00',{'signal_id':3477,'k':0.4})
+    async def test_explicit_canonical_url_supports_unix_database_transport(self):
+        ns=self.scope()
+        ns['engine_super'].url.host=None
+        response=httpx.Response(200,json={'status':'ok','payLoad':{'7':2.5}},
+                                request=httpx.Request('POST','http://127.0.0.1:18985/neuronet_cache.php'))
+        client=SimpleNamespace(post=AsyncMock(return_value=response))
+        with patch.dict(os.environ, {'MONOLITH_CANONICAL_URL':'http://127.0.0.1:18985/'}):
+            actual=await ns['_fetch_one_monolith_values'](client,11,1,0,'2025-03-03 00:00:00',{'signal_id':3477,'k':0.4})
+        self.assertEqual(actual,{'11_3477_7':1.0})
+        self.assertEqual(client.post.call_args.args,('http://127.0.0.1:18985/neuronet_cache.php',))
     async def test_missing_canonical_signal_is_a_real_error(self):
         ns=self.scope()
         response=httpx.Response(200,json={'status':'error','error':'Signal not found'},

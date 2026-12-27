@@ -46,7 +46,7 @@ HTTP_TIMEOUT = httpx.Timeout(float(os.getenv("BRAIN_SERVICE_TIMEOUT", "900")), c
 # The local shell adapter remains available for explicit local diagnostics only.
 MONOLITH_PHP_SH = os.getenv("MONOLITH_PHP_SH", "/brain/Brain-Server/centos/php.sh")
 MONOLITH_CACHE_SCRIPT = os.getenv("MONOLITH_CACHE_SCRIPT", "neuronet_cache.php")
-MONOLITH_SECRET = os.getenv("MONOLITH_SECRET", "3m19m1")
+MONOLITH_SECRET = os.getenv("MONOLITH_SECRET", os.getenv("BRAIN_SERVICE_SECRET", ""))
 MONOLITH_TIMEOUT_SECONDS = float(os.getenv("MONOLITH_TIMEOUT_SECONDS", os.getenv("BRAIN_SERVICE_TIMEOUT", "900")))
 
 # Необязательный ручной override. Обычно можно оставить пустым:
@@ -384,6 +384,9 @@ async def _fetch_one_monolith_values(
     Для монолита нужен конкретный signal_id, потому что cache(rate_id)
     считается внутри конкретного neuronetX(signal_id).
     """
+    if not MONOLITH_SECRET:
+        raise RuntimeError("MONOLITH_SECRET_NOT_CONFIGURED")
+
     k = subp.get("k")
     if k is None:
         raise ValueError(f"Model {model_id}: missing 'k' in params")
@@ -406,10 +409,13 @@ async def _fetch_one_monolith_values(
     }
     # Best Signals IDs and their input IDs belong to canonical B1. Local
     # signal tables on compute nodes are independent and cannot resolve them.
-    host = engine_super.url.host
-    if not host:
-        raise RuntimeError("Canonical B1 host is not configured")
-    base = os.getenv("MONOLITH_CANONICAL_URL", f"http://{host}").rstrip("/")
+    base = os.getenv("MONOLITH_CANONICAL_URL")
+    if base is None:
+        host = engine_super.url.host
+        if not host:
+            raise RuntimeError("Canonical B1 host is not configured")
+        base = f"http://{host}"
+    base = base.rstrip("/")
     response_http = await client.post(
         f"{base}/{MONOLITH_CACHE_SCRIPT}", data=query_params, timeout=HTTP_TIMEOUT,
     )
