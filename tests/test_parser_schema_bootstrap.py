@@ -8,7 +8,7 @@ import os
 import re
 import unittest
 from contextlib import closing, redirect_stderr
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from itertools import islice
 from types import SimpleNamespace
@@ -20,6 +20,11 @@ def definitions(name, symbols, namespace):
     tree = ast.parse((ROOT / name).read_text(encoding='utf-8'))
     selected = []
     for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name in {'COMPANY_FILINGS', 'SCHEDULED_LOOKBACK_DAYS', 'WEO_TABLE', 'WEO_VINTAGES_TABLE',
+                        'DEFAULT_FACT_CIKS', 'BULK'}:
+                namespace[name] = ast.literal_eval(node.value)
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in symbols:
             if isinstance(node, ast.ClassDef):
                 selected.extend(n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == 'ensure_table')
@@ -37,7 +42,7 @@ class Cursor:
         self.queries.append(query)
 
     def fetchone(self):
-        return (1,) if self.exists else None
+        return ('BASE TABLE',) if self.exists else None
 
     def fetchall(self):
         return [(name,) for name in ('vintage', 'source_url', 'unit', 'scale', 'country', 'series_key', 'frequency', 'indicator', 'dataset', 'source', 'status', 'observation_status', 'currency', 'source_time', 'metadata')]
@@ -115,7 +120,7 @@ class BootstrapTests(unittest.TestCase):
 
     def namespace(self, cursor):
         connection = Connection(cursor)
-        namespace = dict(argparse=argparse, os=os, re=re, date=date, Path=Path, closing=closing,
+        namespace = dict(argparse=argparse, os=os, re=re, date=date, timedelta=timedelta, Path=Path, closing=closing,
                          __doc__='fixture', canonical_cik=str, add_db_arguments=db_arguments,
                          connect_db=lambda args: connection, load_dotenv=lambda: None)
         namespace['mysql'] = SimpleNamespace(connector=SimpleNamespace(connect=lambda **kw: connection))
@@ -139,18 +144,26 @@ class BootstrapTests(unittest.TestCase):
                         self.assertIn('ENGINE=InnoDB', ddl[0])
                         self.assertIn('SET SESSION lock_wait_timeout=1', cursor.queries)
 
-    def test_sec_configuration_errors_remain_errors_after_automatic_schema(self):
+    def test_sec_provider_failure_after_automatic_schema(self):
         cases = [('SEC_Data.py', 'run', ['table_sql', 'run'], 'sasha_sec_companyfacts'),
                  ('SEC_EDGAR.py', 'main', ['ensure_table', 'main'], 'sasha_sec_company_filings')]
         for file, function, symbols, table in cases:
             with self.subTest(file=file):
                 cursor = Cursor()
                 namespace, connection = self.namespace(cursor)
-                namespace.update(TABLES=[table], DATASETS={})
+                def unavailable():
+                    raise ProviderFailure('offline')
+                namespace.update(TABLES=[table], DATASETS={}, sec_session=unavailable)
                 definitions(file, symbols, namespace)
+                argv = [table, 'host', '3306', 'user', 'fixture', 'database']
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
-                    namespace[function]([table, 'host', '3306', 'user', 'fixture', 'database'])
+                    namespace[function](argv + ['--since', 'invalid'])
                 self.assertEqual(result.exception.code, 2)
+                with self.assertRaises(ProviderFailure):
+                    namespace[function](argv + ['--dry-run'])
+                self.assertEqual(cursor.queries, [])
+                with self.assertRaises(ProviderFailure):
+                    namespace[function](argv)
                 self.assertEqual(connection.commits, 1)
                 self.assertEqual(sum('CREATE TABLE' in q for q in cursor.queries), 1)
 
@@ -192,7 +205,7 @@ class BootstrapTests(unittest.TestCase):
             def date_bounds(self, table):
                 raise ProviderFailure('fixture history/provider boundary')
         with self.assertRaises(ProviderFailure):
-            namespace['process']('fixture_table', SimpleNamespace(description='fixture'), None, None, None, None, Storage())
+            namespace['process']('fixture_table', SimpleNamespace(description='fixture'), None, None, None, None, Storage(), {})
         self.assertEqual(connection.commits, 1)
         self.assertTrue(any('CREATE TABLE' in q for q in cursor.queries))
 

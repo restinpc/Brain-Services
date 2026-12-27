@@ -53,8 +53,17 @@ class Cache:
 
     class Connection:
         def __init__(self,owner,conn):self.owner,self.conn=owner,conn
+        def in_transaction(self):
+            return self.conn.in_transaction()
+
         async def execute(self,query,params=None):
             sql=str(query)
+            # Map MySQL metadata to the actual fixture. Only data reads count
+            # toward the prefetch budget, not the transaction's schema probes.
+            if 'information_schema.TABLES' in sql:
+                return await self.conn.execute(text("SELECT 'BASE TABLE' FROM sqlite_master WHERE type='table' AND name=:table"), params)
+            if sql.endswith(' LIMIT 0'):
+                return await self.conn.execute(query, params or {})
             if sql.lstrip().startswith('INSERT'):
                 if self.owner.fail_writes:raise RuntimeError('injected commit failure')
                 self.owner.writes+=len(params) if isinstance(params,list) else 1
@@ -64,7 +73,7 @@ class Cache:
             sql=sql.split('ON DUPLICATE KEY UPDATE')[0]
             result=await self.conn.execute(text(sql.replace('INSERT IGNORE','INSERT OR IGNORE')),params or {})
             if sql.lstrip().startswith('INSERT') and self.owner.reported_rowcount is not None:
-                return SimpleNamespace(rowcount=self.owner.reported_rowcount)
+                return SimpleNamespace(rowcount=self.owner.reported_rowcount,close=result.close)
             if ' '.join(sql.split()).startswith('SELECT params_hash, date_val'):
                 rows=[(r[0],datetime.fromisoformat(r[1]),*r[2:]) for r in result.all()]
                 return SimpleNamespace(fetchall=lambda:rows)
@@ -112,7 +121,7 @@ class Fixture:
         codec=next(n for n in ast.parse((ROOT/'shared/brain_framework.py').read_text(encoding='utf-8')).body
                    if isinstance(n,ast.FunctionDef) and n.name=='_rj_encode')
         exec(compile(ast.Module(body=[codec],type_ignores=[]),'actual-framework-codec','exec'),codec_env)
-        env=dict(_copy=copy,_framework_state=self.state,
+        env=dict(insert_values_rows=cache_helper.insert_values_rows,_copy=copy,_framework_state=self.state,
             _parse_date=datetime.fromisoformat,_refresh_simple_rates=AsyncMock(),
             _rates_table=lambda p,d:'d' if d else 'h',_refresh_rates=AsyncMock(),
             _ordered_fill_control=lambda s:(False,None),_params_hash=cache_helper.cache_hash,
@@ -153,7 +162,7 @@ class Fixture:
 
     async def initialize(self):
         async with self.db.engine.begin() as c:
-            await c.execute(text('CREATE TABLE cache(service_url TEXT,pair INTEGER,day_flag INTEGER,date_val DATETIME,params_hash TEXT,params_json TEXT,result_json TEXT,UNIQUE(service_url,pair,day_flag,date_val,params_hash))'))
+            await c.execute(text('CREATE TABLE cache(id INTEGER PRIMARY KEY,service_url TEXT,pair INTEGER,day_flag INTEGER,date_val DATETIME,params_hash TEXT,params_json TEXT,result_json TEXT,UNIQUE(service_url,pair,day_flag,date_val,params_hash))'))
 
     async def run_batch(self,fn,**kwargs):return fn(**kwargs)
 

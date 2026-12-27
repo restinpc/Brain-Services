@@ -386,6 +386,13 @@ def run(argv=None):
 
     historical = args.table_name == WEO_VINTAGES_TABLE or bool(args.vintage)
     table = WEO_VINTAGES_TABLE if historical else args.table_name
+    if not args.dry_run:
+        database = dict(host=args.host, port=int(args.port), user=args.user,
+                        password=args.password, database=args.database)
+        with closing(mysql.connector.connect(**database)) as connection:
+            with closing(connection.cursor()) as cursor:
+                ensure_table(cursor, table, historical)
+            connection.commit()
     with make_session() as session:
         rows = query_records(args, session)
         first = next(rows, None)
@@ -402,8 +409,7 @@ def run(argv=None):
             print(f"Пример: {first[1]} | {first[3]} | {first[2]}" + (f" | выпуск {vintage}" if historical else ""))
             print(f"Проверено наблюдений: {sum(1 for _ in rows)}")
             return
-        with closing(mysql.connector.connect(host=args.host, port=int(args.port), user=args.user,
-                                             password=args.password, database=args.database)) as connection:
+        with closing(mysql.connector.connect(**database)) as connection:
             count = save_rows(connection, table, rows, historical)
         print(f"{table}: обработано наблюдений {count}" + (f", выпуск {vintage}" if historical else ""))
 

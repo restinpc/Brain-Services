@@ -157,41 +157,49 @@ DATASETS = {
 # ── СОЗДАНИЕ ТАБЛИЦЫ (с полным текстом и ключами) ────────────────────────────
 def ensure_table(c, table_name: str):
     unique = "cik, accession_number" if table_name == COMPANY_FILINGS else "accession_number"
-    c.execute(f"""
-        CREATE TABLE IF NOT EXISTS `{table_name}` (
-            id                INT AUTO_INCREMENT PRIMARY KEY,
-            cik               VARCHAR(12),
-            company_name      VARCHAR(255),
-            ticker            VARCHAR(32),
-            filing_date       DATE        NOT NULL,
-            report_date       DATE NULL,
-            acceptance_datetime DATETIME NULL,
-            form              VARCHAR(20) NOT NULL,
-            is_amendment      TINYINT(1) DEFAULT 0,
-            accession_number  VARCHAR(64) NOT NULL,
-            primary_document  VARCHAR(255),
-            doc_url           VARCHAR(700),
-            doc_hash          CHAR(64),
-            content           MEDIUMTEXT,
-            content_word_count INT DEFAULT 0,
-            has_bitcoin       TINYINT(1) DEFAULT 0,
-            has_ethereum      TINYINT(1) DEFAULT 0,
-            bitcoin_mentions  INT DEFAULT 0,
-            ethereum_mentions INT DEFAULT 0,
-            item_8k           VARCHAR(255) DEFAULT NULL,   -- для 8-K: список Item'ов
-            event_type        VARCHAR(64) DEFAULT 'other',
-            event_severity    SMALLINT DEFAULT 0,
-            crypto_relevance_score SMALLINT DEFAULT 0,
-            loaded_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE KEY uq_accession ({unique}),
-            INDEX idx_filing_date (filing_date),
-            INDEX idx_acceptance_datetime (acceptance_datetime),
-            INDEX idx_event_type (event_type),
-            INDEX idx_bitcoin (has_bitcoin),
-            INDEX idx_ethereum (has_ethereum)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-        COMMENT='Public SEC EDGAR filings';
-    """)
+    c.execute("SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table_name,))
+    existing = c.fetchone()
+    if existing is not None and existing[0] != "BASE TABLE":
+        raise RuntimeError("SEC target must be a base table")
+    c.execute("SET SESSION lock_wait_timeout=1")
+    if existing is None:
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS `{table_name}` (
+                id                INT AUTO_INCREMENT PRIMARY KEY,
+                cik               VARCHAR(12),
+                company_name      VARCHAR(255),
+                ticker            VARCHAR(32),
+                filing_date       DATE        NOT NULL,
+                report_date       DATE NULL,
+                acceptance_datetime DATETIME NULL,
+                form              VARCHAR(20) NOT NULL,
+                is_amendment      TINYINT(1) DEFAULT 0,
+                accession_number  VARCHAR(64) NOT NULL,
+                primary_document  VARCHAR(255),
+                doc_url           VARCHAR(700),
+                doc_hash          CHAR(64),
+                content           MEDIUMTEXT,
+                content_word_count INT DEFAULT 0,
+                has_bitcoin       TINYINT(1) DEFAULT 0,
+                has_ethereum      TINYINT(1) DEFAULT 0,
+                bitcoin_mentions  INT DEFAULT 0,
+                ethereum_mentions INT DEFAULT 0,
+                item_8k           VARCHAR(255) DEFAULT NULL,   -- для 8-K: список Item'ов
+                event_type        VARCHAR(64) DEFAULT 'other',
+                event_severity    SMALLINT DEFAULT 0,
+                crypto_relevance_score SMALLINT DEFAULT 0,
+                loaded_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY uq_accession ({unique}),
+                INDEX idx_filing_date (filing_date),
+                INDEX idx_acceptance_datetime (acceptance_datetime),
+                INDEX idx_event_type (event_type),
+                INDEX idx_bitcoin (has_bitcoin),
+                INDEX idx_ethereum (has_ethereum)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            COMMENT='Public SEC EDGAR filings';
+        """)
+
+        return
 
     # Миграция для уже существующих таблиц.
     required_columns = {
@@ -433,7 +441,6 @@ def process(connection, session, args, ciks):
     failures = 0
     completed = 0
     with closing(connection.cursor()) as cursor:
-        ensure_table(cursor, table)
         for cik in ciks:
             cursor.execute(f"SELECT accession_number, doc_hash FROM {table} WHERE cik=%s", (cik,))
             existing = dict(cursor.fetchall())
@@ -491,15 +498,19 @@ def main(argv=None):
         ciks = [DATASETS[args.table_name]["cik"]]
     if not any((args.since, args.cik, args.recent_only, args.metadata_only, args.documents_dir)):
         args.since = date.today() - timedelta(days=SCHEDULED_LOOKBACK_DAYS)
-    with sec_session() as session:
-        if args.dry_run:
+    if args.dry_run:
+        with sec_session() as session:
             for cik in ciks:
                 filings = list(fetch_data(session, cik, args.since, args.recent_only))
                 print(f"{cik}: {len(filings)} подач")
                 if filings:
                     print(f"Пример: {filings[0]['filing_date']} {filings[0]['form']} {filings[0]['accession_number']}")
             return
-        with closing(connect_db(args)) as connection:
+    with closing(connect_db(args)) as connection:
+        with closing(connection.cursor()) as cursor:
+            ensure_table(cursor, args.table_name)
+        connection.commit()
+        with sec_session() as session:
             process(connection, session, args, ciks)
 
 

@@ -606,6 +606,10 @@ def ethereum_block_rows(dataset, http, bq, start, end):
 
 
 def process(table: str, dataset: Series, args, end: date, http, bq: BigQuerySource, storage, block_cache):
+    if storage:
+        with mysql.connector.connect(**storage.config) as connection, connection.cursor() as cursor:
+            storage.ensure_table(cursor, table, dataset.description)
+            connection.commit()
     oldest, latest = storage.date_bounds(table) if storage else (None, None)
     # Повторно читаем два последних сохранённых дня при уточнении данных источником.
     start = args.start or (latest - ONE_DAY if latest else dataset.first_day)

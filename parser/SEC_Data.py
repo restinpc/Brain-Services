@@ -397,6 +397,13 @@ def run(argv=None):
     if not args.dry_run and not all((args.host, args.user, args.database)):
         parser.error("Укажите DB_HOST, DB_USER и DB_NAME или используйте --dry-run")
 
+    # Registration must be possible even when the provider is unavailable.
+    if not args.dry_run:
+        with closing(connect_db(args)) as connection:
+            with closing(connection.cursor()) as cursor:
+                table_sql(cursor, table)
+            connection.commit()
+
     def consume(rows, archive_id=""):
         if args.dry_run:
             number = sum(1 for _ in rows)
