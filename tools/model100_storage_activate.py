@@ -66,14 +66,16 @@ def register(db):
     from shared.model100_rich_runtime import DATASET,code_hash
     from shared.model100_rich_context import contract
     from shared.storage_model100_generation import generation_record
-    previous='model100-h1-v2full-native-20261216-storage-v2'
-    if DATASET!='model100-h1-v2full-native-20261222-storage-v3':raise RuntimeError('UNEXPECTED_NEW_WRITER')
+    previous='model100-h1-v2full-native-20261222-storage-v3'
+    if DATASET!='model100-h1-v2full-native-20261228-storage-v4':raise RuntimeError('UNEXPECTED_NEW_WRITER')
     with db.cursor(dictionary=True) as c:
         c.execute(f'SELECT * FROM `{SETS}`');registry=c.fetchall()
         prepared=[]
         for mode in ('RESEARCH','STRICT_ASOF'):
             parent=[r for r in registry if r['dataset_version']==previous and r['mode']==mode]
             if len(parent)!=1:raise RuntimeError('WRITER_PARENT_MISSING')
+            if parent[0]['builder_code_sha256']!='8389d5cb65e55e371df7d2f2d541b5367220470f7745b167ad857c0b0b1366c9':
+                raise RuntimeError('WRITER_PARENT_HASH_MISMATCH')
             existing=[r for r in registry if r['dataset_version']==DATASET and r['mode']==mode]
             if existing:
                 if existing[0]['builder_code_sha256']!=code_hash() or parsed(existing[0]['status_json']).get('history_source_version')!=previous:

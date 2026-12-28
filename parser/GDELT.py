@@ -761,6 +761,34 @@ def normalize(kind, fields, encoding_errors=None):
         themes=[t for t in raw["Themes"].split(";") if t], **gkg_features(raw))
 
 
+def gkg_fields(text):
+    # GKG is unquoted TSV. Some publishers embed literal newlines inside
+    # PAGE_LINKS in the final Extras column. Keep the original separators.
+    for line in text:
+        if line in ("\n", "\r\n", "\r"):
+            continue
+        fields = line.split("\t")
+        if len(fields) == len(GKG_COLUMNS) and re.fullmatch(r"\d{14}-\d+", fields[0]):
+            extras = fields[-1]
+            if extras.rfind("<PAGE_LINKS>") > extras.rfind("</PAGE_LINKS>"):
+                parts = [extras]
+                size = len(extras)
+                for tail in text:
+                    size += len(tail)
+                    if "\t" in tail or size > csv.field_size_limit():
+                        raise ValueError("GDELT_INVALID_PAGE_LINKS_CONTINUATION")
+                    parts.append(tail)
+                    if "</PAGE_LINKS>" in tail:
+                        break
+                else:
+                    raise ValueError("GDELT_UNTERMINATED_PAGE_LINKS")
+                fields[-1] = "".join(parts)
+        fields[-1] = fields[-1].rstrip("\r\n")
+        if any(len(value) > csv.field_size_limit() for value in fields):
+            raise ValueError("GDELT_FIELD_TOO_LARGE")
+        yield fields
+
+
 def archive_rows(path, kind):
     # GDELT CSV — TSV без quoting; кавычки внутри полей являются обычным текстом.
     csv.field_size_limit(16 * 1024 * 1024)
@@ -771,7 +799,8 @@ def archive_rows(path, kind):
         with archive.open(members[0]) as data:
             damaged_rows, feature_errors = 0, 0
             with io.TextIOWrapper(data, encoding="utf-8-sig", errors="surrogateescape", newline="") as text:
-                for fields in csv.reader(text, delimiter="\t", quoting=csv.QUOTE_NONE):
+                rows = gkg_fields(text) if kind == "gkg" else csv.reader(text, delimiter="\t", quoting=csv.QUOTE_NONE)
+                for fields in rows:
                     if fields:
                         encoding_errors = {}
                         for index, value in enumerate(fields):

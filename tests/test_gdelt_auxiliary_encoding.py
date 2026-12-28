@@ -12,6 +12,17 @@ w = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(w)
 
 class AuxiliaryEncodingTests(unittest.TestCase):
+    def test_multiline_links_preserve_exact_payload_and_next_row(self):
+        row = "\t".join(["20261227204500-236"] + [""] * 25)
+        links = "<PAGE_LINKS>a\nb\r\nc</PAGE_LINKS><PAGE_TITLE>d</PAGE_TITLE>"
+        parsed = list(w.gkg_fields(io.StringIO(row + "\t" + links + "\n" + row + "\tend\n")))
+        self.assertEqual([r[-1] for r in parsed], [links, "end"])
+        self.assertEqual([len(r) for r in parsed], [27, 27])
+        for tail in ("", row + "\tend\n"):
+            with self.assertRaises(ValueError):
+                list(w.gkg_fields(io.StringIO(row + "\t<PAGE_LINKS>broken\n" + tail)))
+        self.assertEqual(list(w.gkg_fields(io.StringIO("invalid\n"))), [["invalid"]])
+
     def test_real_archive_decode_preserves_extras_and_all_typed_inputs(self):
         import tempfile
         fields = [b""]*len(w.GKG_COLUMNS)
