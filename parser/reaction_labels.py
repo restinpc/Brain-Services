@@ -363,8 +363,6 @@ def dukascopy(db):
             if status!='OK':
                 body,url,_=fetch_dukascopy_hour(hour.replace(tzinfo=timezone.utc))
             ticks=decode_dukascopy_bi5(body,hour.replace(tzinfo=timezone.utc),period='hour')
-            if not ticks:
-                raise ValueError('EMPTY_TICK_FILE_DURING_EXPECTED_FX_SESSION')
         except Exception as e:
             if status=='OK':
                 raise  # Preserve the cached archive receipt for investigation.

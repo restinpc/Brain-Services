@@ -36,10 +36,14 @@ class ReactionLabelsPartialEvidenceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = pathlib.Path(temp) / 'cached.bi5'
             path.write_bytes(body)
+            empty = pathlib.Path(temp) / 'no_ticks.bi5'
+            empty.write_bytes(b'')
             missing = datetime(2008, 1, 4, 7)
             def receipt(db, table, key):
                 if key == 'DUKASCOPY:CURSOR': return 'OK', {'cursor': start.isoformat()}
                 hour = datetime.fromisoformat(key.split(':', 1)[1])
+                if hour == start:
+                    return 'OK', {'path': str(empty), 'sha256': hashlib.sha256(b'').hexdigest()}
                 return ('OK', {'path': str(path), 'sha256': sha}) if hour < missing else (None, {})
             with patch.object(module, 'get_state', side_effect=receipt), \
                  patch.object(module, 'state') as state, \
@@ -58,8 +62,8 @@ class ReactionLabelsPartialEvidenceTest(unittest.TestCase):
             with patch.object(module, 'get_state', side_effect=receipt), \
                  patch.object(module, 'state') as state, \
                  patch.object(module, 'save_original') as save, \
-                 patch.object(fxcm_h1_parser, 'fetch_dukascopy_hour', return_value=(b'', 'test', 200)):
-                with self.assertRaisesRegex(ValueError, 'EMPTY_TICK_FILE'):
+                 patch.object(fxcm_h1_parser, 'fetch_dukascopy_hour', return_value=(lzma.compress(b'x'), 'test', 200)):
+                with self.assertRaisesRegex(ValueError, 'BI5 payload length'):
                     module.dukascopy(Db())
                 save.assert_not_called()
                 state.assert_called_once()
