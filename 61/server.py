@@ -363,7 +363,7 @@ async def get_params(
     """
     Возвращает список комбинаций параметров для исследования.
     tier=0 → k=0.5 константно, до 20 комбинаций.
-    tier=1 → k плавающий (0.1..0.9, шаг 0.2), до 45 комбинаций.
+    tier=1 → k плавающий (0.1..0.9), до 100 комбинаций.
     Если brain_signal<ID> не существует → использует fallback перебор type×var.
     """
     max_per_model = 4 if tier == 0 else 3
@@ -450,10 +450,10 @@ async def get_params(
         return combs[:20]
 
     else:
-        # k плавающий: 0.1..0.9 (шаг 0.2, сумма всегда 1.0)
+        # k плавающий: 0.1..0.9 (шаг 0.1, сумма всегда 1.0)
         for pa in params_a:
             for pb in params_b:
-                for ki in range(1, 10, 2):
+                for ki in range(1, 10):
                     k = round(ki / 10, 1)
                     combs.append({
                         str(MODEL_A_ID): {**pa, "k": k},
