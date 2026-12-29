@@ -144,11 +144,17 @@ def fetch_year(year: int, force=False):
         if path.exists():
             preserve_archive(path, uri)
         req = urllib.request.Request(uri, headers={"User-Agent": "Brain-Model100/1.0", "Accept": "application/zip"})
+        proxy_host = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
+        open_archive = urllib.request.urlopen
+        if proxy_host:
+            proxy_port = os.getenv("HTTP_PROXY_PORT", "3128").strip()
+            handler = urllib.request.ProxyHandler({"https": f"http://{proxy_host}:{proxy_port}"})
+            open_archive = urllib.request.build_opener(handler).open
         error = None
         for attempt in range(4):
             try:
                 tmp = path.with_suffix(".zip.part")
-                with urllib.request.urlopen(req, timeout=60) as response, tmp.open("wb") as out:
+                with open_archive(req, timeout=60) as response, tmp.open("wb") as out:
                     size = 0
                     while True:
                         chunk = response.read(128 * 1024)

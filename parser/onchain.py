@@ -300,7 +300,7 @@ def fetch_public(http, dataset: Series, start: date, end: date):
     if dataset.feed == "eita_burn":
         return fetch_ethereum_burn(http, start, end)
 
-    data = get_json(http, "https://api.llama.fi/summary/fees/ethereum", {"dataType": field})
+    data = get_json(http, "https://api.llama.fi/summary/fees/ethereum", {"dataType": field}, use_proxy=True)
     return ((utc_day(timestamp), value) for timestamp, value in data["totalDataChart"])
 
 
@@ -419,7 +419,7 @@ def fetch_ethereum_burn(http, start: date, end: date):
 def bitcoin_block_totals(http, day: date) -> dict[str, float]:
     start = int(datetime.combine(day, datetime.min.time(), timezone.utc).timestamp())
     stop = start + 86400
-    feed = read_json(http, f"https://blockchain.info/blocks/{stop * 1000}", {"format": "json"})
+    feed = read_json(http, f"https://blockchain.info/blocks/{stop * 1000}", {"format": "json"}, use_proxy=True)
     headers = feed if isinstance(feed, list) else feed["blocks"]
     by_height = {}
     for header in headers:
@@ -439,7 +439,7 @@ def bitcoin_block_totals(http, day: date) -> dict[str, float]:
     tx_count = fees = outputs = 0
     while needed:
         highest = max(needed)
-        batch = read_json(http, f"https://mempool.space/api/v1/blocks/{highest}")
+        batch = read_json(http, f"https://mempool.space/api/v1/blocks/{highest}", use_proxy=True)
         if not isinstance(batch, list):
             raise ValueError(f"mempool.space вернул неожиданный список блоков на высоте {highest}")
         for block in batch:
