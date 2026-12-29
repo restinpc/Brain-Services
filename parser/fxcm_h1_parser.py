@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
+import os
 import re
 import shlex
 import socket
@@ -61,31 +63,39 @@ def fetch_dukascopy_hour(hour_start: datetime):
         "Accept": "application/octet-stream",
     })
     last_error = None
+    timeouts = 0
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=30) as response:
+            open_hour = urllib.request.urlopen
+            # Use the remaining attempt for the same public archive via project
+            # egress only after two network timeouts, never after an HTTP refusal.
+            host = os.getenv("HTTP_PROXY_HOST", "10.10.11.1").strip()
+            if timeouts == 2 and host:
+                port = os.getenv("HTTP_PROXY_PORT", "3128").strip()
+                proxy = urllib.request.ProxyHandler({"https": f"http://{host}:{port}"})
+                open_hour = urllib.request.build_opener(proxy).open
+            with open_hour(req, timeout=30) as response:
                 payload = response.read(2_000_001)
                 if len(payload) > 2_000_000:
                     raise ValueError("Dukascopy hourly archive exceeds 2 MB bound")
+                length = getattr(response, "headers", {}).get("Content-Length")
+                if length is not None and len(payload) < int(length):
+                    raise http.client.IncompleteRead(payload, int(length) - len(payload))
                 return payload, response.geturl(), int(response.status)
         except urllib.error.HTTPError as exc:
-            if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
+            if exc.code not in {500, 502, 503, 504} or attempt == 2:
                 raise
             retry_after = exc.headers.get("Retry-After", "")
-            try:
-                pause = min(max(float(retry_after), 1.0), 30.0) if retry_after else (2 ** attempt)
-            except ValueError:
-                pause = 2 ** attempt
+            if retry_after and (not retry_after.isdecimal() or int(retry_after) > 30):
+                raise
+            pause = max(1, int(retry_after)) if retry_after else 2 ** attempt
             time.sleep(pause)
             last_error = exc
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.IncompleteRead) as exc:
             if attempt == 2:
                 raise
-            time.sleep(2 ** attempt)
-            last_error = exc
-        except (TimeoutError, socket.timeout) as exc:
-            if attempt == 2:
-                raise
+            if isinstance(getattr(exc, "reason", exc), (TimeoutError, socket.timeout)):
+                timeouts += 1
             time.sleep(2 ** attempt)
             last_error = exc
     raise last_error or RuntimeError("Dukascopy download failed without an error detail")

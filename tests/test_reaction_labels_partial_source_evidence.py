@@ -55,6 +55,16 @@ class ReactionLabelsPartialEvidenceTest(unittest.TestCase):
             self.assertEqual(args[4]['reused_hours'], 46)
             self.assertEqual(args[4]['period_end_utc'], '2008-01-04T08:00:00')
 
+            with patch.object(module, 'get_state', side_effect=receipt), \
+                 patch.object(module, 'state') as state, \
+                 patch.object(module, 'save_original') as save, \
+                 patch.object(fxcm_h1_parser, 'fetch_dukascopy_hour', return_value=(b'', 'test', 200)):
+                with self.assertRaisesRegex(ValueError, 'EMPTY_TICK_FILE'):
+                    module.dukascopy(Db())
+                save.assert_not_called()
+                state.assert_called_once()
+                self.assertEqual(state.call_args.args[2:4], ('DUKASCOPY:2008-01-04T07:00:00', 'ERROR'))
+
             path.write_bytes(b'corrupted')
             with patch.object(module, 'get_state', side_effect=receipt), \
                  patch.object(fxcm_h1_parser, 'fetch_dukascopy_hour') as fetch:
