@@ -1,0 +1,59 @@
+[service]
+id = 120
+port = 8984
+name = "brain-btc-futures-arbitrage-s120"
+text = "BTC/USDT perpetual cross-exchange arbitrage research"
+
+[rates]
+table = "brain_rates_btc_usd"
+
+[cache]
+date_from = "2026-12-23"
+types_range = [0]
+var_range = [0]
+param_range = [""]
+shift_window = 0
+reload_interval = 300
+
+[dataset]
+engine = "vlad"
+enriched_table = "sasha_btc_futures_arbitrage_s120"
+index_fields = []
+key_field = "event_type"
+date_field = "date_dt"
+filter_by_date = true
+model_can_filter = true
+model_uses_rates = false
+
+[ctx]
+key_columns = ["id"]
+query = """
+SELECT id, event_type, event_type AS event_name, date_added
+FROM sasha_btc_futures_arbitrage_s120_indexes
+"""
+
+[ml]
+enabled = false
+
+[model]
+report = "research.json"
+min_cycles = 5
+
+[replay]
+size_btc = 0.01
+max_quote_age_ms = 300
+max_local_spread_bps = 10.0
+execution_delay_ms = 100
+max_hold_ms = 5000
+buffer_bps = 1.0
+reserve_per_leg_bps = 0.25
+
+[replay.taker_bps]
+binance = 5.0
+bybit = 5.5
+okx = 5.0
+
+[replay.btc_per_size_unit]
+binance = 1.0
+bybit = 1.0
+okx = 0.01

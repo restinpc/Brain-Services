@@ -1,0 +1,9 @@
+numpy
+python-dotenv
+requests
+sqlalchemy
+aiomysql
+PyMySQL[rsa]
+fastapi
+uvicorn
+mysql-connector-python
