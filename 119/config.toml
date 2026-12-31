@@ -1,0 +1,55 @@
+[service]
+id = 119
+port = 8983
+name = "brain-binance-orderbook-s119"
+text = "Binance Spot order book imbalance for BTC/USD and ETH/USD"
+
+[rates]
+table = "brain_rates_btc_usd"
+
+[cache]
+date_from = "2026-02-25"
+types_range = [0, 1, 2]
+var_range = [0, 1, 2, 3]
+param_range = [""]
+shift_window = 0
+reload_interval = 300
+rebuild_interval = 3600
+batch_model_size = 1000
+
+[dataset]
+engine = "vlad"
+source_engine = "vlad"
+enriched_table = "vlad_binance_orderbook_s119"
+# Model 119 keeps existing event IDs when several contexts first occur together.
+index_fields = []
+key_field = "event_type"
+date_field = "date_dt"
+filter_by_date = true
+model_can_filter = true
+model_uses_rates = false
+
+[dataset.sources]
+btcusdt = "vlad_binance_btcusdt_orderbook"
+ethusdt = "vlad_binance_ethusdt_orderbook"
+
+[ctx]
+key_columns = ["id"]
+query = """
+SELECT i.id, i.event_type, i.event_type AS event_name, i.date_added,
+       COUNT(e.id) AS occurrence_count
+FROM vlad_binance_orderbook_s119_indexes i
+LEFT JOIN vlad_binance_orderbook_s119 e ON e.event_type = i.event_type
+GROUP BY i.id, i.event_type, i.date_added
+"""
+
+[model]
+imbalance_threshold = 0.10
+max_spread_bps = 10.0
+min_day_hours = 12
+min_analogs = 8
+history_days = 365
+extremum_prior = 4.0
+
+[ml]
+enabled = false

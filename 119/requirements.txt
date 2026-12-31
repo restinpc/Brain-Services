@@ -1,0 +1,13 @@
+# Brain service 119, Python 3.11+
+numpy
+python-dotenv
+requests
+sqlalchemy
+aiomysql
+PyMySQL[rsa]
+fastapi
+uvicorn
+
+# parser/bynance.py
+mysql-connector-python
+websockets
